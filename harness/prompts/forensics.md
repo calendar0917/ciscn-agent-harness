@@ -7,7 +7,7 @@ file dist/*
 # metadata first (never dump huge binaries)
 exiftool dist/* 2>/dev/null | head -100
 stat dist/*
-# identify containers/archives before extracting
+# identify archive/image formats before extracting
 binwalk dist/* 2>/dev/null | head -100
 ```
 - Common artifacts: pcap/pcapng, disk/memory images, archives (zip/7z/tar/gz), images (png/jpg), logs, encrypted blobs, stego, USB/registry hives, mail.
@@ -27,7 +27,7 @@ fls -r -o <offset> dist/<disk.img> 2>/dev/null | head -120
 volatility3 -f dist/<mem> windows.info 2>/dev/null | head -60 || vol.py -f dist/<mem> imageinfo 2>/dev/null | head -60
 ```
 - For archives with large members, list first and extract selectively into `work/`.
-- For deleted files, use `fls`/`icat` or `photorec`/`foremost` outputs into `work/`; grep only targeted strings.
+- For deleted files, use `fls`/`icat` or `photorec`/`foremost` outputs into `work/`; grep only specific strings.
 
 ## PCAP
 ```bash
@@ -39,7 +39,9 @@ tshark -r dist/<cap> -Y "tcp contains \"flag\"" -T fields -e tcp.stream 2>/dev/n
 tshark -r dist/<cap> --export-objects http,work/http_objs 2>/dev/null
 ```
 - Check DNS exfil, TLS with provided keys, USB HID (`tshark -Y usb`), FTP/SMTP creds, websocket.
-- Reassemble streams to files and grep with Python; don't print whole hex dumps.
+- Reassemble streams to files (`tshark -r cap -q -z follow,tcp,raw,<n>`) and grep/parse with Python; don't print whole hex dumps.
+- For HTTP attack traffic: inspect POST bodies and server responses (e.g. Flask SSTI `{{ config }}`), and unwrap nested encodings (repeated base64/zlib) with a script rather than manual decoding.
+- For custom protocols/ciphers: extract the binary/payload from streams, reverse the transform offline, then replay/decrypt captured streams in `exp/`.
 
 ## Stego / image / log
 ```bash
@@ -55,4 +57,6 @@ strings -n 8 dist/<img.jpg> | head -100
 ## Pitfalls
 - Always extract into `work/`, keep `dist/` untouched.
 - Summarize large outputs (`head`, counts, histograms) and update `notes.md` each step.
-- If a task involves a live/remote forensic service, only acquire a container slot when needed and release immediately.
+<!-- live:start -->
+- If a task involves a live/remote forensic service, only acquire a target slot when needed and release it immediately.
+<!-- live:end -->

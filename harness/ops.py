@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""Human/operator control-plane CLI for the CTF harness.
+
+All commands print a single JSON document to stdout (except `pending`, which
+prints a JSON list) so the dashboard or other automation can consume them
+reliably. Status writes go through common.update_status (file lock + atomic
+replace) so concurrent coordinator/worker writes stay consistent.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from common import (
+    DIFFICULTIES,
+    append_activity,
+    append_human_note,
+    append_jsonl,
+    apply_flag_outcome_status,
+    atomic_write_json,
+    challenge_dir,
+    compute_flag_progress,
+    ensure_runtime_dirs,
+    get_interaction,
+    get_subquestions,
+    iter_challenge_status_paths,
+    load_config,
+    log_event,
+    match_subquestion_id,
+    normalize_flags,
+    normalize_status,
+    now_iso,
+    path_cfg,
+    read_status_path,
+    sync_legacy_from_flags,
+    target_present,
+    update_status,
+)
+from coordinator import Coordinator, _pid_alive
+
+
+def _emit(obj: Any, code: int = 0) -> int:
+    print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+    return code
+
+
+def _error(action: str, message: str, code: int = 2, **extra: Any) -> int:
+    payload: dict[str, Any] = {"ok": False, "action": action, "error": message}
+    payload.update(extra)
+    return _emit(payload, code)
+
+
+def _kill_pid_if_worker(coord: Coordinator, cid: str, pid: int, *, grace: float = 1.0) -> dict[str, Any]:
+    result: dict[str, Any] = {"pid": int(pid), "alive": _pid_alive(int(pid)), "matched": False, "killed": False}
+    if not _pid_alive(int(pid)):
+        return result
+    matched = coord._pid_matches_worker(int(pid), cid)
+    result["matched"] = matched
+    if not matched:
+        return result
+    try:
+        pgid = os.getpgid(int(pid))
+        use_group = pgid != os.getpgrp()
+    except Exception:
+        pgid = None
+        use_group = False
+    try:
+        if use_group and pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            os.kill(int(pid), signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while _pid_alive(int(pid)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if _pid_alive(int(pid)):
+            if use_group and pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(int(pid), signal.SIGKILL)
+            time.sleep(0.05)
+        result["killed"] = not _pid_alive(int(pid))
+    except ProcessLookupError:
+        result["killed"] = True
+    except Exception as exc:
+        result["kill_error"] = str(exc)
+    return result
+
+
+def cmd_target_grant(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    host = str(args.host or "").strip()
+    if not host:
+        return _error("target-grant", "--host is required")
+    port_raw = args.port
+    try:
+        port: Any = int(port_raw)
+    except (TypeError, ValueError):
+        port = str(port_raw)
+    if port in ("", None):
+        return _error("target-grant", "--port is required")
+    target = {"host": host, "port": port, "granted_at": now_iso(), "source": "ops"}
+    outcome: dict[str, Any] = {}
+
+    def mut(st: dict[str, Any]) -> None:
+        st = normalize_status(st)
+        st["target"] = target
+        if isinstance(st.get("target_request"), dict):
+            tr = dict(st["target_request"])
+            tr["status"] = "granted"
+            tr["granted_at"] = target["granted_at"]
+            st["target_request"] = tr
+        prev = st.get("status")
+        if prev in ("waiting_target", "todo", "stuck"):
+            st["status"] = "queued"
+            st["finished_at"] = None
+            st["last_error"] = None
+            outcome["requeued"] = True
+        else:
+            outcome["requeued"] = False
+        outcome["previous_status"] = prev
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("target-grant", f"unknown challenge: {cid}")
+
+    req_file = challenge_dir(cfg, cid) / "target_request.json"
+    if req_file.exists():
+        try:
+            req = json.loads(req_file.read_text(encoding="utf-8"))
+            if isinstance(req, dict):
+                req["status"] = "granted"
+                req["granted_at"] = target["granted_at"]
+                atomic_write_json(req_file, req)
+        except Exception:
+            pass
+    append_activity(cfg, cid, "status", f"target granted {host}:{port}")
+    log_event(cfg, "target_granted", challenge_id=cid, target=target, requeued=outcome.get("requeued"))
+    return _emit(
+        {
+            "ok": True,
+            "action": "target-grant",
+            "challenge": cid,
+            "target": target,
+            "status": updated.get("status"),
+            "previous_status": outcome.get("previous_status"),
+            "requeued": bool(outcome.get("requeued")),
+            "attempts": updated.get("attempts"),
+        }
+    )
+
+
+def cmd_target_release(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    coord = Coordinator(cfg)
+    lease_released = coord.release_container(cid)
+    outcome: dict[str, Any] = {}
+
+    def mut(st: dict[str, Any]) -> None:
+        st = normalize_status(st)
+        had_target = st.get("target") is not None
+        st["target"] = None
+        if isinstance(st.get("target_request"), dict) and st["target_request"].get("status") == "granted":
+            tr = dict(st["target_request"])
+            tr["status"] = "released"
+            tr["released_at"] = now_iso()
+            st["target_request"] = tr
+        if st.get("status") == "queued":
+            st["status"] = "waiting_target"
+            st["last_error"] = "target released by operator"
+            st["finished_at"] = None
+        outcome["had_target"] = had_target
+        outcome["status"] = st.get("status")
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("target-release", f"unknown challenge: {cid}")
+    append_activity(cfg, cid, "status", "target released by operator")
+    log_event(cfg, "target_released_by_ops", challenge_id=cid, lease_released=lease_released)
+    return _emit(
+        {
+            "ok": True,
+            "action": "target-release",
+            "challenge": cid,
+            "had_target": bool(outcome.get("had_target")),
+            "lease_released": bool(lease_released),
+            "target": updated.get("target"),
+            "status": updated.get("status"),
+        }
+    )
+
+
+def cmd_flag_result(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    if bool(args.ok) == bool(args.fail):
+        return _error("flag-result", "exactly one of --ok or --fail is required")
+    sub_raw = args.sub or "main"
+    flag = str(args.flag or "").strip()
+    if not flag:
+        return _error("flag-result", "--flag is required")
+    ok = bool(args.ok)
+    reason = str(args.reason or ("platform confirmed" if ok else "platform rejected"))
+    outcome: dict[str, Any] = {}
+
+    def mut(st: dict[str, Any]) -> None:
+        st = normalize_status(st)
+        flags = normalize_flags(st)
+        subs = get_subquestions(st)
+        if subs:
+            matched = match_subquestion_id(st, sub_raw)
+            sid = matched if matched else str(sub_raw)
+        else:
+            sid = "main" if str(sub_raw).lower() == "main" else str(sub_raw)
+        item = None
+        for it in flags:
+            if str(it.get("id")) == sid and it.get("flag") == flag:
+                item = it
+                break
+        if item is None:
+            for it in flags:
+                if str(it.get("id")) == sid and not it.get("flag"):
+                    item = it
+                    break
+        if item is None:
+            item = {
+                "id": sid,
+                "name": sid,
+                "flag": flag,
+                "verified": False,
+                "verified_at": None,
+                "reason": None,
+                "source": "platform",
+            }
+            # Use subquestion name when available.
+            for sq in subs:
+                if sq["id"] == sid:
+                    item["name"] = sq.get("name") or sid
+            flags.append(item)
+        item["flag"] = flag
+        ts = now_iso()
+        if ok:
+            item["verified"] = True
+            item["verified_at"] = item.get("verified_at") or ts
+            item["reason"] = "platform confirmed"
+            item["source"] = item.get("source") or "platform"
+            item["platform_verified"] = True
+            item["platform_status"] = "ok"
+            item["platform_checked_at"] = ts
+        else:
+            item["verified"] = False
+            item["verified_at"] = None
+            item["reason"] = f"platform rejected: {reason}"
+            item["platform_verified"] = False
+            item["platform_status"] = "fail"
+            item["platform_checked_at"] = ts
+        st["flags"] = flags
+        sync_legacy_from_flags(st)
+        if ok:
+            new_status = apply_flag_outcome_status(st)
+            progress_now = compute_flag_progress(st)
+            if new_status == "waiting_target" and progress_now["verified"] > 0:
+                if progress_now["complete"]:
+                    st["status"] = "solved"
+                    st["last_error"] = None
+                else:
+                    st["status"] = "partial"
+                    st["last_error"] = f"partial: {progress_now['progress']} subquestions verified"
+                new_status = st["status"]
+            if new_status in ("solved", "partial"):
+                st["finished_at"] = st.get("finished_at") or ts
+        else:
+            new_status = apply_flag_outcome_status(st, stuck_reason=f"platform rejected flag {flag[:80]}")
+            if new_status == "stuck":
+                st["last_error"] = f"platform rejected flag for sub {sid}: {reason}"
+                st["finished_at"] = ts
+        progress = compute_flag_progress(st)
+        st["flags_progress"] = {
+            "verified": progress["verified"],
+            "total": progress["total"],
+            "complete": progress["complete"],
+            "partial": progress["partial"],
+            "progress": progress["progress"],
+        }
+        outcome.update(
+            {
+                "sub_id": sid,
+                "verified": item.get("verified"),
+                "reason": item.get("reason"),
+                "status": st.get("status"),
+                "progress": progress["progress"],
+                "flag": flag,
+            }
+        )
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("flag-result", f"unknown challenge: {cid}")
+
+    submission = {
+        "ts": now_iso(),
+        "challenge_id": cid,
+        "category": updated.get("category"),
+        "name": updated.get("name"),
+        "sub_id": outcome.get("sub_id"),
+        "flag": flag,
+        "ok": ok,
+        "result": "confirmed" if ok else "rejected",
+        "reason": reason,
+        "source": "platform",
+    }
+    append_jsonl(path_cfg(cfg, "state_dir") / "submissions.jsonl", submission)
+    append_activity(
+        cfg,
+        cid,
+        "flag",
+        f"platform result {'OK' if ok else 'FAIL'} sub={outcome.get('sub_id')} flag={flag}",
+    )
+    log_event(
+        cfg,
+        "flag_submission_result",
+        challenge_id=cid,
+        sub_id=outcome.get("sub_id"),
+        flag=flag,
+        ok=ok,
+        reason=reason,
+        status=updated.get("status"),
+    )
+    return _emit(
+        {
+            "ok": True,
+            "action": "flag-result",
+            "challenge": cid,
+            "submission": submission,
+            "status": updated.get("status"),
+            "progress": outcome.get("progress"),
+            "flag_item": {
+                "id": outcome.get("sub_id"),
+                "flag": flag,
+                "verified": outcome.get("verified"),
+                "reason": outcome.get("reason"),
+            },
+        }
+    )
+
+
+def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    st = read_status_path(challenge_dir(cfg, cid) / "status.json")
+    if st is None:
+        return _error("stop", f"unknown challenge: {cid}")
+    coord = Coordinator(cfg)
+    pid = st.get("worker_pid")
+    kill_info: dict[str, Any] = {"pid": pid, "killed": False}
+    if pid and _pid_alive(int(pid)):
+        kill_info = _kill_pid_if_worker(coord, cid, int(pid))
+    reason = args.reason or "stopped by operator"
+    previous = st.get("status")
+
+    def mut(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
+        s["status"] = "stuck"
+        s["last_error"] = reason
+        s["finished_at"] = now_iso()
+        s["worker_pid"] = None
+        s["container"] = None
+
+    updated = update_status(cfg, cid, mut)
+    coord.release_container(cid)
+    append_activity(cfg, cid, "status", reason)
+    log_event(cfg, "worker_stopped_by_ops", challenge_id=cid, reason=reason, kill=kill_info)
+    return _emit(
+        {
+            "ok": True,
+            "action": "stop",
+            "challenge": cid,
+            "previous_status": previous,
+            "status": updated.get("status"),
+            "last_error": updated.get("last_error"),
+            "kill": kill_info,
+        }
+    )
+
+
+def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    outcome: dict[str, Any] = {}
+
+    def mut(st: dict[str, Any]) -> None:
+        st = normalize_status(st)
+        outcome["previous_status"] = st.get("status")
+        st["status"] = "queued"
+        st["worker_pid"] = None
+        st["container"] = None
+        st["finished_at"] = None
+        if args.thinking:
+            st["thinking"] = str(args.thinking)
+        if args.priority is not None:
+            st["priority"] = int(args.priority)
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("requeue", f"unknown challenge: {cid}")
+    append_activity(
+        cfg,
+        cid,
+        "status",
+        f"requeued by operator thinking={updated.get('thinking')} priority={updated.get('priority')}",
+    )
+    log_event(
+        cfg,
+        "challenge_requeued",
+        challenge_id=cid,
+        reason="ops_requeue",
+        thinking=updated.get("thinking"),
+        priority=updated.get("priority"),
+    )
+    return _emit(
+        {
+            "ok": True,
+            "action": "requeue",
+            "challenge": cid,
+            "previous_status": outcome.get("previous_status"),
+            "status": updated.get("status"),
+            "attempts": updated.get("attempts"),
+            "thinking": updated.get("thinking"),
+            "priority": updated.get("priority"),
+        }
+    )
+
+
+def cmd_note(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    text = str(args.text or "").strip()
+    if not text:
+        return _error("note", "--text is required")
+    if read_status_path(challenge_dir(cfg, cid) / "status.json") is None:
+        return _error("note", f"unknown challenge: {cid}")
+    line = append_human_note(cfg, cid, text, marker="[human]")
+    log_event(cfg, "human_note", challenge_id=cid, text=text[:500])
+    return _emit(
+        {
+            "ok": True,
+            "action": "note",
+            "challenge": cid,
+            "line": line.strip(),
+            "notes_file": str(challenge_dir(cfg, cid) / "notes.md"),
+        }
+    )
+
+
+def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    st = read_status_path(challenge_dir(cfg, cid) / "status.json")
+    if st is None:
+        return _error("abandon", f"unknown challenge: {cid}")
+    coord = Coordinator(cfg)
+    kill_info: dict[str, Any] = {"pid": st.get("worker_pid"), "killed": False}
+    pid = st.get("worker_pid")
+    if pid and _pid_alive(int(pid)):
+        kill_info = _kill_pid_if_worker(coord, cid, int(pid))
+    reason = args.reason or "abandoned by operator"
+
+    def mut(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
+        s["status"] = "abandoned"
+        s["last_error"] = reason
+        s["finished_at"] = now_iso()
+        s["worker_pid"] = None
+        s["container"] = None
+
+    updated = update_status(cfg, cid, mut)
+    coord.release_container(cid)
+    append_activity(cfg, cid, "status", reason)
+    log_event(cfg, "challenge_abandoned", challenge_id=cid, reason=reason)
+    return _emit(
+        {
+            "ok": True,
+            "action": "abandon",
+            "challenge": cid,
+            "status": updated.get("status"),
+            "last_error": updated.get("last_error"),
+            "kill": kill_info,
+        }
+    )
+
+
+def cmd_set(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    cid = args.challenge
+    if args.wave is None and args.difficulty is None and args.priority is None:
+        return _error("set", "provide at least one of --wave/--difficulty/--priority")
+    if args.wave is not None and args.wave not in (1, 2, 3):
+        return _error("set", "--wave must be 1, 2 or 3")
+    if args.difficulty is not None and args.difficulty not in DIFFICULTIES:
+        return _error("set", f"--difficulty must be one of {DIFFICULTIES}")
+    outcome: dict[str, Any] = {}
+
+    def mut(st: dict[str, Any]) -> None:
+        st = normalize_status(st)
+        if args.wave is not None:
+            st["wave"] = int(args.wave)
+        if args.difficulty is not None:
+            st["difficulty"] = str(args.difficulty)
+        if args.priority is not None:
+            st["priority"] = int(args.priority)
+        outcome.update(
+            {"wave": st.get("wave"), "difficulty": st.get("difficulty"), "priority": st.get("priority")}
+        )
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("set", f"unknown challenge: {cid}")
+    log_event(cfg, "challenge_updated_by_ops", challenge_id=cid, **outcome)
+    append_activity(
+        cfg,
+        cid,
+        "status",
+        f"metadata updated wave={outcome.get('wave')} difficulty={outcome.get('difficulty')} priority={outcome.get('priority')}",
+    )
+    return _emit(
+        {
+            "ok": True,
+            "action": "set",
+            "challenge": cid,
+            "wave": updated.get("wave"),
+            "difficulty": updated.get("difficulty"),
+            "priority": updated.get("priority"),
+            "status": updated.get("status"),
+        }
+    )
+
+
+def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    items: list[dict[str, Any]] = []
+    for path in iter_challenge_status_paths(cfg):
+        st = read_status_path(path)
+        if not st:
+            continue
+        cid = st.get("id") or f"{path.parent.parent.name}/{path.parent.name}"
+        status = st.get("status")
+        if status == "abandoned":
+            continue
+        cdir = path.parent
+        if status == "waiting_target":
+            req = st.get("target_request")
+            if not isinstance(req, dict):
+                req_file = cdir / "target_request.json"
+                if req_file.exists():
+                    try:
+                        req = json.loads(req_file.read_text(encoding="utf-8"))
+                    except Exception:
+                        req = None
+            if not isinstance(req, dict):
+                req = {}
+            items.append(
+                {
+                    "type": "waiting_target",
+                    "challenge_id": cid,
+                    "title": st.get("title"),
+                    "hypothesis": req.get("hypothesis") or st.get("last_summary") or "",
+                    "requested_at": req.get("requested_at") or req.get("ts"),
+                    "last_error": st.get("last_error"),
+                    "interaction": get_interaction(st),
+                }
+            )
+        flags = normalize_flags(st)
+        for item in flags:
+            if not item.get("flag"):
+                continue
+            if item.get("verified") and item.get("platform_verified") is not True:
+                items.append(
+                    {
+                        "type": "pending_flag_submission",
+                        "challenge_id": cid,
+                        "title": st.get("title"),
+                        "sub_id": item.get("id"),
+                        "name": item.get("name"),
+                        "flag": item.get("flag"),
+                        "verified": True,
+                        "verified_at": item.get("verified_at"),
+                        "source": item.get("source"),
+                        "status": status,
+                    }
+                )
+        if status == "stuck":
+            items.append(
+                {
+                    "type": "stuck",
+                    "challenge_id": cid,
+                    "title": st.get("title"),
+                    "last_error": st.get("last_error"),
+                    "last_summary": st.get("last_summary"),
+                    "last_next_steps": st.get("last_next_steps"),
+                    "attempts": st.get("attempts"),
+                    "finished_at": st.get("finished_at"),
+                    "interaction": get_interaction(st),
+                }
+            )
+    print(json.dumps(items, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="CTF harness operator control-plane CLI")
+    ap.add_argument("--config", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("target-grant", help="grant a remote target address and requeue")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--host", required=True)
+    p.add_argument("--port", required=True)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("target-release", help="release/remove a granted target address")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("flag-result", help="record platform flag submission result")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--sub", default="main")
+    p.add_argument("--flag", required=True)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--ok", action="store_true")
+    g.add_argument("--fail", action="store_true")
+    p.add_argument("--reason", default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("stop", help="stop current worker and mark stuck")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--reason", default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("requeue", help="requeue a challenge")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--thinking", default=None)
+    p.add_argument("--priority", type=int, default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("note", help="append a human note to notes.md")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--text", required=True)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("abandon", help="mark abandoned (never scheduled again)")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--reason", default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("set", help="update wave/difficulty/priority")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--wave", type=int, default=None)
+    p.add_argument("--difficulty", default=None)
+    p.add_argument("--priority", type=int, default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("pending", help="list items needing operator attention (JSON list)")
+    p.add_argument("--config", default=None)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    top_config = None
+    for i, tok in enumerate(argv):
+        if tok == "--config" and i + 1 < len(argv):
+            top_config = argv[i + 1]
+            break
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    cfg = load_config(top_config or getattr(args, "config", None))
+    ensure_runtime_dirs(cfg)
+    handlers = {
+        "target-grant": cmd_target_grant,
+        "target-release": cmd_target_release,
+        "flag-result": cmd_flag_result,
+        "stop": cmd_stop,
+        "requeue": cmd_requeue,
+        "note": cmd_note,
+        "abandon": cmd_abandon,
+        "set": cmd_set,
+        "pending": cmd_pending,
+    }
+    handler = handlers.get(args.cmd)
+    if handler is None:
+        return _error(str(args.cmd), "unknown command")
+    try:
+        return handler(args, cfg)
+    except Exception as exc:
+        return _error(args.cmd, str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

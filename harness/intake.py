@@ -20,11 +20,16 @@ from typing import Any
 
 from common import (
     DIFFICULTIES,
+    INTERACTIONS,
     atomic_write_json,
     challenge_dir,
+    compute_flag_progress,
     ensure_runtime_dirs,
     load_config,
     log_event,
+    normalize_interaction,
+    normalize_subquestions,
+    normalize_status,
     now_iso,
     path_cfg,
     read_status,
@@ -93,6 +98,9 @@ def create_challenge(
     flag_regex: str | None = None,
     flag_prefix: str | None = None,
     minimal_prompt: bool = False,
+    interaction: str | None = None,
+    subquestions: Any = None,
+    python_env: str | None = None,
     metadata: dict[str, Any] | None = None,
     source: str = "manual",
     force: bool = False,
@@ -132,6 +140,34 @@ def create_challenge(
         meta["flag_prefix"] = flag_prefix
     if minimal_prompt:
         meta["minimal_prompt"] = True
+
+    # Interaction type: static (default) / local / remote. Legacy
+    # metadata.challenge_type (e.g. "dynamic-container") is mapped on read.
+    effective_interaction = normalize_interaction(
+        interaction if interaction is not None else (meta.get("interaction") or meta.get("challenge_type")),
+        meta,
+    )
+    if effective_interaction not in INTERACTIONS:
+        raise ValueError(f"interaction must be one of {INTERACTIONS}, got {effective_interaction!r}")
+    meta["interaction"] = effective_interaction
+
+    sub_input = subquestions
+    if sub_input is None:
+        sub_input = meta.get("subquestions") or meta.get("sub_challenges")
+    normalized_subs = normalize_subquestions(sub_input)
+    if normalized_subs:
+        meta["subquestions"] = normalized_subs
+
+    env_path = python_env if python_env is not None else meta.get("python_env")
+    if env_path:
+        meta["python_env"] = str(env_path)
+    else:
+        venv_python = cdir / "work" / ".venv" / "bin" / "python"
+        if venv_python.exists():
+            try:
+                meta["python_env"] = str(venv_python.relative_to(cdir))
+            except ValueError:
+                meta["python_env"] = str(venv_python)
     meta["attachments"] = copied
 
     ts = now_iso()
@@ -145,24 +181,37 @@ def create_challenge(
         "wave": wave,
         "points": points,
         "tags": tags or [],
+        "interaction": effective_interaction,
+        "subquestions": normalized_subs,
         "status": "todo",
         "flag": None,
         "flag_verified": False,
         "flag_verified_at": None,
+        "flags": [],
         "attempts": 0,
         "max_attempts": meta.get("max_attempts"),
         "worker_pid": None,
         "started_at": None,
         "finished_at": None,
         "elapsed_sec": None,
+        "total_elapsed_sec": 0,
         "container": None,
+        "target": None,
+        "target_request": None,
         "consult_request": None,
         "last_error": None,
+        "last_summary": None,
+        "last_next_steps": None,
+        "notes_updated_at": ts,
+        "last_activity_at": None,
+        "tokens_total": 0,
+        "priority": None,
         "private_note": None,
         "metadata": meta,
         "created_at": ts,
         "updated_at": ts,
     }
+    status = normalize_status(status)
     if not (cdir / "notes.md").exists() or force:
         (cdir / "notes.md").write_text(default_notes(status), encoding="utf-8")
     atomic_write_json(status_path, status)
@@ -259,6 +308,9 @@ def intake_from_bundle(
     flag_regex = meta.get("flag_regex")
     flag_prefix = meta.get("flag_prefix")
     minimal_prompt = bool(meta.get("minimal_prompt") or False)
+    interaction = meta.get("interaction") or meta.get("challenge_type")
+    subquestions = meta.get("subquestions") or meta.get("sub_challenges")
+    python_env = meta.get("python_env")
 
     attachment_names = meta.get("attachments")
     if attachment_names:
@@ -288,6 +340,11 @@ def intake_from_bundle(
             "flag_regex",
             "flag_prefix",
             "minimal_prompt",
+            "interaction",
+            "challenge_type",
+            "subquestions",
+            "sub_challenges",
+            "python_env",
             "attachments",
         }
     }
@@ -305,6 +362,9 @@ def intake_from_bundle(
         flag_regex=flag_regex,
         flag_prefix=flag_prefix,
         minimal_prompt=minimal_prompt,
+        interaction=interaction,
+        subquestions=subquestions,
+        python_env=python_env,
         metadata=extra_meta,
         source=f"inbox:{bundle_dir}",
         force=force,
@@ -331,6 +391,18 @@ def parse_meta_pairs(pairs: list[str] | None) -> dict[str, Any]:
     return out
 
 
+def parse_subquestions_arg(value: str | None) -> Any:
+    if not value:
+        return None
+    p = Path(value)
+    if p.is_file():
+        return _read_meta_file(p)
+    text = value.strip()
+    if text.startswith("[") or text.startswith("{"):
+        return json.loads(text)
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
 def cmd_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     description = args.description or ""
     if args.description_file:
@@ -355,6 +427,11 @@ def cmd_create(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         flag_regex=args.flag_regex,
         flag_prefix=args.flag_prefix,
         minimal_prompt=args.minimal_prompt,
+        interaction=args.interaction or meta.get("interaction") or meta.get("challenge_type"),
+        subquestions=parse_subquestions_arg(args.subquestions)
+        if args.subquestions
+        else (meta.get("subquestions") or meta.get("sub_challenges")),
+        python_env=args.python_env or meta.get("python_env"),
         metadata=meta,
         source="manual",
         force=args.force,
@@ -391,7 +468,13 @@ def cmd_list(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     for status_path in sorted(root.glob("*/*/status.json")):
         st = read_status(cfg, f"{status_path.parent.parent.name}/{status_path.parent.name}")
         if st:
-            print(f"{st['id']:30s} {st['status']:8s} wave={st.get('wave')} diff={st.get('difficulty')} flag={st.get('flag')}")
+            progress = compute_flag_progress(st)
+            extra = f" flags={progress['progress']}" if st.get("subquestions") or (st.get("metadata") or {}).get("subquestions") else ""
+            print(
+                f"{st['id']:30s} {st['status']:8s} wave={st.get('wave')} diff={st.get('difficulty')} "
+                f"interaction={st.get('interaction') or (st.get('metadata') or {}).get('interaction') or 'static'} "
+                f"flag={st.get('flag')}{extra}"
+            )
     return 0
 
 
@@ -417,6 +500,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--meta", action="append", help="extra metadata key=value")
     ap.add_argument("--meta-file", help="JSON/TOML metadata file")
     ap.add_argument("--minimal-prompt", action="store_true")
+    ap.add_argument(
+        "--interaction",
+        choices=list(INTERACTIONS),
+        default=None,
+        help="challenge interaction type (default: static)",
+    )
+    ap.add_argument("--subquestions", default=None, help="JSON list/string or path to JSON/TOML subquestions")
+    ap.add_argument("--python-env", default=None, help="Python interpreter/venv path for solving")
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)

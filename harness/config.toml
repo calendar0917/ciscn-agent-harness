@@ -1,5 +1,10 @@
 # CISCN CTF agent harness configuration.
 # Relative paths are resolved relative to this harness/ directory.
+#
+# Terminology:
+#   sandbox — execution container running an agent/worker (future Docker backend)
+#   target  — platform-issued live challenge instance (interaction = "remote" only)
+# Legacy "container" names/fields are retained as compatibility aliases.
 
 [paths]
 challenges_dir = "../challenges"
@@ -27,12 +32,22 @@ extra_args = []
 #   --tools read,bash,edit,write,grep,find,ls
 
 [worker]
+# Hard timeout enforced by worker.py for the pi child.
 timeout_sec = 1800
 # Used when coordinator enforces a hard kill on the worker wrapper.
 coordinator_grace_sec = 45
+# Notes context budget (long notes are compacted: head + key/summary lines + tail).
 notes_tail_chars = 6000
 # If true, every worker gets the short prompt profile regardless of challenge metadata.
 force_minimal_prompt = false
+# Soft stop-loss budgets per attempt (0 disables a budget). Exceeding either
+# kills the pi child and marks the challenge stuck with the budget reason.
+max_tokens_per_attempt = 300000
+max_wall_sec = 1500
+# Coordinator stall detection window (seconds). No new activity OR notes.md not
+# updated for this long (while no tool call is actively in flight) triggers a
+# worker_stalled event. Set 0 to disable.
+stall_sec = 600
 
 [competition]
 # ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
@@ -54,6 +69,12 @@ retry_penalty = 120
 difficulty_bonus = { triage = 120, easy = 80, medium = 40, hard = 0 }
 requeue_stuck_on_wave3 = true
 max_attempts = 2
+# On stall detection, terminate the current attempt and mark stuck. If false,
+# only log worker_stalled and leave the worker running.
+kill_on_stall = true
+# Per-attempt thinking override list (attempt 1 -> index 0, attempt 2 -> index 1,
+# clamped to the last entry). Empty list uses [pi].thinking for every attempt.
+attempt_thinking = ["low", "high"]
 
 [flag]
 # Generic default flag format. Per-challenge metadata may override with "flag_regex".

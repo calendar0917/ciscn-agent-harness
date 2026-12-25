@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Run one headless pi process for one challenge and parse its result."""
+"""Run one headless pi process for one challenge and parse its result.
+
+The worker streams the pi JSONL event log while the process is running so it
+can (a) write compact entries to `<challenge>/activity.jsonl`, (b) track token
+and wall-clock soft budgets, and (c) stop promptly when the challenge enters
+`waiting_target` (e.g. after a remote target request was recorded).
+"""
 
 from __future__ import annotations
 
@@ -15,21 +21,35 @@ from pathlib import Path
 from typing import Any
 
 from common import (
+    append_activity,
     atomic_write_json,
     challenge_dir,
+    default_sub_id,
     ensure_runtime_dirs,
+    get_interaction,
+    get_subquestions,
     load_config,
     load_prompt,
     log_event,
+    match_subquestion_id,
+    normalize_flags,
+    normalize_status,
     now_iso,
+    parse_iso,
     path_cfg,
     read_status_path,
     slug_of,
+    summarize_notes,
+    sync_legacy_from_flags,
     update_status,
 )
 
+LIVE_BLOCK_RE = re.compile(
+    r"<!--\s*live:start\s*-->.*?<!--\s*live:end\s*-->", re.DOTALL | re.IGNORECASE
+)
 
-def _kill_process_tree(pid: int) -> None:
+
+def _kill_process_tree(pid: int, sig: int = signal.SIGKILL) -> None:
     """Kill a process and its descendants (Linux /proc). Fallback: kill pid."""
     try:
         children_map: dict[int, list[int]] = {}
@@ -39,7 +59,6 @@ def _kill_process_tree(pid: int) -> None:
             p = int(entry.name)
             try:
                 stat = (entry / "stat").read_text()
-                # comm may contain spaces/parens; field after last ')'
                 rest = stat[stat.rfind(")") + 2 :].split()
                 ppid = int(rest[1])
                 children_map.setdefault(ppid, []).append(p)
@@ -53,54 +72,190 @@ def _kill_process_tree(pid: int) -> None:
             stack.extend(children_map.get(cur, []))
         for p in reversed(to_kill):
             try:
-                os.kill(p, signal.SIGKILL)
+                os.kill(p, sig)
             except ProcessLookupError:
                 pass
             except Exception:
                 pass
     except Exception:
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, sig)
         except Exception:
             pass
+
+
+def select_thinking(cfg: dict[str, Any], st: dict[str, Any]) -> str:
+    override = st.get("thinking") or st.get("thinking_override")
+    if override:
+        return str(override)
+    pi_thinking = str((cfg.get("pi") or {}).get("thinking") or "low")
+    sched = cfg.get("scheduling") or {}
+    levels = sched.get("attempt_thinking")
+    if not levels:
+        return pi_thinking
+    if isinstance(levels, str):
+        levels = [levels]
+    levels = [str(x) for x in levels if str(x).strip()]
+    if not levels:
+        return pi_thinking
+    attempt = max(1, int(st.get("attempts") or 1))
+    idx = min(attempt - 1, len(levels) - 1)
+    return levels[idx]
+
+
+def _python_env_hint(cfg: dict[str, Any], st: dict[str, Any], cdir: Path) -> str:
+    meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+    raw = meta.get("python_env") or st.get("python_env")
+    candidate: Path | None = None
+    if raw:
+        p = Path(str(raw))
+        candidate = p if p.is_absolute() else (cdir / p)
+    else:
+        auto = cdir / "work" / ".venv" / "bin" / "python"
+        if auto.exists():
+            candidate = auto
+    if candidate is None:
+        return ""
+    status = "exists" if candidate.exists() else "not found yet"
+    return (
+        f"- python_env: `{candidate}` ({status}); prefer it for scripts that need "
+        f"preinstalled dependencies (e.g. `{candidate} exp/solve.py`).\n"
+    )
+
+
+def _render_interaction_rules(interaction: str, st: dict[str, Any]) -> str:
+    if interaction == "remote":
+        target = st.get("target") if isinstance(st.get("target"), dict) else None
+        if target and target.get("host"):
+            target_line = f"Granted target address: `{target.get('host')}:{target.get('port')}`.\n"
+        else:
+            target_line = "No target address is granted yet in `status.json`.\n"
+        return (
+            "## Interaction: remote (live instance)\n\n"
+            "This challenge needs a live platform-issued instance (called a target). "
+            "The platform/coordinator grants target addresses; you must never invent one.\n"
+            + target_line
+            + "- Use the acquire helper with a concrete one-line exploit hypothesis. It returns "
+            "`TARGET_ACQUIRED ... host=... port=...` when a target address is available, or "
+            "`TARGET_WAITING ...` when no target has been granted yet.\n"
+            "- **After requesting/acquiring, wait for the target address:** if you see `TARGET_WAITING`, "
+            "do not retry in a loop and do not fabricate an address. The helper records "
+            "`target_request.json` and sets `status.json` to `waiting_target`; finish immediately with "
+            "`{\"status\":\"waiting_target\", ...}`. A human/operator will grant the target and requeue you.\n"
+            "- Target slots are globally limited (2). Release the slot immediately when done or when "
+            "switching approach; never hold it while idle or doing offline analysis.\n"
+        )
+    if interaction == "local":
+        return (
+            "## Interaction: local\n\n"
+            "This challenge is solved with local tooling/artifacts in this workspace. "
+            "No live external instance is granted for this challenge, so do not request one.\n"
+        )
+    return (
+        "## Interaction: static (offline)\n\n"
+        "This is an offline challenge with local attachments only. Solve it from `dist/` "
+        "and local tools; no live service is involved.\n"
+    )
+
+
+def _render_helper_commands(cfg: dict[str, Any], st: dict[str, Any], interaction: str) -> str:
+    cid = st["id"]
+    coordinator = Path(cfg["_harness_dir"]) / "coordinator.py"
+    consult = Path(cfg["_harness_dir"]) / "consult.py"
+    py = sys.executable or "python3"
+    lines = ["## Helper commands\n"]
+    if interaction == "remote":
+        lines += [
+            f"- Acquire/request target slot:\n"
+            f"  `{py} {coordinator} ctr-acquire --challenge {cid} --hypothesis \"<concrete hypothesis>\" --ttl 900`\n",
+            f"- Release target slot:\n"
+            f"  `{py} {coordinator} ctr-release --challenge {cid}`\n",
+        ]
+    lines.append(
+        f"- Sanitized consultant request:\n"
+        f"  `{py} {consult} request --challenge {cid} --question \"<neutral technical question>\"`\n"
+    )
+    return "".join(lines)
 
 
 def build_minimal_prompt(st: dict[str, Any], cdir: Path) -> str:
     desc = (st.get("description") or "").strip()
     desc_block = f"\nDescription: {desc}\n" if desc else ""
+    interaction = get_interaction(st)
+    extra = ""
+    if interaction == "remote":
+        target = st.get("target") if isinstance(st.get("target"), dict) else None
+        if target and target.get("host"):
+            extra = f"\nTarget address: {target.get('host')}:{target.get('port')}\n"
+        else:
+            extra = "\nRemote target: if not granted, call ctr-acquire once and finish as waiting_target.\n"
     return (
         "You are solving one local CTF challenge autonomously. Do not ask questions.\n"
         f"Working directory: {cdir}\n"
         f"Challenge: {st.get('title')} ({st.get('id')})\n"
-        f"{desc_block}\n"
+        f"{desc_block}{extra}\n"
         "Use your tools now:\n"
-        "1. Inspect files under dist/ (and work/) to solve the task and find the candidate flag string.\n"
+        "1. Inspect files under dist/ (and work/) to solve the task and find the candidate flag string(s).\n"
         "2. Append a short progress/finding bullet to notes.md.\n"
         "3. Edit status.json in place (keep valid JSON and all existing keys): "
-        'set "status" to "solved" and "flag" to the candidate flag. '
-        'If truly stuck, set "status" to "stuck" and a short "last_error".\n'
+        'set "status" to "solved" and write candidate flags in "flags" '
+        '(and mirror the first into "flag"). If truly stuck, set "status" to "stuck" and a short "last_error".\n'
         "4. End your final reply with exactly one fenced JSON block:\n"
         '```json\n{"status":"solved","flag":"<candidate>","summary":"one line","next_steps":""}\n```\n'
     )
 
 
 def build_full_prompt(cfg: dict[str, Any], st: dict[str, Any], cdir: Path) -> str:
+    st = normalize_status(st)
+    interaction = get_interaction(st)
     base = load_prompt(cfg, "base.md")
+    base = base.replace("{{INTERACTION_RULES}}", _render_interaction_rules(interaction, st).strip())
+    base = base.replace(
+        "{{HELPER_COMMANDS}}", _render_helper_commands(cfg, st, interaction).strip()
+    )
+
     cat = st.get("category") or "misc"
     playbook_path = path_cfg(cfg, "prompts_dir") / f"{cat}.md"
     if not playbook_path.is_file():
         playbook_path = path_cfg(cfg, "prompts_dir") / "misc.md"
     playbook = playbook_path.read_text(encoding="utf-8") if playbook_path.is_file() else ""
+    if interaction != "remote":
+        playbook = LIVE_BLOCK_RE.sub("", playbook)
+
     notes_path = cdir / "notes.md"
-    notes_tail = ""
+    notes_section = "(empty)"
     if notes_path.is_file():
         text = notes_path.read_text(encoding="utf-8", errors="replace")
         limit = int((cfg.get("worker") or {}).get("notes_tail_chars", 6000))
-        notes_tail = text[-limit:]
+        notes_section = summarize_notes(text, limit) or "(empty)"
+
     cid = st["id"]
-    coordinator = Path(cfg["_harness_dir"]) / "coordinator.py"
-    consult = Path(cfg["_harness_dir"]) / "consult.py"
-    py = sys.executable or "python3"
+    subs = get_subquestions(st)
+    sub_block = ""
+    if subs:
+        lines = ["## Subquestions (record flags with these ids)"]
+        for sq in subs:
+            pts = f" (points={sq.get('points')})" if sq.get("points") is not None else ""
+            lines.append(f"- id `{sq['id']}`: {sq.get('name')}{pts}")
+        sub_block = "\n".join(lines) + "\n\n"
+
+    py_env = _python_env_hint(cfg, st, cdir)
+    retry_block = ""
+    if st.get("last_error") or st.get("last_summary") or st.get("last_next_steps") or int(st.get("attempts") or 0) > 1:
+        retry_block = (
+            "## Previous attempt context (use this to avoid repeating work)\n\n"
+            f"- previous error / reason: {st.get('last_error') or '-'}\n"
+            f"- previous summary: {st.get('last_summary') or '-'}\n"
+            f"- previous next_steps: {st.get('last_next_steps') or '-'}\n\n"
+        )
+
+    target_block = ""
+    if interaction == "remote" and isinstance(st.get("target"), dict) and st["target"].get("host"):
+        target_block = (
+            f"- target: `{st['target'].get('host')}:{st['target'].get('port')}` "
+            f"(granted_at {st['target'].get('granted_at')})\n"
+        )
+
     parts = [
         base.strip(),
         f"\n# Current challenge metadata\n\n"
@@ -110,37 +265,36 @@ def build_full_prompt(cfg: dict[str, Any], st: dict[str, Any], cdir: Path) -> st
         f"- difficulty: {st.get('difficulty')}\n"
         f"- wave: {st.get('wave')}\n"
         f"- points: {st.get('points')}\n"
+        f"- interaction: {interaction}\n"
         f"- tags: {', '.join(st.get('tags') or []) or '-'}\n"
         f"- attempt: {st.get('attempts', 0)}\n"
-        f"- workspace: `{cdir}`\n\n"
-        f"## Description\n\n{(st.get('description') or '(none)').strip()}\n\n"
-        f"## Existing notes (tail)\n\n{notes_tail or '(empty)'}\n\n"
-        f"## Helper commands\n\n"
-        f"- Container acquire:\n"
-        f"  `{py} {coordinator} ctr-acquire --challenge {cid} --hypothesis \"<concrete hypothesis>\" --ttl 900`\n"
-        f"- Container release:\n"
-        f"  `{py} {coordinator} ctr-release --challenge {cid}`\n"
-        f"- Sanitized consultant request:\n"
-        f"  `{py} {consult} request --challenge {cid} --question \"<neutral technical question>\"`\n",
+        f"- workspace: `{cdir}`\n"
+        + py_env
+        + target_block
+        + "\n"
+        + sub_block
+        + f"## Description\n\n{(st.get('description') or '(none)').strip()}\n\n"
+        + retry_block
+        + f"## Existing notes (structured/compacted when long)\n\n{notes_section}\n",
     ]
-    if playbook:
+    if playbook.strip():
         parts.append(f"\n# Category playbook: {cat}\n\n{playbook.strip()}\n")
     return "\n".join(parts).strip() + "\n"
 
 
-def build_pi_command(cfg: dict[str, Any], prompt: str) -> list[str]:
+def build_pi_command(cfg: dict[str, Any], prompt: str, *, thinking: str | None = None) -> list[str]:
     pi = cfg.get("pi") or {}
     exe = pi.get("executable") or "pi"
     cmd = [exe]
     provider = pi.get("provider") or ""
     model = pi.get("model") or ""
-    thinking = pi.get("thinking") or "low"
+    think = thinking or pi.get("thinking") or "low"
     if provider:
         cmd += ["--provider", str(provider)]
     if model:
         cmd += ["--model", str(model)]
-    if thinking:
-        cmd += ["--thinking", str(thinking)]
+    if think:
+        cmd += ["--thinking", str(think)]
     cmd += [
         "--mode",
         "json",
@@ -163,7 +317,6 @@ def build_pi_command(cfg: dict[str, Any], prompt: str) -> list[str]:
 
 def _clean_env(cfg: dict[str, Any]) -> dict[str, str]:
     env = dict(os.environ)
-    # Do not leak parent pi shell session metadata into the nested worker pi.
     for key in (
         "PI_SESSION_ID",
         "PI_SESSION_FILE",
@@ -187,26 +340,164 @@ def _clean_env(cfg: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def parse_events(events_path: Path) -> dict[str, Any]:
-    final_text = ""
-    usage: dict[str, Any] = {}
-    stop_reason: str | None = None
-    error_message: str | None = None
-    tool_counts: dict[str, int] = {}
-    event_count = 0
-    settled_aborted: bool | None = None
-    retry_errors: list[str] = []
-    if not events_path.exists():
+def _usage_total(usage: dict[str, Any] | None) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    total = usage.get("totalTokens")
+    if isinstance(total, (int, float)) and total > 0:
+        return int(total)
+    return int(usage.get("input") or 0) + int(usage.get("output") or 0)
+
+
+def _compact_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "input": int(usage.get("input") or 0),
+        "output": int(usage.get("output") or 0),
+        "cacheRead": int(usage.get("cacheRead") or 0),
+        "total": _usage_total(usage),
+    }
+
+
+def _summarize_args(args: Any) -> str:
+    if not isinstance(args, dict):
+        return str(args)[:160]
+    for key in ("command", "cmd", "path", "file_path", "pattern", "query", "question"):
+        if key in args and args[key] not in (None, ""):
+            val = str(args[key]).replace("\n", " ").strip()
+            return val[:180]
+    return json.dumps(args, ensure_ascii=False)[:180]
+
+
+def _summarize_tool_result(result: Any) -> str:
+    if not isinstance(result, dict):
+        return str(result)[:160]
+    content = result.get("content")
+    texts: list[str] = []
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                texts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                texts.append(item)
+    elif isinstance(content, str):
+        texts.append(content)
+    text = " ".join(texts).replace("\n", " ").strip()
+    if not text:
+        text = json.dumps(result, ensure_ascii=False)
+    return text[:180]
+
+
+class StreamParser:
+    """Incremental parser for pi --mode json JSONL events."""
+
+    def __init__(self) -> None:
+        self.final_text = ""
+        self.usage: dict[str, Any] = {}
+        self.stop_reason: str | None = None
+        self.error_message: str | None = None
+        self.tool_counts: dict[str, int] = {}
+        self.event_count = 0
+        self.settled_aborted: bool | None = None
+        self.retry_errors: list[str] = []
+        self.attempt_tokens = 0
+
+    def feed_record(self, rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Update parser state; return lightweight activity events to emit."""
+        events: list[tuple[str, dict[str, Any]]] = []
+        if not isinstance(rec, dict):
+            return events
+        self.event_count += 1
+        rtype = rec.get("type")
+        if rtype == "message_end":
+            msg = rec.get("message") or {}
+            if msg.get("role") == "assistant":
+                content = msg.get("content")
+                texts: list[str] = []
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            texts.append(str(item.get("text") or ""))
+                self.final_text = "".join(texts)
+                self.stop_reason = msg.get("stopReason") or msg.get("stop_reason") or self.stop_reason
+                if msg.get("errorMessage"):
+                    self.error_message = str(msg.get("errorMessage"))
+                if msg.get("usage"):
+                    self.usage = msg.get("usage") or self.usage
+                    self.attempt_tokens = max(self.attempt_tokens, _usage_total(self.usage))
+                    events.append(
+                        (
+                            "worker",
+                            {
+                                "summary": f"assistant turn stop={self.stop_reason} tokens_total={self.attempt_tokens}",
+                                "tokens": _compact_usage(self.usage),
+                            },
+                        )
+                    )
+        elif rtype == "message_update":
+            if rec.get("usage"):
+                self.usage = rec.get("usage") or self.usage
+                self.attempt_tokens = max(self.attempt_tokens, _usage_total(self.usage))
+        elif rtype == "tool_execution_start":
+            name = str(rec.get("toolName") or "?")
+            self.tool_counts[name] = self.tool_counts.get(name, 0) + 1
+            events.append(
+                (
+                    "tool",
+                    {
+                        "tool": name,
+                        "phase": "start",
+                        "tool_call_id": rec.get("toolCallId"),
+                        "summary": f"{name}: {_summarize_args(rec.get('args'))}",
+                    },
+                )
+            )
+        elif rtype == "tool_execution_end":
+            name = str(rec.get("toolName") or "?")
+            result = rec.get("result")
+            err = bool(rec.get("isError"))
+            dur = rec.get("durationMs")
+            events.append(
+                (
+                    "tool",
+                    {
+                        "tool": name,
+                        "phase": "end",
+                        "tool_call_id": rec.get("toolCallId"),
+                        "summary": f"{name} {'ERROR' if err else 'done'}: {_summarize_tool_result(result)}"
+                        + (f" ({dur}ms)" if dur is not None else ""),
+                    },
+                )
+            )
+        elif rtype == "agent_settled":
+            self.settled_aborted = bool(rec.get("aborted"))
+        elif rtype == "auto_retry_end":
+            if not rec.get("success"):
+                msg = str(rec.get("finalError") or "retry failed")
+                self.retry_errors.append(msg)
+                events.append(("worker", {"summary": f"auto_retry failed: {msg}"}))
+        return events
+
+    def as_dict(self) -> dict[str, Any]:
         return {
-            "final_text": "",
-            "usage": {},
-            "stop_reason": None,
-            "error_message": "no events file",
-            "tool_counts": {},
-            "event_count": 0,
-            "settled_aborted": None,
-            "retry_errors": [],
+            "final_text": self.final_text,
+            "usage": self.usage,
+            "stop_reason": self.stop_reason,
+            "error_message": self.error_message,
+            "tool_counts": self.tool_counts,
+            "event_count": self.event_count,
+            "settled_aborted": self.settled_aborted,
+            "retry_errors": self.retry_errors,
         }
+
+
+def parse_events(events_path: Path) -> dict[str, Any]:
+    parser = StreamParser()
+    if not events_path.exists():
+        out = parser.as_dict()
+        out["error_message"] = "no events file"
+        return out
     with events_path.open("r", encoding="utf-8", errors="replace") as f:
         for line in f:
             line = line.strip()
@@ -216,55 +507,14 @@ def parse_events(events_path: Path) -> dict[str, Any]:
                 rec = json.loads(line)
             except Exception:
                 continue
-            if not isinstance(rec, dict):
-                continue
-            event_count += 1
-            rtype = rec.get("type")
-            if rtype == "message_end":
-                msg = rec.get("message") or {}
-                if msg.get("role") == "assistant":
-                    content = msg.get("content")
-                    texts: list[str] = []
-                    if isinstance(content, str):
-                        texts.append(content)
-                    elif isinstance(content, list):
-                        for item in content:
-                            if isinstance(item, dict) and item.get("type") == "text":
-                                texts.append(str(item.get("text") or ""))
-                    final_text = "".join(texts)
-                    stop_reason = msg.get("stopReason") or msg.get("stop_reason") or stop_reason
-                    if msg.get("errorMessage"):
-                        error_message = str(msg.get("errorMessage"))
-                    if msg.get("usage"):
-                        usage = msg.get("usage") or usage
-            elif rtype == "message_update":
-                if rec.get("usage"):
-                    usage = rec.get("usage") or usage
-            elif rtype == "tool_execution_start":
-                name = str(rec.get("toolName") or "?")
-                tool_counts[name] = tool_counts.get(name, 0) + 1
-            elif rtype == "agent_settled":
-                settled_aborted = bool(rec.get("aborted"))
-            elif rtype == "auto_retry_end":
-                if not rec.get("success"):
-                    retry_errors.append(str(rec.get("finalError") or "retry failed"))
-    return {
-        "final_text": final_text,
-        "usage": usage,
-        "stop_reason": stop_reason,
-        "error_message": error_message,
-        "tool_counts": tool_counts,
-        "event_count": event_count,
-        "settled_aborted": settled_aborted,
-        "retry_errors": retry_errors,
-    }
+            parser.feed_record(rec)
+    return parser.as_dict()
 
 
 def extract_structured_result(text: str) -> dict[str, Any] | None:
     candidates: list[str] = []
     for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text or "", re.DOTALL | re.IGNORECASE):
         candidates.append(match.group(1))
-    # Fallback: scan JSON objects from the end.
     decoder = json.JSONDecoder()
     stripped = (text or "").strip()
     idx = len(stripped)
@@ -286,9 +536,17 @@ def extract_structured_result(text: str) -> dict[str, Any] | None:
             obj = json.loads(raw)
         except Exception:
             continue
-        if isinstance(obj, dict) and ("status" in obj or "flag" in obj):
+        if isinstance(obj, dict) and ("status" in obj or "flag" in obj or "flags" in obj):
             return obj
     return None
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
 
 
 def run_challenge(cfg: dict[str, Any], cid: str) -> int:
@@ -300,9 +558,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         print(f"error: challenge status.json not found for {cid}", file=sys.stderr)
         return 2
 
-    if (cfg.get("worker") or {}).get("force_minimal_prompt") or (st.get("metadata") or {}).get(
-        "minimal_prompt"
-    ):
+    worker_cfg = cfg.get("worker") or {}
+    if worker_cfg.get("force_minimal_prompt") or (st.get("metadata") or {}).get("minimal_prompt"):
         prompt = build_minimal_prompt(st, cdir)
         profile = "minimal"
     else:
@@ -317,7 +574,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     stderr_path = logs_dir / f"{slug}.stderr.log"
     prompt_path.write_text(prompt, encoding="utf-8")
 
-    # Mark running (coordinator may already have done so).
+    base_tokens = int(st.get("tokens_total") or 0)
+    notes_path = cdir / "notes.md"
+    notes_sig = _file_signature(notes_path)
+
     def mark_running(s: dict[str, Any]) -> None:
         s["status"] = "running"
         s["worker_pid"] = os.getpid()
@@ -325,15 +585,71 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             s["started_at"] = now_iso()
         s["prompt_file"] = str(prompt_path)
         s["prompt_profile"] = profile
+        s["notes_updated_at"] = now_iso()
+        s["last_activity_at"] = s.get("last_activity_at") or now_iso()
 
     update_status(cfg, cid, mark_running)
+    append_activity(
+        cfg,
+        cid,
+        "worker",
+        f"worker started attempt={int(st.get('attempts') or 0)} profile={profile}",
+        update=False,
+    )
     log_event(cfg, "worker_started", challenge_id=cid, pid=os.getpid(), profile=profile, cwd=str(cdir))
 
-    cmd = build_pi_command(cfg, prompt)
-    timeout = int((cfg.get("worker") or {}).get("timeout_sec", 1800))
+    thinking = select_thinking(cfg, st)
+    cmd = build_pi_command(cfg, prompt, thinking=thinking)
+    timeout = int(worker_cfg.get("timeout_sec", 1800))
+    max_wall = float(worker_cfg.get("max_wall_sec") or 0)
+    max_tokens = int(worker_cfg.get("max_tokens_per_attempt") or 0)
     t0 = time.monotonic()
+
+    parser = StreamParser()
     timed_out = False
+    budget_reason: str | None = None
+    waiting_target_interrupted = False
     returncode: int | None = None
+
+    def check_notes() -> None:
+        nonlocal notes_sig
+        sig = _file_signature(notes_path)
+        if sig is not None and sig != notes_sig:
+            notes_sig = sig
+            summary = f"notes.md updated ({sig[1]} bytes)"
+            append_activity(cfg, cid, "note", summary)
+
+    def emit_events(events: list[tuple[str, dict[str, Any]]]) -> None:
+        for kind, payload in events:
+            summary = payload.pop("summary", "")
+            tool = payload.pop("tool", None)
+            tokens = payload.pop("tokens", None)
+            append_activity(cfg, cid, kind, summary, tool=tool, tokens=tokens, **payload)
+
+    def update_tokens_status() -> None:
+        total = base_tokens + parser.attempt_tokens
+        try:
+            update_status(
+                cfg,
+                cid,
+                lambda s: s.__setitem__("tokens_total", max(int(s.get("tokens_total") or 0), total)),
+            )
+        except FileNotFoundError:
+            pass
+
+    def stop_pi(sig: int = signal.SIGKILL) -> None:
+        nonlocal returncode
+        if proc.poll() is None:
+            _kill_process_tree(proc.pid, sig)
+            try:
+                returncode = proc.wait(timeout=3)
+            except Exception:
+                _kill_process_tree(proc.pid, signal.SIGKILL)
+                try:
+                    returncode = proc.wait(timeout=3)
+                except Exception:
+                    returncode = -9
+
     with events_path.open("w", encoding="utf-8") as out_f, stderr_path.open("w", encoding="utf-8") as err_f:
         proc = subprocess.Popen(
             cmd,
@@ -343,17 +659,92 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             stdout=out_f,
             stderr=err_f,
         )
+        read_fh = events_path.open("r", encoding="utf-8", errors="replace")
+        buffer = ""
+        last_status_check = 0.0
+        last_notes_check = 0.0
         try:
-            returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_tree(proc.pid)
-            try:
-                returncode = proc.wait(timeout=5)
-            except Exception:
-                returncode = -9
+            while True:
+                chunk = read_fh.read()
+                if chunk:
+                    buffer += chunk
+                    while "\n" in buffer:
+                        line, buffer = buffer.split("\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        emit_events(parser.feed_record(rec))
+                now = time.monotonic()
+                elapsed = now - t0
+                if parser.attempt_tokens:
+                    update_tokens_status()
+                if now - last_notes_check >= 0.5:
+                    last_notes_check = now
+                    check_notes()
+                if now - last_status_check >= 0.5:
+                    last_status_check = now
+                    current = read_status_path(status_path)
+                    if current and current.get("status") == "waiting_target":
+                        waiting_target_interrupted = True
+                        append_activity(
+                            cfg,
+                            cid,
+                            "status",
+                            "waiting_target detected; stopping pi and exiting normally",
+                        )
+                        stop_pi(signal.SIGTERM)
+                        break
+                rc = proc.poll()
+                if rc is not None:
+                    returncode = rc
+                    break
+                if elapsed > timeout:
+                    timed_out = True
+                    append_activity(cfg, cid, "worker", f"hard timeout after {int(elapsed)}s")
+                    stop_pi()
+                    break
+                if max_wall > 0 and elapsed > max_wall:
+                    budget_reason = f"wall budget exceeded: {elapsed:.0f}s > max_wall_sec={max_wall:g}s"
+                    append_activity(cfg, cid, "worker", budget_reason)
+                    stop_pi()
+                    break
+                if max_tokens > 0 and parser.attempt_tokens > max_tokens:
+                    budget_reason = (
+                        f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens}"
+                    )
+                    append_activity(cfg, cid, "worker", budget_reason)
+                    stop_pi()
+                    break
+                time.sleep(0.2)
+            # Final drain of complete/partial lines.
+            tail = read_fh.read()
+            if tail:
+                buffer += tail
+            for line in buffer.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                emit_events(parser.feed_record(rec))
+        finally:
+            read_fh.close()
+
     duration = round(time.monotonic() - t0, 2)
-    parsed = parse_events(events_path)
+    check_notes()
+    if budget_reason is None and max_wall > 0 and duration > max_wall:
+        budget_reason = f"wall budget exceeded: {duration:.0f}s > max_wall_sec={max_wall:g}s"
+    if budget_reason is None and max_tokens > 0 and parser.attempt_tokens > max_tokens:
+        budget_reason = (
+            f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens}"
+        )
+    parsed = parser.as_dict()
     structured = extract_structured_result(parsed.get("final_text") or "")
     stderr_tail = ""
     try:
@@ -361,13 +752,22 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     except Exception:
         pass
 
+    if returncode is None:
+        try:
+            returncode = proc.poll()
+        except Exception:
+            returncode = None
+
     result = {
         "challenge_id": cid,
         "ts": now_iso(),
         "command": cmd[:-1] + ["<prompt>"],
         "prompt_profile": profile,
+        "thinking": thinking,
         "duration_sec": duration,
         "timed_out": timed_out,
+        "budget_exceeded": budget_reason,
+        "waiting_target_interrupted": waiting_target_interrupted,
         "returncode": returncode,
         "events_file": str(events_path),
         "stderr_file": str(stderr_path),
@@ -393,33 +793,120 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         or bool(parsed.get("retry_errors"))
     )
 
+    attempt_tokens = parser.attempt_tokens
+    total_tokens = base_tokens + attempt_tokens
+    candidate_flags: list[dict[str, Any]] = []
+
     def apply_result(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
         s["worker_pid"] = None
-        # Verification is coordinator-only; ignore any flag_verified edits by the model.
-        s["flag_verified"] = False
-        s["flag_verified_at"] = None
         s["last_result_file"] = str(result_path)
         s["last_duration_sec"] = duration
         s["last_usage"] = parsed.get("usage")
         s["last_stop_reason"] = parsed.get("stop_reason")
-        flag_from_struct = ""
+        s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_tokens)
+        s["last_activity_at"] = now_iso()
+
+        flags = normalize_flags(s)
+        # Worker-side cannot self-certify verification; coordinator/ops decide.
+        for it in flags:
+            it["verified"] = False
+            it["verified_at"] = None
+
+        def add_candidate(raw_id: Any, raw_flag: Any, extra: dict[str, Any] | None = None) -> None:
+            flag = str(raw_flag or "").strip()
+            if not flag:
+                return
+            subs = get_subquestions(s)
+            if raw_id in (None, ""):
+                sid = default_sub_id(s) if subs else "main"
+            else:
+                matched = match_subquestion_id(s, raw_id)
+                sid = matched if matched else str(raw_id)
+            for existing in flags:
+                if str(existing.get("id")) == sid and existing.get("flag") == flag:
+                    if extra:
+                        existing.update({k: v for k, v in extra.items() if v is not None})
+                    return
+            entry: dict[str, Any] = {
+                "id": sid,
+                "name": sid,
+                "flag": flag,
+                "verified": False,
+                "verified_at": None,
+                "reason": None,
+                "source": "worker",
+            }
+            if extra:
+                entry.update({k: v for k, v in extra.items() if v is not None})
+            for sq in get_subquestions(s):
+                if sq["id"] == sid:
+                    entry["name"] = sq.get("name") or sid
+            flags.append(entry)
+
         if isinstance(structured, dict):
-            flag_from_struct = str(structured.get("flag") or "").strip()
-        if flag_from_struct and not s.get("flag"):
-            s["flag"] = flag_from_struct
+            items = structured.get("flags")
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        add_candidate(item.get("id", item.get("sub_id")), item.get("flag"))
+                    elif isinstance(item, str):
+                        add_candidate(None, item)
+            if structured.get("flag") or structured.get("candidate_flag"):
+                add_candidate(
+                    structured.get("id", structured.get("sub_id")),
+                    structured.get("flag") or structured.get("candidate_flag"),
+                )
+        s["flags"] = flags
+        sync_legacy_from_flags(s)
+        candidate_flags.extend(
+            {"id": it["id"], "flag": it["flag"]} for it in flags if str(it.get("flag") or "").strip()
+        )
+
         current = s.get("status")
-        if current in ("solved", "solved_candidate") and (s.get("flag") or "").strip():
-            # Keep the candidate for coordinator verification.
-            s["status"] = "solved"
-            s.pop("last_error", None)
+        status_struct = (
+            str(structured.get("status") or "").lower() if isinstance(structured, dict) else ""
+        )
+        has_candidate = bool(candidate_flags)
+
+        if (
+            waiting_target_interrupted
+            or current == "waiting_target"
+            or status_struct == "waiting_target"
+        ):
+            s["status"] = "waiting_target"
+            s["last_error"] = s.get("last_error") or "waiting for target address"
+            s["finished_at"] = now_iso()
+            if isinstance(structured, dict):
+                s["last_summary"] = str(structured.get("summary") or s.get("last_summary") or "")[:500]
+                if structured.get("next_steps"):
+                    s["last_next_steps"] = str(structured.get("next_steps"))[:500]
             return
-        status_struct = str((structured or {}).get("status") or "").lower() if isinstance(structured, dict) else ""
-        if timed_out:
+
+        if current == "abandoned":
+            s["finished_at"] = s.get("finished_at") or now_iso()
+            return
+
+        if status_struct and isinstance(structured, dict):
+            s["last_summary"] = str(structured.get("summary") or "")[:500]
+            if structured.get("next_steps"):
+                s["last_next_steps"] = str(structured.get("next_steps"))[:500]
+
+        if budget_reason:
+            s["status"] = "stuck"
+            s["last_error"] = budget_reason
+        elif timed_out:
             s["status"] = "stuck"
             s["last_error"] = f"pi timeout after {timeout}s"
-        elif status_struct == "solved" and (s.get("flag") or "").strip():
+        elif current in ("solved", "solved_candidate") and has_candidate:
             s["status"] = "solved"
             s.pop("last_error", None)
+        elif status_struct == "solved" and has_candidate:
+            s["status"] = "solved"
+            s.pop("last_error", None)
+        elif status_struct == "partial" and has_candidate:
+            s["status"] = "partial"
+            s["last_error"] = str((structured or {}).get("summary") or "worker reported partial")[:300]
         elif status_struct == "stuck":
             s["status"] = "stuck"
             summary = str((structured or {}).get("summary") or "worker reported stuck")
@@ -439,12 +926,25 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         else:
             s["status"] = "stuck"
             s["last_error"] = "worker ended without solved status"
-        if isinstance(structured, dict):
-            s["last_summary"] = str(structured.get("summary") or "")[:500]
-            if structured.get("next_steps"):
-                s["last_next_steps"] = str(structured.get("next_steps"))[:500]
+        if s.get("status") in ("solved", "partial", "stuck", "waiting_target"):
+            s["finished_at"] = now_iso()
 
-    update_status(cfg, cid, apply_result)
+    updated = update_status(cfg, cid, apply_result)
+    for item in candidate_flags:
+        append_activity(
+            cfg,
+            cid,
+            "flag",
+            f"candidate flag recorded id={item['id']} flag={item['flag']}",
+            update=False,
+        )
+    append_activity(
+        cfg,
+        cid,
+        "status",
+        f"worker finished status={updated.get('status')} duration={duration}s tokens={total_tokens}",
+        update=False,
+    )
     log_event(
         cfg,
         "worker_finished",
@@ -452,9 +952,13 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         duration_sec=duration,
         returncode=returncode,
         timed_out=timed_out,
-        status=(read_status_path(status_path) or {}).get("status"),
+        budget_exceeded=budget_reason,
+        waiting_target=waiting_target_interrupted,
+        status=updated.get("status"),
     )
-    return 0 if not timed_out and returncode == 0 else 1
+    if waiting_target_interrupted:
+        return 0
+    return 0 if not timed_out and not budget_reason and returncode == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:

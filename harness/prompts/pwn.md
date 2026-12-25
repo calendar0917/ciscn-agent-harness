@@ -29,8 +29,10 @@ PY
 1. Confirm crash/control with local run in `work/` (`python3 exp/probe.py`), use `gdb -q -batch -ex 'run' -ex 'bt'` or pwndbg.
 2. Determine offset with cyclic pattern (`pwn cyclic 200` / `pwn cyclic -l <eip>`), or `gef`/`pwndbg` patterns.
 3. Choose primitive: ret2win, ret2libc (leak GOT via puts/write), ROP (`ROPgadget --binary bin --only 'pop|ret' | head -100`), format string (`%p` leak + `%n` write), heap (`glibc` tcache/unsorted leak, `one_gadget libc.so.6`), SROP, FSOP.
-4. Write `exp/solve.py` using pwntools; parameterize `HOST`/`PORT` from env/argv.
-5. Local test with `process('./dist/bin')`, then if a dynamic container/target is provided, acquire a slot **only when ready to test the live exploit hypothesis** and release right after.
+4. Write `exp/solve.py` using pwntools; parameterize HOST/PORT from env/argv (keep local mode working without a live service).
+<!-- live:start -->
+5. Local test with `process('./dist/bin')`, then if a live target is provided, acquire a target slot **only when ready to test the live exploit hypothesis** and release right after.
+<!-- live:end -->
 
 ## Common commands
 ```bash
@@ -45,5 +47,7 @@ python3 -c "from pwn import *; print(cyclic(200))"
 ## Pitfalls
 - Stack alignment before `system`/`execve` (ret gadget).
 - newline/`\x00` restrictions in input functions.
-- Container-only targets: test payload offline first; release slot immediately after live verification.
+<!-- live:start -->
+- Live-only targets: test payload offline first; release the target slot immediately after live verification.
+<!-- live:end -->
 - Update `notes.md` after each leak/offset/primitive; put final reproducible script in `exp/solve.py`.

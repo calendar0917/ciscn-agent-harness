@@ -10,6 +10,7 @@ readelf -hW dist/<bin>; readelf -sW dist/<bin> | head -60
 ```
 - Identify language/packer: PE (`pefile`), .NET (`dnSpy`/`ilspycmd`), Go/Rust symbols, PyInstaller (`pyinstxtractor`), Java (`jar tf`, `jadx`/`cfr`), APK (`jadx`), Wasm (`wasm2wat`), VM/bytecode custom.
 - Check for packing/obfuscation (`upx -d`, section entropy script, `binwalk`). Log findings in `notes.md` before going deeper.
+- Wasm: inspect `.wasm.map` source maps (may contain original AssemblyScript/TypeScript source), and load `.js` glue code directly with `node` as an oracle (you can stub `Date.now` etc. to reproduce checks).
 
 ## Unpack / decompile
 ```bash
@@ -20,7 +21,7 @@ binwalk -e dist/<bin> 2>/dev/null || true
 analyzeHeadless /tmp/ghidra_proj proj -import ../dist/<bin> -postScript /dev/null 2>&1 | tail -40
 # Rizin/radare2 quick pass:
 rizin -q -c 'aaa; afl' -c 'q' dist/<bin> | head -100
-# gdb batch / objdump targeted:
+# gdb batch / objdump focused:
 objdump -d -M intel dist/<bin> > work/disasm.txt
 grep -nE "call|jmp|cmp" work/disasm.txt | head -80
 ```
@@ -48,4 +49,6 @@ gdb -q -batch -ex 'set pagination off' -ex 'b main' -ex run -ex 'info functions'
 
 ## Pitfalls
 - Never cat full disassembly/decompiler output; grep/slice with scripts and summarize in `notes.md`.
-- Verify recovered input by running the binary locally; if remote/dynamic target is required, only acquire a container slot right before sending the solved input, then release.
+<!-- live:start -->
+- Verify recovered input by running the binary locally; if a remote target is required, only acquire a target slot right before sending the solved input, then release.
+<!-- live:end -->

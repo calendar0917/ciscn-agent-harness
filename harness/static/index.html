@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CISCN Harness · 指挥台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230c131c'/%3E%3Cpath d='M32 10l18 8v14c0 11-7.5 18.5-18 22-10.5-3.5-18-11-18-22V18z' fill='none' stroke='%234da3ff' stroke-width='4'/%3E%3Cpath d='M23 33l6 6 12-14' fill='none' stroke='%2338d39f' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <div class="top-row">
+        <div class="brand">
+          <span class="brand-mark" id="brand-mark"></span>
+          <div class="brand-text">
+            <h1>CTF Harness 指挥台</h1>
+            <div class="brand-sub">
+              <span id="conn-state" class="conn conn-connecting"><span class="conn-dot"></span><span id="conn-text">连接中…</span></span>
+              <span class="muted-dot">·</span>
+              <span id="ops-badge" class="muted">ops 检查中…</span>
+            </div>
+          </div>
+        </div>
+        <div class="top-meta">
+          <div class="meta-box">
+            <span class="meta-label">系统时间</span>
+            <span id="clock-view" class="mono meta-value">--:--:--</span>
+          </div>
+          <div class="meta-box">
+            <span class="meta-label" id="elapsed-label">比赛已进行</span>
+            <span id="elapsed-view" class="mono meta-value">--:--:--</span>
+          </div>
+          <div class="meta-box wave-meta">
+            <span class="meta-label">当前波次</span>
+            <span id="wave-view" class="badge badge-wave">—</span>
+          </div>
+          <button id="sound-toggle" class="ghost-btn sound-btn" type="button" title="新 flag / 新待办提示音（默认静音）" aria-pressed="false">
+            <span id="sound-icon" class="icon"></span><span id="sound-text">提示音 关</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="overview-row">
+        <div class="overview-block status-block">
+          <div class="overview-title">题目状态 <span id="total-challenges" class="muted">0 题</span></div>
+          <div id="status-strip" class="status-strip"></div>
+        </div>
+        <div class="overview-card stat-flags">
+          <div class="overview-title">Flag 进度</div>
+          <div class="stat-pair">
+            <div class="stat-cell">
+              <span id="verified-flags" class="stat-num tone-success">0</span>
+              <span class="stat-label">已验证</span>
+            </div>
+            <div class="stat-sep"></div>
+            <div class="stat-cell">
+              <span id="confirmed-flags" class="stat-num tone-info">0</span>
+              <span class="stat-label">平台确认</span>
+            </div>
+          </div>
+        </div>
+        <div class="overview-card stat-slots">
+          <div class="overview-title">靶机槽位 <span id="slots-count" class="muted">0/2</span></div>
+          <div id="slots-view" class="slots-view"></div>
+        </div>
+        <div class="overview-card stat-workers">
+          <div class="overview-title">Active Workers</div>
+          <div class="stat-inline">
+            <span id="active-workers" class="stat-num tone-info">0</span>
+            <span id="workers-limit" class="stat-label">/ 6</span>
+          </div>
+        </div>
+        <div class="overview-card stat-tokens">
+          <div class="overview-title">Token 消耗</div>
+          <div class="stat-inline">
+            <span id="tokens-total" class="stat-num">0</span>
+            <span id="tokens-rate" class="stat-label">0 /min</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div id="error-banner" class="error-banner hidden">
+    <span id="error-banner-text">连接失败</span>
+    <button id="error-banner-retry" class="btn btn-sm" type="button">重试</button>
+  </div>
+
+  <main class="layout">
+    <section class="main-col">
+      <section id="pending-section" class="panel pending-panel">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <span class="section-icon" id="pending-icon"></span>
+            <h2>人工待办队列</h2>
+            <span id="pending-total" class="badge">0</span>
+            <span id="pending-source" class="badge badge-source"></span>
+          </div>
+          <div id="pending-summary" class="pending-summary"></div>
+        </div>
+        <div id="pending-notice" class="pending-notice hidden"></div>
+        <div id="pending-list" class="pending-list"></div>
+      </section>
+
+      <section id="challenges-section" class="panel challenges-panel">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <span class="section-icon" id="challenges-icon"></span>
+            <h2>题目列表</h2>
+            <span id="challenge-count" class="muted">0 / 0</span>
+          </div>
+          <div class="toolbar">
+            <label class="search-box">
+              <span class="icon" id="search-icon"></span>
+              <input id="search-input" type="search" placeholder="搜索 id / 题名 / 摘要 / flag…" autocomplete="off">
+            </label>
+            <select id="filter-category" class="select" aria-label="类别筛选"></select>
+            <select id="filter-status" class="select" aria-label="状态筛选"></select>
+            <select id="filter-wave" class="select" aria-label="波次筛选"></select>
+            <select id="filter-sort" class="select" aria-label="排序方式">
+              <option value="default">默认排序（活跃优先）</option>
+              <option value="status">按状态</option>
+              <option value="elapsed_desc">耗时 ↓</option>
+              <option value="elapsed_asc">耗时 ↑</option>
+              <option value="notes_stale">Notes 最久未更新</option>
+              <option value="tokens_desc">Token ↓</option>
+              <option value="wave">按波次</option>
+            </select>
+            <button id="clear-filters" class="btn btn-ghost btn-sm" type="button" title="清空筛选">清空</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="chal-table">
+            <thead>
+              <tr>
+                <th class="col-title">题目</th>
+                <th class="col-status">状态</th>
+                <th class="col-cat">类别</th>
+                <th class="col-wave">W</th>
+                <th class="col-attempt">尝试</th>
+                <th class="col-elapsed">耗时</th>
+                <th class="col-notes">Notes 更新</th>
+                <th class="col-flags">Flags</th>
+                <th class="col-tokens">Token</th>
+                <th class="col-reason">卡住原因 / 摘要</th>
+              </tr>
+            </thead>
+            <tbody id="chal-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <aside class="side-col">
+      <section class="panel events-panel">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <span class="section-icon" id="events-icon"></span>
+            <h2>全局事件流</h2>
+            <span id="events-count" class="muted">0</span>
+          </div>
+          <div class="panel-sub">events.jsonl · flag 账本 · 平台回执 · 状态变化</div>
+        </div>
+        <div id="events-list" class="events-list"></div>
+      </section>
+    </aside>
+  </main>
+
+  <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-head">
+      <div id="drawer-head-info" class="drawer-head-info">
+        <div class="drawer-loading">加载中…</div>
+      </div>
+      <button id="drawer-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭详情"></button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <div id="modal-root" class="modal-root hidden"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

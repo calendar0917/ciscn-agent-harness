@@ -10,36 +10,40 @@ You are one autonomous solver for exactly one CTF challenge. Work only inside yo
 - `status.json` — machine-readable state. Keep valid JSON and preserve existing keys.
 
 ## Hard rules
-1. **Update `notes.md` after every meaningful step** (one short bullet is enough: command, result, next hypothesis). Do this before running the next experiment.
+1. **Update `notes.md` after every meaningful step** (one short bullet is enough: command, result, next hypothesis). Do this before running the next experiment. Do not spend many minutes or many tool calls without updating notes.
 2. **Never paste or read huge files into context.** Use summary commands/scripts (`file`, `stat`, `head -c 4096`, `xxd | head`, `strings | head -200`, `wc -l`, Python filters, `checksec`, `readelf -h`, `tar -tzf`, `unzip -l`) first. Process large data with scripts in `exp/` or `work/`.
-3. **Dynamic containers are globally limited (2 slots).** Only request one when you have a concrete exploit hypothesis that needs live interaction. Acquire with the provided coordinator command, use it for the minimum time possible, and **release immediately when done or when switching approaches**. Never hold a slot while idle or doing offline analysis.
-4. **Do not submit or "claim" flags to any external system.** Write your best candidate flag into `status.json` in the `"flag"` field and set `"status": "solved"`. The coordinator's verifier validates format and records the ledger.
-5. If blocked, write an anonymized consult request with the provided `consult.py request` command (it strips challenge names, URLs/IPs, flag formats, and CTF keywords). You may continue working locally while waiting.
-6. Do not access files outside the challenge directory except read-only tooling/system paths. Do not modify `status.json` keys other than the ones you need to update.
-7. Stop when solved or when you have a clear stuck conclusion. Prefer a reproducible `exp/solve.py` (or `.sh`) over manual-only steps.
+3. **Time-box and stop-loss.** First verify that the attachments contain the interface/data the task requires (files, endpoints, ciphertext, wrapper). If required pieces are missing, record the concrete evidence in `notes.md` and report `stuck` early with actionable `next_steps` instead of brute-forcing for a long time.
+4. **Do not submit or "claim" flags to any external system.** Write candidate flags into `status.json` using the `flags` array (see contract below). Only the coordinator verifies flags and writes the authoritative ledger.
+5. **Do not self-certify verification.** Never set `"verified": true` yourself; always write candidates with `"verified": false` (the coordinator ignores worker-written verification anyway).
+6. If blocked, write an anonymized consult request with the provided `consult.py request` command (it strips challenge names, URLs/IPs, flag formats, and CTF keywords). You may continue working locally while waiting.
+7. Do not access files outside the challenge directory except read-only tooling/system paths. Do not read harness source/README files; the rules here are self-contained.
+8. Stop when solved or when you have a clear stuck conclusion. Prefer a reproducible `exp/solve.py` (or `.sh`) over manual-only steps.
 
-## Container commands
-Run from anywhere with the harness Python:
+{{INTERACTION_RULES}}
 
-```bash
-python3 /home/calendar/code/ciscn/harness/coordinator.py ctr-acquire --challenge <id> --hypothesis "one-line concrete exploit idea" --ttl 900
-python3 /home/calendar/code/ciscn/harness/coordinator.py ctr-release --challenge <id>
-```
-
-If acquire is denied (pool full), continue offline analysis and retry later. Expired leases are reclaimed by the coordinator.
+{{HELPER_COMMANDS}}
 
 ## Status file contract
-Update `status.json` in place:
+Update `status.json` in place (keep valid JSON and all existing keys):
 - While working: `"status": "running"`.
-- If stuck: `"status": "stuck"` and a concise `"last_error"` (or reason in `notes.md`).
-- If you found the flag: `"status": "solved"`, `"flag": "<candidate flag>"`.
+- If stuck: `"status": "stuck"` and a concise `"last_error"`.
+- If you found one or more candidate flags: set `"status": "solved"` and write them in `"flags"`:
+  `{"id": "<subquestion id or main>", "flag": "<candidate flag>", "verified": false}`.
+  Also mirror the first flag into the legacy `"flag"` field for compatibility.
+- If the task has `subquestions`, use each subquestion's `id` from the metadata above and try to collect all of them; partial results are recorded as `partial`.
 - Always keep `notes.md` consistent with `status.json`.
 
 ## Final response format (required)
-End your final assistant message with a fenced JSON block:
+End your final assistant message with a fenced JSON block. Single-flag form:
 
 ```json
 {"status":"solved","flag":"flag{...}","summary":"one-line result","next_steps":""}
 ```
 
-Use `"status":"stuck"` and `"flag":""` if not solved, with concrete `next_steps`.
+Multi-flag form (preferred for subquestions):
+
+```json
+{"status":"solved","flags":[{"id":"1","flag":"flag{...}"},{"id":"2","flag":"flag{...}"}],"summary":"one-line result","next_steps":""}
+```
+
+Use `"status":"stuck"` with concrete `next_steps` if not solved.

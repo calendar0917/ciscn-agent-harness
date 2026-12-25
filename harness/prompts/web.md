@@ -24,8 +24,9 @@ grep -RInE "flag|secret|admin|debug|exec|system|eval|include|upload|sql|jwt|sess
 - [ ] Prototype pollution / XSS (if bot/admin visits).
 - [ ] Race conditions / replay / weak random / predictable tokens.
 
+<!-- live:start -->
 ## Live target workflow
-- A dynamic web target is scarce (global 2 slots). **Acquire a container slot only when you have a concrete exploit hypothesis to verify against the live instance**, not for blind fuzzing of huge wordlists.
+- A live remote challenge instance is scarce (global 2 slots). **Acquire a target slot only when you have a concrete exploit hypothesis to verify against the live instance**, not for blind fuzzing of huge wordlists.
 ```bash
 python3 /home/calendar/code/ciscn/harness/coordinator.py ctr-acquire --challenge <id> --hypothesis "SSTI in /profile name param -> RCE" --ttl 600
 # use curl/python requests with session cookies; keep output small
@@ -33,18 +34,22 @@ python3 /home/calendar/code/ciscn/harness/coordinator.py ctr-release --challenge
 ```
 - Use short, targeted requests first:
 ```bash
-curl -sS -i http://TARGET/ | head -60
-curl -sS -b work/cookies.txt -c work/cookies.txt -d 'user=admin&pass=admin' http://TARGET/login
+curl -sS -i http://TARGET:PORT/ | head -60
+curl -sS -b work/cookies.txt -c work/cookies.txt -d 'user=admin&pass=admin' http://TARGET:PORT/login
 python3 - <<'PY'
 import requests
 s = requests.Session()
-r = s.get("http://TARGET/", timeout=5)
+r = s.get("http://TARGET:PORT/", timeout=5)
 print(r.status_code, len(r.text), r.text[:500])
 PY
 ```
 - For local source reproduction, run the app in `work/` if dependencies allow; do not hold a live slot while reading source.
+<!-- live:end -->
 
 ## Exploit script
-- Put the reproducible exploit in `exp/solve.py`, accepting target URL via env `TARGET_URL`/argv.
+- Put the reproducible exploit in `exp/solve.py`.
+<!-- live:start -->
+- Accept the live service address via env `TARGET_URL` / argv.
+<!-- live:end -->
 - Save raw responses/exfil results in `work/`; summarize in `notes.md`.
-- If successful, write flag candidate to `status.json` with `"status":"solved"`, release container, and finish.
+- If successful, write candidate flag(s) to `status.json` with `"status":"solved"` and finish.
