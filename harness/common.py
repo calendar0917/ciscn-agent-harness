@@ -14,6 +14,8 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -118,6 +120,334 @@ def iter_challenge_status_paths(cfg: dict[str, Any]) -> list[Path]:
             if chal_dir.is_dir() and status_path.is_file():
                 paths.append(status_path)
     return paths
+
+
+# ---------------------------------------------------------------------------
+# Docker sandbox helpers (worker execution containers)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SANDBOX_IMAGE = "ciscn/crypto-ml-forensics:latest"
+DEFAULT_SANDBOX_IMAGES = {
+    "pwn": "ciscn/pwn-rev:latest",
+    "rev": "ciscn/pwn-rev:latest",
+    "web": "ciscn/web:latest",
+    "crypto": "ciscn/crypto-ml-forensics:latest",
+    "ml": "ciscn/crypto-ml-forensics:latest",
+    "forensics": "ciscn/crypto-ml-forensics:latest",
+    "misc": "ciscn/crypto-ml-forensics:latest",
+}
+
+
+def get_sandbox_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return normalized [sandbox] settings (with backward-compatible defaults)."""
+    raw = cfg.get("sandbox") if isinstance(cfg.get("sandbox"), dict) else {}
+    images = dict(DEFAULT_SANDBOX_IMAGES)
+    user_images = raw.get("image_by_category")
+    if isinstance(user_images, dict):
+        images.update({str(k).lower(): str(v) for k, v in user_images.items()})
+    on_failure = str(raw.get("on_failure") or "stuck").strip().lower()
+    if on_failure not in ("stuck", "fallback_host"):
+        on_failure = "stuck"
+    try:
+        pids_limit = int(raw.get("pids_limit", 512))
+    except (TypeError, ValueError):
+        pids_limit = 512
+    try:
+        disk_limit_mb = int(raw.get("disk_limit_mb", 4096))
+    except (TypeError, ValueError):
+        disk_limit_mb = 4096
+    try:
+        start_timeout = float(raw.get("start_timeout_sec", 30))
+    except (TypeError, ValueError):
+        start_timeout = 30.0
+    try:
+        stop_timeout = float(raw.get("stop_timeout_sec", 10))
+    except (TypeError, ValueError):
+        stop_timeout = 10.0
+    return {
+        # Default to enabled=true when [sandbox] is absent; shipped config.toml
+        # explicitly sets enabled=true. Tests/legacy configs can set false.
+        "enabled": bool(raw.get("enabled", True)),
+        "on_failure": on_failure,
+        "image_by_category": images,
+        "default_image": str(raw.get("default_image") or DEFAULT_SANDBOX_IMAGE),
+        "network": str(raw.get("network") or "bridge"),
+        "add_host_gateway": bool(raw.get("add_host_gateway", True)),
+        "cpu": str(raw.get("cpu", "2")),
+        "memory": str(raw.get("memory", "4g")),
+        "pids_limit": pids_limit,
+        "tmpfs_size": str(raw.get("tmpfs_size", "1g")),
+        "disk_limit_mb": disk_limit_mb,
+        "container_prefix": str(raw.get("container_prefix") or "ciscn-sbx"),
+        "start_timeout_sec": start_timeout,
+        "stop_timeout_sec": stop_timeout,
+        "remove_on_exit": bool(raw.get("remove_on_exit", True)),
+        "user": str(raw.get("user") or "host"),
+        "pi_executable": str(raw.get("pi_executable") or "pi"),
+        "host_pi_config_dir": str(raw.get("host_pi_config_dir") or "~/.pi/agent"),
+        "extra_args": [str(x) for x in (raw.get("extra_args") or [])],
+    }
+
+
+def sandbox_enabled(cfg: dict[str, Any]) -> bool:
+    return bool(get_sandbox_config(cfg).get("enabled"))
+
+
+def sandbox_image_for_category(cfg: dict[str, Any], category: str | None) -> str:
+    sb = get_sandbox_config(cfg)
+    cat = str(category or "").strip().lower()
+    images = sb.get("image_by_category") or {}
+    return str(images.get(cat) or sb.get("default_image") or DEFAULT_SANDBOX_IMAGE)
+
+
+def sandbox_container_name(cfg: dict[str, Any], cid: str) -> str:
+    sb = get_sandbox_config(cfg)
+    prefix = re.sub(r"[^A-Za-z0-9_.-]", "-", str(sb.get("container_prefix") or "ciscn-sbx")).strip("-")
+    prefix = prefix or "ciscn-sbx"
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", slug_of(cid))
+    name = f"{prefix}-{slug}"
+    # Docker names are generous but keep them bounded; preserve uniqueness.
+    if len(name) > 120:
+        import hashlib
+
+        digest = hashlib.sha1(cid.encode("utf-8")).hexdigest()[:8]
+        name = name[:111] + "-" + digest
+    return name
+
+
+def docker_rm_force(
+    cfg: dict[str, Any], name: str, *, timeout: float | None = None, quiet: bool = True
+) -> tuple[bool, str]:
+    """Best-effort `docker rm -f <name>` (never raises)."""
+    if not name:
+        return False, "empty container name"
+    sb = get_sandbox_config(cfg)
+    tmo = float(timeout if timeout is not None else sb.get("stop_timeout_sec", 10))
+    try:
+        res = subprocess.run(
+            ["docker", "rm", "-f", name],
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, tmo),
+        )
+        ok = res.returncode == 0
+        detail = (res.stdout or "").strip() or (res.stderr or "").strip()
+        if not ok and ("No such container" in detail or "no such container" in detail.lower()):
+            return True, detail
+        return ok, detail
+    except FileNotFoundError:
+        return False, "docker executable not found"
+    except subprocess.TimeoutExpired:
+        return False, f"docker rm -f {name} timed out after {tmo:g}s"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def cleanup_sandbox(cfg: dict[str, Any], cid: str, *, force: bool = False) -> tuple[bool, str]:
+    """Remove the sandbox container for one challenge (idempotent)."""
+    if not force and not sandbox_enabled(cfg):
+        return True, "sandbox disabled"
+    return docker_rm_force(cfg, sandbox_container_name(cfg, cid))
+
+
+def list_sandbox_containers(cfg: dict[str, Any], *, timeout: float = 10.0) -> list[str]:
+    """List names of containers labelled as harness sandboxes."""
+    sb = get_sandbox_config(cfg)
+    prefix = str(sb.get("container_prefix") or "ciscn-sbx")
+    try:
+        res = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                "label=ciscn.sandbox=1",
+                "--format",
+                "{{.Names}}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0:
+        return []
+    names: list[str] = []
+    for line in (res.stdout or "").splitlines():
+        name = line.strip()
+        if name and name.startswith(prefix + "-"):
+            names.append(name)
+    return names
+
+
+def cleanup_orphan_sandboxes(
+    cfg: dict[str, Any], keep_cids: list[str] | set[str], *, timeout: float | None = None
+) -> list[str]:
+    """Remove sandbox containers not belonging to currently live workers."""
+    if not sandbox_enabled(cfg):
+        return []
+    keep = {sandbox_container_name(cfg, cid) for cid in keep_cids}
+    removed: list[str] = []
+    for name in list_sandbox_containers(cfg):
+        if name in keep:
+            continue
+        ok, _ = docker_rm_force(cfg, name, timeout=timeout)
+        if ok:
+            removed.append(name)
+    return removed
+
+
+def _rewrite_loopback_url(value: str, replacement_host: str = "host.docker.internal") -> str:
+    """Rewrite http(s)://localhost|127.0.0.1|[::1]:port/... to container host gateway."""
+    return re.sub(
+        r"^(https?://)(localhost|127\.0\.0\.1|\[::1\])(?=[:/]|$)",
+        lambda m: m.group(1) + replacement_host,
+        str(value),
+        flags=re.IGNORECASE,
+    )
+
+
+def _rewrite_base_urls(obj: Any, replacement_host: str = "host.docker.internal") -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in ("baseUrl", "base_url", "url", "endpoint") and isinstance(v, str):
+                out[k] = _rewrite_loopback_url(v, replacement_host)
+            else:
+                out[k] = _rewrite_base_urls(v, replacement_host)
+        return out
+    if isinstance(obj, list):
+        return [_rewrite_base_urls(x, replacement_host) for x in obj]
+    return obj
+
+
+def prepare_pi_agent_dir(
+    cfg: dict[str, Any],
+    dest: Path,
+    *,
+    rewrite_loopback: bool = True,
+    replacement_host: str = "host.docker.internal",
+) -> Path:
+    """Create a minimal per-container pi config dir (filtered credentials).
+
+    Only the selected [pi].provider entry is copied from host models.json/auth.json;
+    unrelated providers/credentials are not mounted into the sandbox.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    sb = get_sandbox_config(cfg)
+    pi_cfg = cfg.get("pi") or {}
+    provider = str(pi_cfg.get("provider") or "").strip()
+    model = str(pi_cfg.get("model") or "").strip()
+    src = Path(os.path.expanduser(str(sb.get("host_pi_config_dir") or "~/.pi/agent")))
+    if not src.is_absolute():
+        src = (HARNESS_DIR / src).resolve()
+
+    # models.json: keep only the configured provider; rewrite loopback endpoints.
+    models_src = src / "models.json"
+    if models_src.is_file():
+        try:
+            data = json.loads(models_src.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            providers = data.get("providers")
+            if isinstance(providers, dict) and provider:
+                selected = providers.get(provider)
+                if isinstance(selected, dict):
+                    selected = _rewrite_base_urls(selected, replacement_host) if rewrite_loopback else selected
+                    data = dict(data)
+                    data["providers"] = {provider: selected}
+                else:
+                    data = dict(data)
+                    data["providers"] = {}
+            elif rewrite_loopback:
+                data = _rewrite_base_urls(data, replacement_host)
+            atomic_write_json(dest / "models.json", data)
+            try:
+                os.chmod(dest / "models.json", 0o600)
+            except Exception:
+                pass
+
+    # auth.json: keep only the selected provider's credential (if mapping).
+    auth_src = src / "auth.json"
+    if auth_src.is_file():
+        try:
+            auth = json.loads(auth_src.read_text(encoding="utf-8"))
+        except Exception:
+            auth = None
+        if isinstance(auth, dict):
+            if provider:
+                filtered = {k: v for k, v in auth.items() if k == provider}
+            else:
+                filtered = {}
+            atomic_write_json(dest / "auth.json", filtered)
+            try:
+                os.chmod(dest / "auth.json", 0o600)
+            except Exception:
+                pass
+
+    # Minimal settings: do not copy host packages/extensions/other preferences.
+    settings: dict[str, Any] = {}
+    if provider:
+        settings["defaultProvider"] = provider
+    if model:
+        settings["defaultModel"] = model
+    atomic_write_json(dest / "settings.json", settings)
+    try:
+        os.chmod(dest / "settings.json", 0o600)
+    except Exception:
+        pass
+    return dest
+
+
+def sandbox_env_vars(cfg: dict[str, Any], *, user: str | None = None) -> dict[str, str]:
+    """Build a minimal, explicit container environment (no host PI_*/credentials)."""
+    sb = get_sandbox_config(cfg)
+    env: dict[str, str] = {
+        "TZ": "Asia/Shanghai",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "HOME": "/tmp",
+        "TERM": "xterm",
+        "PI_OFFLINE": "1",
+        "PI_SKIP_VERSION_CHECK": "1",
+        "PI_TELEMETRY": "0",
+    }
+    user_mode = str(user if user is not None else sb.get("user") or "host")
+    if user_mode == "host":
+        env["CISCN_SANDBOX_UID"] = str(os.getuid())
+        env["CISCN_SANDBOX_GID"] = str(os.getgid())
+    elif user_mode not in ("root", "0", "0:0"):
+        # explicit uid:gid (entrypoint only drops when uid != 0)
+        if ":" in user_mode:
+            uid_part, gid_part = user_mode.split(":", 1)
+        else:
+            uid_part, gid_part = user_mode, user_mode
+        env["CISCN_SANDBOX_UID"] = uid_part
+        env["CISCN_SANDBOX_GID"] = gid_part
+    proxy = cfg.get("proxy") or {}
+    rewrite = bool(
+        sb.get("add_host_gateway") and str(sb.get("network") or "bridge") not in ("host", "none")
+    )
+    proxy_keys = []
+    for key in ("http", "https"):
+        val = str(proxy.get(key) or "").strip()
+        if not val:
+            continue
+        if rewrite:
+            val = _rewrite_loopback_url(val, "host.docker.internal")
+        if key == "http":
+            env["HTTP_PROXY"] = val
+            env["http_proxy"] = val
+        else:
+            env["HTTPS_PROXY"] = val
+            env["https_proxy"] = val
+        proxy_keys.append(key)
+    if proxy_keys:
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1,host.docker.internal"
+        env["no_proxy"] = "localhost,127.0.0.1,::1,host.docker.internal"
+    return env
 
 
 # ---------------------------------------------------------------------------

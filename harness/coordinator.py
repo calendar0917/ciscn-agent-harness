@@ -30,6 +30,8 @@ from common import (
     append_jsonl,
     atomic_write_json,
     challenge_dir,
+    cleanup_orphan_sandboxes,
+    cleanup_sandbox,
     compute_flag_progress,
     ensure_runtime_dirs,
     get_interaction,
@@ -466,8 +468,14 @@ class Coordinator:
             self._mark_stuck(cid, reason)
             self.release_container(cid)
             log_event(self.cfg, "worker_recovered_stale", challenge_id=cid, reason=reason)
+        # Clean sandbox containers left behind by crashes/restarts while keeping
+        # containers belonging to adopted (still live) workers.
+        removed = cleanup_orphan_sandboxes(self.cfg, list(self.children.keys()))
+        if removed:
+            log_event(self.cfg, "sandbox_orphans_cleaned", containers=removed)
 
     def _mark_stuck(self, cid: str, reason: str) -> None:
+        cleanup_sandbox(self.cfg, cid)
         def mut(st: dict[str, Any]) -> None:
             if st.get("status") in ("abandoned", "waiting_target"):
                 st["last_error"] = reason
@@ -699,6 +707,7 @@ class Coordinator:
             outcome["progress"] = progress["progress"]
             outcome["last_error"] = st.get("last_error")
 
+        cleanup_sandbox(self.cfg, cid)
         try:
             updated = update_status(self.cfg, cid, mut)
         except FileNotFoundError:
@@ -914,6 +923,7 @@ class Coordinator:
             proc.wait(timeout=5)
         except Exception:
             pass
+        cleanup_sandbox(self.cfg, cid)
         log_event(self.cfg, "worker_killed", challenge_id=cid, reason=reason)
         self._mark_stuck(cid, reason)
         child["kill_reason"] = reason

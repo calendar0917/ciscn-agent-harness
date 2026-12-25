@@ -29,7 +29,7 @@ RUN sed -i -E 's#https?://(archive|security)\.ubuntu\.com/ubuntu/#http://mirrors
         zip unzip netcat-openbsd dnsutils nmap socat \
         sqlmap ffuf gobuster nikto whatweb dirb \
         default-jre-headless redis-tools php-cli php-curl \
-        nodejs npm \
+        nodejs npm sudo \
         python3 python3-dev python3-venv build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -45,6 +45,39 @@ RUN mkdir -p /usr/share/wordlists \
          -o /usr/share/wordlists/raft-small-words.txt || true \
     && cp /usr/share/dirb/wordlists/common.txt /usr/share/wordlists/common.txt 2>/dev/null || true \
     && ls -lh /usr/share/wordlists
+
+
+# ---------------------------------------------------------------------------
+# Node.js 22 + pi coding agent runtime (harness Docker sandbox)
+#   Ubuntu 24.04 apt node is v18, but pi 1.10 requires node >= 22.19.
+#   Installed under /opt/node and /opt/pi so the same pi version/flags run
+#   both on the host and inside sandbox containers.
+# ---------------------------------------------------------------------------
+ARG NODE_VERSION=22.19.0
+ARG PI_VERSION=1.10.0
+RUN curl -fsSL --retry 5 "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" -o /tmp/node.tar.gz \
+    && tar -xzf /tmp/node.tar.gz -C /opt \
+    && mv "/opt/node-v${NODE_VERSION}-linux-x64" /opt/node \
+    && rm -f /tmp/node.tar.gz \
+    && ln -sf /opt/node/bin/node /usr/local/bin/node \
+    && ln -sf /opt/node/bin/npm /usr/local/bin/npm \
+    && ln -sf /opt/node/bin/npx /usr/local/bin/npx \
+    && mkdir -p /opt/node/etc \
+    && printf 'prefix=/opt/pi\n' > /opt/node/etc/npmrc \
+    && npm install --global --no-audit --no-fund --prefix /opt/pi "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+    && ln -sf /opt/pi/bin/pi /usr/local/bin/pi \
+    && npm cache clean --force >/dev/null 2>&1 || true \
+    && rm -rf /root/.npm /tmp/.npm \
+    && chmod -R a+rwX /opt/venv \
+    && node --version && pi --version
+
+# Sandbox entrypoint: drops to host uid:gid when requested, exposes sudo shims
+# for apt-get/pip/npm; transparent exec when run as root (compat with README).
+COPY sandbox-entrypoint.sh /usr/local/bin/ciscn-sandbox-entrypoint
+RUN chmod 755 /usr/local/bin/ciscn-sandbox-entrypoint
+
+ENV PATH=/opt/pi/bin:/opt/node/bin:$PATH
+ENTRYPOINT ["/usr/local/bin/ciscn-sandbox-entrypoint"]
 
 ENV TERM=xterm
 

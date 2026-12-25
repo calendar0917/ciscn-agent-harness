@@ -2,7 +2,7 @@
 # Relative paths are resolved relative to this harness/ directory.
 #
 # Terminology:
-#   sandbox — execution container running an agent/worker (future Docker backend)
+#   sandbox — execution container running an agent/worker (Docker backend)
 #   target  — platform-issued live challenge instance (interaction = "remote" only)
 # Legacy "container" names/fields are retained as compatibility aliases.
 
@@ -30,6 +30,64 @@ extra_args = []
 #   --print/--mode json, --no-session, --no-extensions, --no-skills,
 #   --no-prompt-templates, --no-context-files, --no-mcp, --no-approve, --offline,
 #   --tools read,bash,edit,write,grep,find,ls
+
+[sandbox]
+# Run each per-challenge worker agent (pi) inside a Docker sandbox container
+# built from the category image instead of directly on the host.
+# enabled=false restores the exact legacy host-pi behavior (no docker calls).
+enabled = true
+# Failure policy when docker is unavailable, the image is missing, or the
+# sandbox container fails to start: "stuck" (default, fail loudly) or
+# "fallback_host" (log sandbox_failed + sandbox_fallback and run pi on host).
+# Never falls back silently.
+on_failure = "stuck"
+# Category -> Docker image mapping. Unknown categories use default_image.
+image_by_category = { pwn = "ciscn/pwn-rev:latest", rev = "ciscn/pwn-rev:latest", web = "ciscn/web:latest", crypto = "ciscn/crypto-ml-forensics:latest", ml = "ciscn/crypto-ml-forensics:latest", forensics = "ciscn/crypto-ml-forensics:latest", misc = "ciscn/crypto-ml-forensics:latest" }
+default_image = "ciscn/crypto-ml-forensics:latest"
+# Container network mode (default bridge). Outbound network is allowed so the
+# agent can look up CVEs, install packages, and connect to granted targets.
+# SECURITY: bridge containers can reach the network and (through host-gateway)
+# host services; never mount docker.sock or ~/.ssh into the sandbox. Use
+# "none" to force offline, or "host" only when explicitly required.
+network = "bridge"
+# Add host.docker.internal -> host-gateway so a provider/proxy bound to
+# 127.0.0.1 on the host (loopback URLs in the copied pi models.json are
+# rewritten to host.docker.internal) is reachable from a bridge container.
+add_host_gateway = true
+# Hard resource limits (docker run --cpus / --memory / --pids-limit).
+cpu = "2"
+memory = "4g"
+pids_limit = 512
+# Hard size cap for container /tmp (also HOME/TMPDIR) to protect the host disk.
+tmpfs_size = "1g"
+# Optional Docker storage-opt quota in MB (0 disables). Note: depending on the
+# storage driver (e.g. overlayfs without pquota) this may be ignored; tmpfs_size
+# is the reliable cap for /tmp.
+disk_limit_mb = 4096
+# Container name prefix: <prefix>-<category>__<name> (e.g. ciscn-sbx-pwn__c1).
+container_prefix = "ciscn-sbx"
+# Max seconds to wait for the container/pi to start producing output.
+start_timeout_sec = 30
+# Max seconds for docker rm -f / stopping a timed-out or killed worker.
+stop_timeout_sec = 10
+# Pass --rm to docker run so exited containers self-remove. Cleanup still runs
+# docker rm -f defensively on worker exit/kill/timeout/finalize/orphan recovery.
+remove_on_exit = true
+# "host" (default): image entrypoint drops privileges to the host uid:gid so
+# files written back to the challenge mount are owned by the host user, with
+# apt-get/pip/npm/sudo shims available for dependency installation.
+# "root" keeps root inside the container; an explicit "uid:gid" drops to that id.
+user = "host"
+# Pi executable name inside the image (same CLI flags/version as host pi).
+pi_executable = "pi"
+# Host pi agent config directory to source minimal provider config from. Only
+# the selected [pi].provider models/auth entries are copied to a per-container
+# temp dir (mounted read-only at /run/pi-agent); TODO: replace by ephemeral
+# per-run provider keys so the host models.json is never exposed at all.
+host_pi_config_dir = "~/.pi/agent"
+# Extra docker run arguments appended before the image (e.g.
+# ["--cap-add", "SYS_PTRACE"] for gdb debugging in pwn/rev).
+extra_args = []
 
 [supervisor]
 # Long-lived supervisor ("总管") agent over a persistent `pi --mode rpc` session.

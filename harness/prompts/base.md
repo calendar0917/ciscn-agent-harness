@@ -23,6 +23,8 @@ You are one autonomous solver for exactly one CTF challenge. Work only inside yo
 
 {{HELPER_COMMANDS}}
 
+{{SANDBOX_RULES}}
+
 ## Status file contract
 Update `status.json` in place (keep valid JSON and all existing keys):
 - While working: `"status": "running"`.

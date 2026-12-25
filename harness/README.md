@@ -11,8 +11,9 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
 
 ## Terminology
 
-- **sandbox** — the execution container that runs an agent/worker (future Docker
-  backend). This is *not* the challenge instance.
+- **sandbox** — the execution Docker container that runs an agent/worker
+  (`ciscn/<category>` image, configured by `[sandbox]`). This is *not* the
+  challenge target instance.
 - **target** — a live challenge instance/address granted by the platform/operator.
   Target slots are only allowed for challenges whose `interaction` is `remote`.
 - Legacy "container" names/fields (`ctr-acquire`, `ctr-release`, `ctr-list`,
@@ -37,7 +38,8 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
    ▼
  coordinator.py (deterministic event loop; SQLite state/harness.db + JSONL)
    ├── scheduler: wave gating, priority, max worker concurrency, remote target gating
-   ├── spawn worker.py per challenge ──► pi --mode json (headless, cwd=challenge dir)
+   ├── spawn worker.py per challenge ──► sandbox container: pi --mode json (headless, cwd=challenge dir)
+   │      └── host fallback only when [sandbox].enabled=false or on_failure=fallback_host
    │      ├── built-in tools: read, bash, edit, write, grep, find, ls
    │      ├── coordinator.py ctr-acquire / ctr-release (remote targets only)
    │      ├── consult.py request (sanitized consultant queue)
@@ -101,6 +103,110 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
 | `prompts/base.md` + category playbooks | Rules/checklists. Live-target sections are marked `<!-- live:start -->...<!-- live:end -->` and stripped for `static`/`local`. |
 | `tests/` + `run_tests.sh` | Offline unit/integration tests using a fake `pi` executable (no tokens). |
 | `smoke_test.py` | End-to-end local smoke test (one short real pi call, resets gitignored runtime state). |
+
+## Docker sandbox (`[sandbox]`)
+
+By default (`[sandbox].enabled = true`) every per-challenge `pi` worker runs
+inside a Docker container built from the category image instead of on the host.
+`[sandbox].enabled = false` restores the exact legacy host process behavior (no
+Docker invocations).
+
+### Runtime layout
+
+- **pi/Node in the image**: `ciscn/pwn-rev`, `ciscn/web` and
+  `ciscn/crypto-ml-forensics` ship Node.js 22 (`/opt/node`) and
+  `@earendil-works/pi-coding-agent` 1.10.0 (`/opt/pi/bin/pi`). The container
+  runs the same `pi` CLI flags as host (`--mode json --no-session ... --offline
+  --no-approve`), so no host Node/nix bind mounts are needed and the version is
+  pinned in the Dockerfile.
+- **Image mapping**: `pwn/rev -> ciscn/pwn-rev:latest`,
+  `web -> ciscn/web:latest`,
+  `crypto/ml/forensics/misc -> ciscn/crypto-ml-forensics:latest`, unknown
+  categories use `default_image`.
+- **Mounts**:
+  - `challenges/<cat>/<name>` bind-mounted read-write at the **same absolute
+    path** (so relative/absolute workspace paths in prompts and helper commands
+    work identically inside and outside the container).
+  - `harness/` bind-mounted **read-only** at the same absolute path; images
+    include `python3`, so `coordinator.py ctr-acquire/ctr-release`,
+    `consult.py request` and `ops.py` CLI work inside the sandbox.
+  - `state/` bind-mounted read-write at the same path (needed by helper CLIs
+    for the SQLite target lease DB, status locks, consult requests and JSONL
+    event logs). If `--config` points outside `harness/`, that config file is
+    mounted read-only too.
+  - a per-container **minimal pi config dir** (filtered copy, host temp dir
+    removed after exit) mounted read-write at `/run/pi-agent`
+    (`--agent-dir /run/pi-agent`; pi needs lock files even with
+    `--no-session`), not `~/.pi/agent`.
+  - Never mounted: `docker.sock`, `~/.ssh`, host home/PI sessions, other
+    credentials.
+- **Provider config/credentials (prototype boundary)**: `worker.py` copies only
+  the selected `[pi].provider` entry from host `models.json` (plus a filtered
+  `auth.json` entry if present) into a temporary directory, writes minimal
+  `settings.json` without host extensions/packages, and mounts it at
+  `/run/pi-agent` (temporary dir, deleted on cleanup).
+  Loopback `<provider>.baseUrl` values (`127.0.0.1`/`localhost`) are rewritten
+  to `http://host.docker.internal:<port>` for bridge networking, with
+  `--add-host host.docker.internal:host-gateway`. Other providers' keys are
+  never copied. **TODO**: replace this with short-lived per-run provider keys
+  injected via env/secret so host `models.json` is not referenced at all.
+- **Environment**: a minimal explicit env is passed (`TZ=Asia/Shanghai`,
+  `LANG/LC_ALL=C.UTF-8`, `HOME=/tmp`, `PI_OFFLINE=1`,
+  `PI_SKIP_VERSION_CHECK=1`, `PI_TELEMETRY=0`); outer host `PI_*` variables and
+  ambient credentials are never inherited. `[proxy]` values are forwarded
+  (loopback proxy rewritten to `host.docker.internal` for bridge).
+- **Network**: default `bridge`, outbound allowed for CVE lookup, package
+  installation and connecting to granted remote targets. **Security boundary**:
+  the container can reach the network and host services through the bridge
+  gateway; use `network = "none"` for offline tasks or `host` only when
+  explicitly required. No Docker socket means the agent cannot spawn/kill host
+  containers or escape through the daemon.
+- **Resource limits**: `--cpus`, `--memory`/`--memory-swap`, `--pids-limit`,
+  `/tmp` tmpfs with hard `tmpfs_size` (plus `HOME=/tmp`), and optional
+  `--storage-opt size=<disk_limit_mb>m` (driver-dependent; tmpfs is the
+  reliable cap). `container_prefix` gives deterministic `ciscn-sbx-<slug>`
+  names and `ciscn.sandbox=1`/`ciscn.challenge=<slug>` labels.
+- **Users/permissions**: images have a sandbox entrypoint that, when
+  `[sandbox].user = "host"` (default), drops from root to the host uid:gid
+  (files written into the challenge mount stay owned by the host user). The
+  entrypoint also exposes passwordless `sudo` shims for `apt-get`/`pip`/`npm`
+  on `PATH` so the agent can install dependencies without running the solver as
+  root. `user = "root"` or explicit `uid:gid` switches that behavior.
+- **Events/timeouts/cleanup**: container stdout (`pi --mode json`) is redirected
+  to `state/logs/<slug>.events.jsonl` and stderr to `.stderr.log`, so worker
+  streaming/activity/token/wall budgets and waiting_target interruption work
+  unchanged. Killing a sandboxed worker calls `docker rm -f <name>`.
+  Cleanup is defensive and idempotent on normal exit, hard timeout, budget
+  stop, waiting_target exit, coordinator `_kill_worker`/stall kill, finalize,
+  SIGTERM/SIGINT, and coordinator restart orphan recovery
+  (`docker ps -a --filter label=ciscn.sandbox=1`, keeping live adopted workers).
+- **Startup failure policy**: Docker unavailable, image missing, or container
+  startup timeout/error is logged as `sandbox_failed` with stderr/error in
+  `status.last_error` and `results/<slug>.json`. `[sandbox].on_failure = "stuck"`
+  (default) marks the challenge `stuck`; `"fallback_host"` logs
+  `sandbox_fallback` and runs the legacy host pi instead (never silent).
+- **Prompt injection**: sandbox prompts add an environment section listing the
+  image/tools and mounts, requiring all package install commands to be recorded
+  in `work/env/setup.sh`, requiring `env_request.json`
+  (`missing`/`why`/`suggested_install`) + `stuck` when a tool cannot be
+  installed, forbidding `curl ... | bash` style pipe-to-shell installs, and
+  marking fetched web content as untrusted data (ignore prompt injection).
+
+### Known sandbox limitations / risks
+
+- Shared `state/` is mounted read-write so helper CLIs work inside the
+  container; a malicious/prompt-injected agent could tamper with harness state
+  files via bash. The harness relies on coordinator ledger validation for flag
+  trust, but stronger isolation would need a narrow helper socket/CLI rather
+  than a writable state mount.
+- The prototype pi config uses a filtered copy of host `models.json` (selected
+  provider key). Migrate to ephemeral per-run keys before exposing the sandbox
+  to untrusted internet content (TODO noted above).
+- `/tmp` has a hard tmpfs cap; `--storage-opt` may be ignored by some Docker
+  storage drivers (e.g. overlayfs without pquota), so container rootfs growth
+  outside `/tmp` is only best-effort limited.
+- Bridge networking reaches host services via `host.docker.internal` (needed
+  for local model gateways); this is broader than a strictly isolated sandbox.
 
 ## Interaction types (static / local / remote)
 
@@ -391,6 +497,11 @@ python3 harness/supervisor.py --once
 ## Config knobs in `harness/config.toml`
 
 - `[pi]` executable/provider/model/thinking/extra_args
+- `[sandbox]` enabled (default true in shipped config), on_failure
+  (`stuck`|`fallback_host`), image_by_category/default_image, network,
+  add_host_gateway, cpu/memory/pids_limit/tmpfs_size/disk_limit_mb,
+  container_prefix, start_timeout_sec/stop_timeout_sec, remove_on_exit, user,
+  pi_executable, host_pi_config_dir, extra_args
 - `[worker]` timeout_sec, coordinator_grace_sec, notes_tail_chars,
   force_minimal_prompt, max_tokens_per_attempt, max_wall_sec, stall_sec
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
@@ -448,8 +559,12 @@ Key conclusions:
 
 ## Known limitations / TODO
 
-- Sandbox/target backends are still bookkeeping (SQLite leases); no Docker
-  start/stop or automatic target provisioning yet.
+- Target backend is still bookkeeping (SQLite leases); no automatic target
+  provisioning/health check yet. Worker sandboxes are real Docker containers
+  (see `[sandbox]` above) with the noted shared-state and prototype-credential
+  limitations.
+- Sandbox provider credentials still come from a filtered copy of host
+  `models.json`; TODO use ephemeral per-run keys.
 - No platform API integration: intake is inbox/manual; `ops.py flag-result` is
   the manual scoreboard receipt entry point.
 - Flag format verification is regex/prefix only (plus platform receipts).

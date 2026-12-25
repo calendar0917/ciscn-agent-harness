@@ -144,7 +144,8 @@ class HarnessTestBase(unittest.TestCase):
 
     def write_config(self, *, worker_overrides: dict[str, Any] | None = None,
                      scheduling_overrides: dict[str, Any] | None = None,
-                     pi_overrides: dict[str, Any] | None = None) -> None:
+                     pi_overrides: dict[str, Any] | None = None,
+                     sandbox_overrides: dict[str, Any] | None = None) -> None:
         worker_cfg = {
             "timeout_sec": 20,
             "coordinator_grace_sec": 3,
@@ -180,6 +181,36 @@ class HarnessTestBase(unittest.TestCase):
             "extra_args": [],
         }
         pi_cfg.update(pi_overrides or {})
+        sb_cfg = {
+            "enabled": False,
+            "on_failure": "stuck",
+            "image_by_category": {
+                "pwn": "ciscn/pwn-rev:latest",
+                "rev": "ciscn/pwn-rev:latest",
+                "web": "ciscn/web:latest",
+                "crypto": "ciscn/crypto-ml-forensics:latest",
+                "ml": "ciscn/crypto-ml-forensics:latest",
+                "forensics": "ciscn/crypto-ml-forensics:latest",
+                "misc": "ciscn/crypto-ml-forensics:latest",
+            },
+            "default_image": "ciscn/crypto-ml-forensics:latest",
+            "network": "bridge",
+            "add_host_gateway": True,
+            "cpu": "2",
+            "memory": "4g",
+            "pids_limit": 256,
+            "tmpfs_size": "512m",
+            "disk_limit_mb": 0,
+            "container_prefix": "ciscn-sbx",
+            "start_timeout_sec": 5,
+            "stop_timeout_sec": 2,
+            "remove_on_exit": True,
+            "user": "host",
+            "pi_executable": "pi",
+            "host_pi_config_dir": str(self.root / "host_pi_agent"),
+            "extra_args": [],
+        }
+        sb_cfg.update(sandbox_overrides or {})
         text = f'''[paths]
 challenges_dir = {(self.challenges).as_posix()!r}
 state_dir = {str(self.state)!r}
@@ -197,6 +228,27 @@ provider = {_toml_value(pi_cfg["provider"])}
 model = {_toml_value(pi_cfg["model"])}
 thinking = {_toml_value(pi_cfg["thinking"])}
 extra_args = {_toml_value(pi_cfg["extra_args"])}
+
+[sandbox]
+enabled = {_toml_value(sb_cfg["enabled"])}
+on_failure = {_toml_value(sb_cfg["on_failure"])}
+image_by_category = {_toml_value(sb_cfg["image_by_category"])}
+default_image = {_toml_value(sb_cfg["default_image"])}
+network = {_toml_value(sb_cfg["network"])}
+add_host_gateway = {_toml_value(sb_cfg["add_host_gateway"])}
+cpu = {_toml_value(sb_cfg["cpu"])}
+memory = {_toml_value(sb_cfg["memory"])}
+pids_limit = {sb_cfg["pids_limit"]}
+tmpfs_size = {_toml_value(sb_cfg["tmpfs_size"])}
+disk_limit_mb = {sb_cfg["disk_limit_mb"]}
+container_prefix = {_toml_value(sb_cfg["container_prefix"])}
+start_timeout_sec = {sb_cfg["start_timeout_sec"]}
+stop_timeout_sec = {sb_cfg["stop_timeout_sec"]}
+remove_on_exit = {_toml_value(sb_cfg["remove_on_exit"])}
+user = {_toml_value(sb_cfg["user"])}
+pi_executable = {_toml_value(sb_cfg["pi_executable"])}
+host_pi_config_dir = {_toml_value(sb_cfg["host_pi_config_dir"])}
+extra_args = {_toml_value(sb_cfg["extra_args"])}
 
 [worker]
 timeout_sec = {worker_cfg["timeout_sec"]}

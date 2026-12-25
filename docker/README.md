@@ -3,6 +3,12 @@
 本目录提供 2025 初赛 6 个类别（AI安全、PWN、Web、Crypto、流量分析/Forensics、Reverse）所需的 Docker 工具镜像。
 统一 tag 前缀为 `ciscn/`，所有镜像基于 `ubuntu:24.04`（amd64），Python 依赖安装在 `/opt/venv` 并加入 `PATH`。
 
+三个必选核心镜像（`pwn-rev`、`web`、`crypto-ml-forensics`）还预装了 **Node.js 22**（`/opt/node`）和
+**pi coding agent 1.10.0**（`/opt/pi/bin/pi`），供 `harness` 的 Docker sandbox 直接运行 worker；同时带
+`/usr/local/bin/ciscn-sandbox-entrypoint`：设置 `CISCN_SANDBOX_UID/GID` 时会从 root 降到宿主 uid:gid
+（保证 bind mount 文件属主一致），并在 `/tmp/.ciscn-bin` 提供 `apt-get`/`pip`/`npm` 的 sudo shim。
+未设置这些环境变量时 entrypoint 只是透明 `exec "$@"`，原有 `docker run ... bash -lc` 用法不变。
+
 目录结构：
 
 ```
@@ -27,9 +33,9 @@ docker/
 
 | 镜像 tag | 用途 | 关键工具 | 大小 (docker images) | 状态 |
 |---|---|---|---|---|
-| `ciscn/pwn-rev:latest` | PWN + Reverse | python3 + pwntools/z3/capstone/ropper/ROPgadget/keystone/unicorn/r2pipe、gdb 15 + gef、radare2、binutils/objdump、checksec、patchelf、one_gadget 1.10、qemu-user 多架构、glibc 2.27/2.31/2.35/2.39（含 debug）、node 18 + wabt（wasm）、ruby、gcc/g++/make | 2.37 GB | 必选，已验证 |
-| `ciscn/web:latest` | Web | requests/httpx/aiohttp/bs4/lxml/pyjwt/websocket-client/pyyaml、curl、jq、sqlmap、ffuf、gobuster、nikto、whatweb、nmap、dirb + 常用 wordlist、JRE 21（headless）、node/npm、php-cli + php-curl、redis-cli、dnsutils、netcat | 1.71 GB | 必选，已验证 |
-| `ciscn/crypto-ml-forensics:latest` | Crypto + AI/ML + 流量/取证 | pycryptodome、cryptography、sympy、z3、gmpy2、numpy/pandas/scipy、scikit-learn、xgboost-cpu、jieba、matplotlib、Pillow、opencv-headless、scapy、dnspython、pefile、python-magic、volatility3、tshark 4.2、tcpdump、binwalk、foremost、sleuthkit、yara、7z/unzip、file/xxd/strings | 2.44 GB | 必选，已验证 |
+| `ciscn/pwn-rev:latest` | PWN + Reverse | python3 + pwntools/z3/capstone/ropper/ROPgadget/keystone/unicorn/r2pipe、gdb 15 + gef、radare2、binutils/objdump、checksec、patchelf、one_gadget 1.10、qemu-user 多架构、glibc 2.27/2.31/2.35/2.39（含 debug）、Node.js 22 + pi 1.10 + wabt（wasm）、ruby、gcc/g++/make | ~3.3 GB | 必选，已验证 |
+| `ciscn/web:latest` | Web | requests/httpx/aiohttp/bs4/lxml/pyjwt/websocket-client/pyyaml、curl、jq、sqlmap、ffuf、gobuster、nikto、whatweb、nmap、dirb + 常用 wordlist、JRE 21（headless）、Node.js 22 + pi 1.10 + npm、php-cli + php-curl、redis-cli、dnsutils、netcat | ~2.3 GB | 必选，已验证 |
+| `ciscn/crypto-ml-forensics:latest` | Crypto + AI/ML + 流量/取证 | pycryptodome、cryptography、sympy、z3、gmpy2、numpy/pandas/scipy、scikit-learn、xgboost-cpu、jieba、matplotlib、Pillow、opencv-headless、scapy、dnspython、pefile、python-magic、volatility3、tshark 4.2、tcpdump、binwalk、foremost、sleuthkit、yara、7z/unzip、file/xxd/strings、Node.js 22 + pi 1.10 | ~4.3 GB | 必选，已验证 |
 | `ciscn/ghidra:latest` | Reverse（Ghidra 无头） | OpenJDK 21 + Ghidra 11.2.1 PUBLIC (`analyzeHeadless`) | 1.95 GB | 可选，已构建验证 |
 | `ciscn/ml-torch:latest` | AI安全（PyTorch CPU） | 基于 `ciscn/crypto-ml-forensics:latest` + torch 2.16.0+cpu、torchvision 0.29.2+cpu | 3.64 GB | 可选，已构建验证 |
 
@@ -167,7 +173,7 @@ docker run --rm \
 使用提示：
 
 - **代理**：最终镜像没有烘焙 `http_proxy` 环境变量；容器运行时若需要联网（如下载 libc/wordlist/依赖），自行加 `-e http_proxy=http://127.0.0.1:7897 -e https_proxy=http://127.0.0.1:7897` 并配合 `--network host`。
-- **文件权限**：容器内默认 root，bind mount 写出的文件属主是 root。若需与宿主用户一致，可加 `-u $(id -u):$(id -g) -e HOME=/tmp`（注意非 root 下 gdb 的 `/root/.gdbinit` 不会自动加载，可显式 `gdb -ex 'source /opt/gef.py'`）。
+- **文件权限**：容器内默认 root；harness sandbox 通过 entrypoint + `-e CISCN_SANDBOX_UID=$(id -u) -e CISCN_SANDBOX_GID=$(id -g) -e HOME=/tmp` 降到宿主 uid:gid，写回文件属主与宿主一致。直接手工运行且非 root（例如 `-u $(id -u):$(id -g)`）时，gdb 的 `/root/.gdbinit` 不会自动加载，可显式 `gdb -ex 'source /opt/gef.py'`。
 - **PWN glibc**：预置在 `/opt/glibc-all-in-one/legacy/libs/<version>/`，包含 `ld-*.so`、`libc.so.6` 和 `.debug` 符号。
   可配合 `patchelf --set-interpreter ... --set-rpath ...` 或 `ld-linux --library-path` 使用；额外版本可用 `/usr/local/bin/get-glibc 2.31`（从 tuna 镜像下载）。
 - **qemu-user**：提供 `qemu-aarch64/qemu-arm/qemu-mips/qemu-riscv64/qemu-ppc64` 等二进制，但不含各架构 cross-libc sysroot；请使用静态链接样本，或自行把 rootfs 通过 `-L /path/to/sysroot` 传入。
