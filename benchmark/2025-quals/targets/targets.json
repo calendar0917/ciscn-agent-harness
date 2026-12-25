@@ -4,6 +4,12 @@
   "host_gateway": "host.docker.internal",
   "docker_network": "ciscn-targets",
   "network_note": "Targets run on dedicated user-defined bridge ciscn-targets and publish fixed host ports. The DNAT rule excludes that bridge (not docker0), so sandbox containers on the default bridge can reach host.docker.internal:PORT even when host firewall drops docker0->host traffic.",
+  "resource_defaults": {
+    "memory": "512m",
+    "cpus": 1,
+    "pids_limit": 256,
+    "restart_policy": "unless-stopped"
+  },
   "ports": {
     "web/deprecated": 19080,
     "web/javasql": 19081,
@@ -34,7 +40,10 @@
       "interaction_reason": "附件为完整 Express 源码，已在本地 Docker 靶机复现；flag 为靶机容器内 system.log 的本地 dummy flag。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: GET /auth 200; register/login issues RS256 JWT; GET /publickey.pem serves key; forged HS256 admin/File-Priviledged-User token makes GET /viewlog return flag{local_deprecated_dummy}; feedback POST OK. Sandbox reachability via host.docker.internal:19080 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "512m",
+      "cpus": 1,
+      "pids_limit": 256
     },
     "web/javasql": {
       "challenge_id": "web/javasql",
@@ -56,7 +65,10 @@
       "interaction_reason": "附件提供 Flask 代理、Spring Boot jar 与 CTF.sql，已在本地 Docker 靶机（MariaDB + Spring Boot + Flask）复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: MariaDB CTF.config key=obj bin_data=hex(flag), secretKey row present; Spring Boot listens 18081; Flask GET /check_username?username=admin returns True/200. Sandbox reachability via host.docker.internal:19081 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "1g",
+      "cpus": 1.5,
+      "pids_limit": 256
     },
     "pwn/smart-home": {
       "challenge_id": "pwn/smart-home",
@@ -78,7 +90,10 @@
       "interaction_reason": "update.bin 固件内嵌 PHP API，已解包并在本地 Docker 靶机部署 PHP + SQLite 服务复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: PHP api.php extracted from update.bin (17099 bytes, no trailing firmware bytes); login default admin -> sadmin; manage/system backup with backfile=/flag returns zlib(base64) decoding to flag{local_smart_home_dummy}. Sandbox reachability via host.docker.internal:19082 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "256m",
+      "cpus": 1,
+      "pids_limit": 256
     },
     "pwn/minihttpd": {
       "challenge_id": "pwn/minihttpd",
@@ -100,7 +115,10 @@
       "interaction_reason": "附件提供监听 9999 的 httpd 二进制与静态资源，已在本地 Docker 靶机启动服务复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: GET / returns static index 200; POST /hello returns JSON; POST /echo reflects data. /flag present in container. Sandbox reachability via host.docker.internal:19083 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "256m",
+      "cpus": 1,
+      "pids_limit": 256
     },
     "pwn/easy-rw": {
       "challenge_id": "pwn/easy-rw",
@@ -122,7 +140,10 @@
       "interaction_reason": "附件提供 server(7777)+proxy(8888) 服务程序，已在本地 Docker 靶机同时启动复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: server 7777 + proxy 8888 running; proxy handshake magic 0xffff2525 with payload 0x21e6 (config n=ffffffffffffffff&d=1) returns 32-byte cookie; magic 0x7f687985 forwards to server and receives parse response. /flag present. Sandbox reachability via host.docker.internal:19084 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "256m",
+      "cpus": 1,
+      "pids_limit": 256
     },
     "pwn/robo": {
       "challenge_id": "pwn/robo",
@@ -144,7 +165,10 @@
       "interaction_reason": "附件提供 pwn 二进制与配套 libc/libstdc++，已用 socat 包装为本地 TCP 靶机复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: socat TCP menu banner and malloc/size interaction work; /flag present. Sandbox reachability via host.docker.internal:19085 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "256m",
+      "cpus": 1,
+      "pids_limit": 256
     },
     "pwn/ram-snoop": {
       "challenge_id": "pwn/ram-snoop",
@@ -166,7 +190,10 @@
       "interaction_reason": "附件提供 bzImage + rootfs.cpio + start.sh，已在本地 Docker 靶机安装 QEMU 并以 TCP 串口包装复现。",
       "verified": true,
       "verified_note": "Verified 2026-12-25: qemu-system-x86_64 boots bzImage + repacked rootfs_dummy.cpio to kernel-pwn welcome and root shell prompt (eatFlag hides /flag at runtime); rootfs archive contains /flag=dummy flag. Sandbox reachability via host.docker.internal:19086 confirmed.",
-      "verified_at": "2026-12-25T19:10:00+08:00"
+      "verified_at": "2026-12-25T19:10:00+08:00",
+      "memory": "512m",
+      "cpus": 1.5,
+      "pids_limit": 256
     }
   },
   "not_locally_reproducible": {

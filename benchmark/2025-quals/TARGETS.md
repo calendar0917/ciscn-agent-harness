@@ -31,6 +31,9 @@
 | `pwn/robo` | `ciscn-target-robo` | `ciscn/target-robo:latest` | 19085 | `tcp://host.docker.internal:19085` | `flag{local_robo_dummy}` | 容器 `/flag`（pwn 菜单服务） | 已验证（socat 暴露菜单，malloc/size 交互正常） |
 | `pwn/ram-snoop` | `ciscn-target-ram-snoop` | `ciscn/target-ram-snoop:latest` | 19086 | `tcp://host.docker.internal:19086` | `flag{local_ram_snoop_dummy}` | QEMU guest rootfs `/flag`（重打 `rootfs_dummy.cpio`） | 已验证（QEMU 启动到 kernel-pwn 欢迎信息与 root shell） |
 
+
+> 资源限额（memory/cpus/pids_limit）、restart 策略、实测内存与崩溃恢复验证见第 8 节。
+
 ### 1.3 无法本地复现的 12 个 remote challenge（`needs_platform=true`）
 
 | challenge id | 原因 |
@@ -190,7 +193,7 @@
 
 ## 3. 网络与端口设计（重要）
 
-- **固定宿主机端口**：`19080`–`19086`（互不冲突，均映射到各 target 容器对应服务端口；target 容器名 `ciscn-target-<slug>`，全部 `docker run --rm`，stop 后不残留容器）。
+- **固定宿主机端口**：`19080`–`19086`（互不冲突，均映射到各 target 容器对应服务端口；target 容器名 `ciscn-target-<slug>`，均带 `--memory/--memory-swap`、`--cpus`、`--pids-limit` 硬限制与 `--restart unless-stopped`，不再使用 `--rm`；stop 时由 `stop_target.sh` 执行 `docker stop` + `docker rm -f` 清理，无残留容器）。
 - **为什么用独立 docker 网络 `ciscn-targets`**：
   - 本机（NixOS）防火墙默认丢弃 `docker0 -> host` 流量，worker sandbox 在默认 `bridge` 上访问 `host.docker.internal:PORT`（即 `172.17.0.1`）会超时。
   - target 容器改挂独立 user-defined bridge `ciscn-targets` 并发布固定宿主机端口后，Docker 的 DNAT 规则排除的是 `br-<target-net>` 而不是 `docker0`，因此从默认 bridge 的 worker sandbox 访问 `host.docker.internal:1908x` 会先被 DNAT 到 target 容器，绕过宿主 INPUT 防火墙并可正常连通（未修改 `harness/`，未改宿主防火墙规则）。
@@ -217,7 +220,7 @@
    - robo：TCP 菜单与交互正常
    - ram-snoop：QEMU boot 到 kernel-pwn root shell；rootfs 内 `/flag` 为 dummy flag
 4. **元数据/契约自检**：`python3 benchmark/2025-quals/import_2025.py --check` -> `{"ok": true, "checked": 27, "errors": [], "warnings": []}`
-5. **清理验证**：`stop_target.sh --all` 后所有 `ciscn-target-*` 容器被删除（`--rm` + stop/rm 兜底），无残留。
+5. **清理验证**：`stop_target.sh --all` 后所有 `ciscn-target-*` 容器被删除，并删除 `ciscn-targets` 网络，无残留（容器与网络均经 `docker ps -a` / `docker network ls` 复查）。
 
 ## 5. RUN2 预期可跑题清单
 
@@ -263,3 +266,100 @@
 4. **smart-home**：原固件只含 `api.php`，没有真实 `/hub` 二进制；target 提供最小 `/hub` 桩脚本返回状态 JSON，flag 利用链不依赖它。
 5. **ram-snoop**：target 使用 QEMU TCG（无 `/dev/kvm` 加速），每次连接启动一个 VM，启动耗时约数秒；`eatFlag` 会在 guest 启动后隐藏 `/flag`，与原题一致。
 6. **本地靶机网络**：依赖 Docker user-defined bridge `ciscn-targets` 与固定端口 `19080`–`19086`；若目标环境端口被占用，需在 `targets.json` 与启动脚本中同步调整端口。
+
+
+## 8. 资源限制、内存调优与崩溃自恢复（RUN3 OOM 修复）
+
+> 本节对应 RUN3 观察：宿主 27G 内存下同时运行多个靶机 + worker sandbox 时发生 OOM；`pwn/minihttpd` 被 exploit 打崩后容器退出、端口关闭，worker 在失效靶机上继续消耗时间；`web/javasql` 的 Spring Boot JVM 默认堆（约 1/4 物理内存）在未限制时会占用过大。仅修改 `benchmark/2025-quals/targets/` 下配置/脚本/entrypoint 与本文档，未修改 `harness/`、`challenges/`、`state/`、历史报告，也未调用真实 pi/模型或续跑题目。
+
+### 8.1 变更摘要
+
+- `targets.json`：新增可选顶层 `resource_defaults`（`memory=512m`、`cpus=1`、`pids_limit=256`、`restart_policy=unless-stopped`）与每个 target 的可选 `memory`/`cpus`/`pids_limit` 字段；原有字段保持不变，旧配置缺省时脚本仍使用默认值。`python3 benchmark/2025-quals/import_2025.py --check` 结果仍为 `{"ok": true, "checked": 27, "errors": [], "warnings": []}`。
+- `start_target.sh`：读取每个 target 的 `memory`/`cpus`/`pids_limit`，向 `docker run` 传入 `--memory <mem> --memory-swap <mem>`（同值，禁用 swap，形成硬上限）、`--cpus <cpus>`、`--cpu-shares <cpus*1024>`、`--pids-limit <pids>`、`--restart unless-stopped`；移除 `--rm` 以便 Docker 保留容器对象并自动拉起。启动时若容器已存在：健康则幂等复用；停止/不健康则先 `docker rm -f` 后重建，确保新限额与 entrypoint 生效。健康检查兼容 `running`/`restarting` 自动重启状态，不会把短暂 `exited` 误判为永久失败；90 秒仍不可用则输出日志并清理容器返回非零。
+- `stop_target.sh`：停止后立即 `docker rm -f`；`--all` 删除全部带 `ciscn.target=1` 标签容器并删除 `ciscn-targets` 网络（即使无容器也会尝试清理残留网络）。
+- 新增 `restart_target.sh <challenge-id|slug|--all>`：先 stop 再 start，用于显式重启或应用限额/entrypoint 变更。
+- `easy-rw/entrypoint.sh`、`javasql/entrypoint.sh`：多进程服务改为监督模型，任一子进程退出即让容器主进程退出，由 Docker `unless-stopped` 策略整体拉起（详见 8.4）。
+- `javasql/entrypoint.sh`：JVM 加 `-Xms64m -Xmx256m -XX:MaxMetaspaceSize=160m`；MariaDB 限制 `innodb_buffer_pool_size=32M`、`innodb_log_buffer_size=8M`、`key_buffer_size=16M`、`max_connections=50`、`performance_schema=OFF`；并修复容器重启时 root 密码/数据库/旧 socket 导致的启动不幂等问题（`DROP/CREATE DATABASE CTF` 后重新导入）。
+- 已重新构建受影响镜像 `ciscn/target-javasql:latest` 与 `ciscn/target-easy-rw:latest`（`FORCE_BUILD=1 start_target.sh ...`），其余 target 镜像内容未改，仅由启动脚本施加新限额与 restart 策略。
+
+### 8.2 每题目资源限额与实测内存
+
+| challenge id | container | memory / memory-swap | cpus（NanoCpus / CpuShares） | pids_limit | restart | 实测内存（`docker stats --no-stream`） | 占限额 |
+|---|---|---|---:|---:|---:|---|---:|
+| `web/deprecated` | `ciscn-target-deprecated` | `512m` / `512m` | `1`（`1000000000` / `1024`） | 256 | `unless-stopped` | `93.61MiB` | 18.28% |
+| `web/javasql` | `ciscn-target-javasql` | `1g` / `1g` | `1.5`（`1500000000` / `1536`） | 256 | `unless-stopped` | `244.8MiB`（启动初期约 `293MiB`） | 23.90%（约 29%） |
+| `pwn/smart-home` | `ciscn-target-smart-home` | `256m` / `256m` | `1`（`1000000000` / `1024`） | 256 | `unless-stopped` | `46.37MiB` | 18.11% |
+| `pwn/minihttpd` | `ciscn-target-minihttpd` | `256m` / `256m` | `1`（`1000000000` / `1024`） | 256 | `unless-stopped` | `456KiB`–`604KiB` | 0.17%–0.23% |
+| `pwn/easy-rw` | `ciscn-target-easy-rw` | `256m` / `256m` | `1`（`1000000000` / `1024`） | 256 | `unless-stopped` | `1.9MiB`–`7.7MiB` | 0.74%–3.00% |
+| `pwn/robo` | `ciscn-target-robo` | `256m` / `256m` | `1`（`1000000000` / `1024`） | 256 | `unless-stopped` | `4.21MiB` | 1.64% |
+| `pwn/ram-snoop` | `ciscn-target-ram-snoop` | `512m` / `512m` | `1.5`（`1500000000` / `1536`） | 256 | `unless-stopped` | `39.29MiB`（空闲；每次连接另起 QEMU `-m 128M`） | 7.67% |
+
+- 7 个 target 空闲实测合计约 **431MiB**；硬上限合计 **3GiB**（`512m + 1g + 4*256m + 512m`），远低于宿主 27G 内存，显著降低 RUN3 多靶机 + sandbox 同时运行时触发宿主 OOM 的风险。
+- `docker inspect` 复核：7 个容器的 `HostConfig.Memory == HostConfig.MemorySwap`、`HostConfig.CpuShares`/`NanoCpus`/`PidsLimit` 均与上表一致，`RestartPolicy.Name=unless-stopped`，`State.OOMKilled=false`。
+- `ram-snoop` 的 QEMU guest 仍为 `-m 128M`；容器 512m 上限可容纳空闲服务并允许约 2–3 个并发 VM 连接，更多并发连接会触发容器级内存上限/重启（见 8.6 风险）。
+
+### 8.3 `web/javasql` 内存调优结果
+
+- JVM：`java -Xms64m -Xmx256m -XX:MaxMetaspaceSize=160m -jar /app/Java-0.0.1-SNAPSHOT.jar`，替代默认约 1/4 物理内存的堆设置。
+- MariaDB 启动参数：`--innodb-buffer-pool-size=32M --innodb-log-buffer-size=8M --key-buffer-size=16M --max-connections=50 --performance-schema=OFF`。
+- `1g` 限制下实测稳定占用约 **245MiB**（启动初期约 293MiB），远低于 1GiB 上限，**无需调高限额**。
+- 全链路验证（`curl`）：
+  - `GET http://127.0.0.1:19081/` -> HTTP `404`（Flask 可达，定义路由之外正常 404）
+  - `GET http://127.0.0.1:19081/check_username?username=admin` -> `True`，HTTP `200`（Flask -> Spring Boot `18081` -> MariaDB `3306` 全链路通）
+  - 容器内查询 `CTF.config`：`obj` 行 `bin_data` hex = `666C61677B6C6F63616C5F6A61766173716C5F64756D6D797D`（`flag{local_javasql_dummy}`），容器 `/flag` 内容一致。
+- 容器重启幂等修复：首次启动 root 使用 unix_socket 认证、重启后使用密码认证，entrypoint 自动探测可用认证；每次启动清理旧 socket 并 `DROP DATABASE IF EXISTS CTF; CREATE DATABASE CTF;` 后重新导入，避免重启后 `CREATE TABLE` 冲突或 `Access denied` 导致 crash loop。
+
+### 8.4 崩溃自动恢复验证
+
+| 场景 | 验证方式 | 结果 |
+|---|---|---|
+| `pwn/minihttpd` 单进程主程序崩溃 | 用特权辅助容器在宿主 PID 命名空间向目标容器主进程（`.State.Pid`）发送 `SIGKILL`，模拟服务被 exploit 打崩 | 容器 **同一 ID** 自动重启（`RestartCount=1`、`Status=running`、`OOMKilled=false`），无需人工/worker 干预；`GET /` 返回 HTTP `200`，`POST /echo` 返回 `{"echo": "aftercrash"}` / HTTP `200`，端口 19083 自动恢复可连 |
+| `pwn/easy-rw` 多进程（server+proxy） | 容器内 `kill -9` 杀掉 `proxy` 子进程 | entrypoint `wait -n` 捕获子进程退出并退出主进程；容器 **同一 ID** 自动重启（`RestartCount=1`），`server` 与 `proxy` 均重新拉起；proxy 握手返回 32 字节 cookie |
+| `web/javasql` 多进程（MariaDB+Spring+Flask） | 容器内 `kill -9` 杀掉 `java` 子进程 | entrypoint 退出触发容器 **同一 ID** 自动重启（`RestartCount=1`）；约 5 秒后 Flask+Spring+MariaDB 全栈恢复，`/check_username?username=admin` 返回 `True`/200，DB `obj` 仍为 dummy flag hex，内存约 245MiB，无 OOM |
+| `pwn/smart-home`（PHP 单进程） | entrypoint `exec php -S`，主进程即容器 PID 1；进程退出即容器退出 | 由 `unless-stopped` 自动重启（本次 7 题启动/编排中未注入崩溃，结构同 minihttpd） |
+| `web/deprecated`（Node 单进程） | entrypoint `exec node app.js`，主进程即容器 PID 1 | 由 `unless-stopped` 自动重启（保留 SQLite 层，entrypoint 重建 system.log） |
+| `pwn/robo`（socat per-connection） | `exec socat TCP-LISTEN:1337,reuseaddr,fork EXEC:/app/pwn`；单连接 exploit 崩溃只影响该连接子进程，socat 监听主进程存活；若 socat 主进程退出则容器重启 | 监听持续可用，连接可重新拉起菜单进程 |
+| `pwn/ram-snoop`（socat per-connection） | `exec socat TCP-LISTEN:9000,reuseaddr,fork EXEC:/challenge/start_qemu.sh`；单连接 QEMU 崩溃不影响 socat 监听；若 socat 主进程退出则容器重启 | 监听持续可用，每次连接独立 QEMU VM |
+| Health check（重启场景） | `start_target.sh` 启动等待循环检查 `running/restarting` 状态与端口；对已存在容器先健康探测再决定复用或重建 | 已验证 `start_target.sh` 对已健康运行容器幂等输出 `already running`；对 `exited` 容器删除重建；`restart_target.sh` 先 stop/rm 再 start 正常 |
+| `stop_target.sh --all` 清理 | 7 个 target 停止后复查 | 输出 7 个 `stopped: ...` + `removed network: ciscn-targets`；`docker ps -a --filter label=ciscn.target=1` 为空、无 `ciscn-target-*` 容器、无 `ciscn-targets` 网络；重复执行输出 `no ciscn target containers` |
+
+> **关于 `docker kill` / `docker stop` 的重要说明**：实测 `docker kill ciscn-target-minihttpd` 会被 Docker 视为显式手动停止，容器停在 `exited` 状态且 `RestartCount` 不增加（`unless-stopped` 不会拉起手动停止的容器）。真正的进程崩溃（主进程非手动退出/OOM/段错误/被 exploit 打崩）会触发自动重启。需要显式重启时请使用 `restart_target.sh`（或先 `stop_target.sh` 再 `start_target.sh`），不要依赖 `docker kill` 后自动恢复。`stop_target.sh` 使用 `docker rm -f` 删除容器，因此不会残留手动停止的容器。
+
+### 8.5 启动 / 停止 / 重启 / 查看日志命令
+
+```bash
+# 启动单个 target（幂等；如需重建镜像：FORCE_BUILD=1 bash .../start_target.sh <id>）
+bash benchmark/2025-quals/targets/start_target.sh web/javasql
+# 启动全部 7 个 target
+for id in web/deprecated web/javasql pwn/smart-home pwn/minihttpd pwn/easy-rw pwn/robo pwn/ram-snoop; do
+  bash benchmark/2025-quals/targets/start_target.sh "$id"
+done
+# 停止单个 / 全部并清理网络
+bash benchmark/2025-quals/targets/stop_target.sh pwn/minihttpd
+bash benchmark/2025-quals/targets/stop_target.sh --all
+# 显式重启单个 / 全部
+bash benchmark/2025-quals/targets/restart_target.sh pwn/minihttpd
+bash benchmark/2025-quals/targets/restart_target.sh --all
+# 查看日志 / 重启次数 / OOM / 资源限制
+docker logs -f ciscn-target-minihttpd
+docker inspect -f 'status={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}} mem={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}} cpus={{.HostConfig.NanoCpus}} shares={{.HostConfig.CpuShares}} pids={{.HostConfig.PidsLimit}} restart={{.HostConfig.RestartPolicy.Name}}' ciscn-target-minihttpd
+docker stats --no-stream
+```
+
+### 8.6 对 RUN3 OOM 的缓解与遗留风险
+
+**缓解措施**
+
+- 每个 target 都有独立 cgroup 硬内存上限（`--memory` 与 `--memory-swap` 同值，禁用 swap），7 题硬上限合计 3GiB；空闲实际约 431MiB。即使某个 target 被 exploit 打爆内存，只会触发该容器 OOM 并被 Docker 自动重启，不会拖垮宿主或其它 target/sandbox。
+- 每个 target 有 CPU 配额（`--cpus` + `--cpu-shares`）与 `pids_limit=256`，限制 fork bomb/线程爆炸对宿主的冲击。
+- 崩溃自动恢复（`--restart unless-stopped` + 多进程 entrypoint 监督 + 幂等启动脚本）避免 `minihttpd` 等被打崩后端口长时间关闭、worker 空耗时间；恢复的是靶机服务本身，**不会续跑题目、不调用真实 pi/模型**。
+- `javasql` JVM 与 MariaDB 显式限内存，避免 Spring Boot 默认按宿主物理内存比例申请大堆。
+
+**遗留风险**
+
+1. **`ram-snoop` 并发连接**：容器 512m，每个连接独立 QEMU `-m 128M`；高并发（约 3+ 同时连接）可能触及容器上限导致容器 OOM 重启，从而断开该容器内所有活跃连接。如需高并发可单独提高该题 memory（或对连接做限流）。
+2. **`javasql` 极端负载**：空闲/常规交互实测约 245–293MiB，1GiB 下余量充足；但若同时触发大量 Spring 线程/SQL 负载仍可能接近上限，届时容器 OOM 会整体重启并重置 CTF 数据库（题目尝试需重连，不续跑）。
+3. **重启会重置服务状态**：容器自动重启后进程/内存状态重置（`javasql` 数据库按 entrypoint 重建为初始 dummy flag 状态，`deprecated`/`smart-home`/`minihttpd` 重新初始化进程内状态），不会保留 exploit 会话；这是靶机自恢复的预期行为。
+4. **显式 `docker stop`/`docker kill` 不触发自动重启**：`unless-stopped` 仅对非手动退出生效；使用 `restart_target.sh` 或 `stop_target.sh` 管理生命周期。
+5. **磁盘/镜像层未限额**：当前仅限制内存/CPU/PID；容器可写层（如 javasql 初始化的 MySQL 数据、日志）不设存储配额，长期运行需按需清理或外部监控。
+6. **`stop_target.sh --all` 只清理带 `ciscn.target=1` 标签容器与 `ciscn-targets` 网络**；若手工用其它标签/名称启动容器需自行清理。
