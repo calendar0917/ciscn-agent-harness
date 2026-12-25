@@ -99,6 +99,11 @@ EVENT_CATEGORIES: dict[str, str] = {
     "policy_resumed": "control",
     "human_note": "control",
     "steer_queued": "control",
+    "steer_delivered": "control",
+    "worker_wrapup_requested": "worker",
+    "worker_wrapup_started": "worker",
+    "worker_wrapup_timeout": "worker",
+    "rpc_failed": "sandbox",
     "parallel_requested": "control",
     "coordinator_shutdown": "control",
 }
@@ -523,11 +528,23 @@ def _build_challenge_info(
             latest_activity.get("summary") or latest_activity.get("kind") or ""
         )[:200]
     last_error = st.get("last_error")
+    last_token_epoch = parse_iso(st.get("last_token_at"))
     info: dict[str, Any] = {
         "id": cid,
         "title": st.get("title"),
         "category": st.get("category"),
         "status": status,
+        "phase": st.get("phase"),
+        "phase_since": st.get("phase_since"),
+        "heartbeat_at": st.get("heartbeat_at"),
+        "last_event_at": st.get("last_event_at"),
+        "last_token_at": st.get("last_token_at"),
+        "last_tool": st.get("last_tool"),
+        "context_tokens": int(st.get("context_tokens") or 0) if st.get("context_tokens") is not None else None,
+        "cumulative_tokens": int(st.get("cumulative_tokens") or 0) if st.get("cumulative_tokens") is not None else None,
+        "wrapup_reason": st.get("wrapup_reason"),
+        "worker_mode": st.get("worker_mode"),
+        "pi_session_id": st.get("pi_session_id"),
         "wave": st.get("wave"),
         "difficulty": st.get("difficulty"),
         "interaction": interaction,
@@ -586,6 +603,7 @@ def _build_challenge_info(
         "_notes_age_sec": notes_age,
         "_elapsed_sec": elapsed,
         "_last_activity_age_sec": last_activity_age,
+        "_last_token_at_epoch": last_token_epoch,
         "_started_ts": started_ts,
         "_cdir": cdir,
     }
@@ -755,8 +773,16 @@ def _build_alerts(
                 reasons.append(f"elapsed>{th['long_running_sec']:.0f}s")
             la_age = info["_last_activity_age_sec"]
             notes_age = info["_notes_age_sec"]
+            token_epoch = info.get("_last_token_at_epoch")
+            streaming_fresh = bool(
+                info.get("phase") == "streaming_model"
+                and token_epoch is not None
+                and th["quiet_sec"] > 0
+                and (now - token_epoch) <= th["quiet_sec"]
+            )
             if (
                 th["quiet_sec"] > 0
+                and not streaming_fresh
                 and (la_age is None or la_age > th["quiet_sec"])
                 and (notes_age is None or notes_age > th["quiet_sec"])
             ):
@@ -780,6 +806,13 @@ def _build_alerts(
                         "attempt": info["attempts"],
                         "elapsed_sec": round(elapsed, 1),
                         "tokens_total": info["tokens_total"],
+                        "phase": info.get("phase"),
+                        "phase_since": info.get("phase_since"),
+                        "heartbeat_at": info.get("heartbeat_at"),
+                        "last_token_at": info.get("last_token_at"),
+                        "last_tool": info.get("last_tool"),
+                        "context_tokens": info.get("context_tokens"),
+                        "cumulative_tokens": info.get("cumulative_tokens"),
                         "last_activity_at": info.get("last_activity_at"),
                         "last_activity_age_sec": info.get("last_activity_age_sec"),
                         "last_activity_summary": info.get("last_activity_summary"),

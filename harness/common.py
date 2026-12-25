@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -34,6 +35,7 @@ DIFFICULTIES = ("triage", "easy", "medium", "hard")
 INTERACTIONS = ("static", "local", "remote")
 
 TERMINAL_STATUSES = ("solved", "partial", "stuck", "abandoned", "needs_review")
+INFRA_FAILURE_TYPES = ("sandbox_infra", "rpc_infra")
 
 
 def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -95,6 +97,241 @@ def control_dir(cfg: dict[str, Any]) -> Path:
 
 def orchestrator_dir(cfg: dict[str, Any]) -> Path:
     return path_cfg(cfg, "state_dir") / "orchestrator"
+
+
+# ---------------------------------------------------------------------------
+# Worker RPC session / steer / wrapup control-plane helpers
+# ---------------------------------------------------------------------------
+
+
+def worker_session_dir(cfg: dict[str, Any], cid: str) -> Path:
+    """Per-challenge persistent pi session directory (survives attempts)."""
+    worker_cfg = cfg.get("worker") or {}
+    raw = str(worker_cfg.get("session_dir") or "../state/sessions")
+    base = resolve_path(cfg, raw)
+    return base / slug_of(cid)
+
+
+def worker_session_id(cid: str) -> str:
+    """Stable, valid pi --session-id for one challenge (letters/digits/._-)."""
+    slug = slug_of(cid)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "-", slug).strip("._-")
+    if not safe:
+        import hashlib
+
+        safe = hashlib.sha1(cid.encode("utf-8")).hexdigest()[:12]
+    sid = f"ciscn-{safe}"
+    if len(sid) > 90:
+        import hashlib
+
+        digest = hashlib.sha1(cid.encode("utf-8")).hexdigest()[:10]
+        sid = f"ciscn-{safe[:70]}-{digest}"
+    # pi requires session IDs to start and end with a letter or number.
+    sid = re.sub(r"^[^A-Za-z0-9]+", "", sid)
+    sid = re.sub(r"[^A-Za-z0-9]+$", "", sid)
+    return sid or "ciscn-challenge"
+
+
+def steer_queue_path(cfg: dict[str, Any], cid: str) -> Path:
+    return control_dir(cfg) / "steer" / f"{slug_of(cid)}.jsonl"
+
+
+def steer_ack_path(cfg: dict[str, Any], cid: str) -> Path:
+    return control_dir(cfg) / "steer" / f"{slug_of(cid)}.ack.json"
+
+
+def steer_entry_key(record: dict[str, Any], index: int) -> str:
+    rid = record.get("id") if isinstance(record, dict) else None
+    if rid not in (None, ""):
+        return str(rid)
+    ts = record.get("ts") if isinstance(record, dict) else ""
+    return f"line-{index + 1}:{ts or ''}"
+
+
+def load_steer_acks(cfg: dict[str, Any], cid: str) -> dict[str, Any]:
+    path = steer_ack_path(cfg, cid)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) else None
+    return entries if isinstance(entries, dict) else {}
+
+
+def load_steer_queue(cfg: dict[str, Any], cid: str) -> list[dict[str, Any]]:
+    """Return queue records merged with their ack sidecar state."""
+    qpath = steer_queue_path(cfg, cid)
+    if not qpath.exists():
+        return []
+    acks = load_steer_acks(cfg, cid)
+    out: list[dict[str, Any]] = []
+    try:
+        lines = qpath.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return []
+    for idx, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        key = steer_entry_key(rec, idx)
+        ack = acks.get(key) if isinstance(acks.get(key), dict) else {}
+        merged = dict(rec)
+        merged["_key"] = key
+        merged["_index"] = idx
+        if ack:
+            if ack.get("delivered"):
+                merged["delivered"] = True
+                merged["applied"] = bool(ack.get("applied"))
+                merged["status"] = ack.get("status") or ("applied" if ack.get("applied") else "delivered")
+                if ack.get("delivered_at"):
+                    merged["delivered_at"] = ack.get("delivered_at")
+                if ack.get("applied_at"):
+                    merged["applied_at"] = ack.get("applied_at")
+                if ack.get("disposition") is not None:
+                    merged["disposition"] = ack.get("disposition")
+            elif ack.get("last_error"):
+                merged["last_error"] = ack.get("last_error")
+        out.append(merged)
+    return out
+
+
+def save_steer_ack(
+    cfg: dict[str, Any], cid: str, key: str, patch: dict[str, Any]
+) -> dict[str, Any]:
+    path = steer_ack_path(cfg, cid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(cfg, f"steer_ack_{slug_of(cid)}"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+        cur = entries.get(key)
+        cur = dict(cur) if isinstance(cur, dict) else {}
+        cur.update(patch)
+        cur["key"] = key
+        entries[key] = cur
+        data = {
+            "challenge_id": cid,
+            "updated_at": now_iso(),
+            "entries": entries,
+        }
+        atomic_write_json(path, data)
+        return data
+
+
+def wrapup_request_path(cfg: dict[str, Any], cid: str) -> Path:
+    return control_dir(cfg) / "wrapup" / f"{slug_of(cid)}.json"
+
+
+def write_wrapup_request(
+    cfg: dict[str, Any], cid: str, reason: str, *, trigger: str = "coordinator"
+) -> Path:
+    path = wrapup_request_path(cfg, cid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        path,
+        {
+            "challenge_id": cid,
+            "reason": str(reason or "wrapup requested"),
+            "trigger": str(trigger or "coordinator"),
+            "requested_at": now_iso(),
+        },
+    )
+    return path
+
+
+def read_wrapup_request(cfg: dict[str, Any], cid: str) -> dict[str, Any] | None:
+    path = wrapup_request_path(cfg, cid)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            if data.get("challenge_id") not in (None, cid):
+                return None
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def clear_wrapup_request(cfg: dict[str, Any], cid: str) -> bool:
+    path = wrapup_request_path(cfg, cid)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def kill_orphan_worker_rpc_children(
+    cfg: dict[str, Any], cid: str, *, sig: int = signal.SIGKILL
+) -> list[int]:
+    """Best-effort cleanup of host pi --mode rpc children for one challenge.
+
+    Only matches processes whose cmdline has ``--mode rpc`` and this challenge's
+    persistent ``--session-id`` (or its session dir). Sandboxed pi processes die
+    with docker rm -f and are not visible/matched on the host.
+    """
+    sid = worker_session_id(cid)
+    sdir = str(worker_session_dir(cfg, cid).resolve())
+    killed: list[int] = []
+    me = os.getpid()
+    try:
+        entries = list(Path("/proc").iterdir())
+    except Exception:
+        return killed
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == me:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except Exception:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\x00") if p]
+        if not parts:
+            continue
+        has_rpc = False
+        for i, part in enumerate(parts[:-1]):
+            if part == "--mode" and parts[i + 1] == "rpc":
+                has_rpc = True
+                break
+        if not has_rpc:
+            continue
+        matches = False
+        for i, part in enumerate(parts[:-1]):
+            if part == "--session-id" and parts[i + 1] == sid:
+                matches = True
+                break
+            if part == "--session-dir" and str(Path(parts[i + 1]).resolve()) == sdir:
+                matches = True
+                break
+        if not matches:
+            continue
+        try:
+            os.kill(pid, sig)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
 
 
 def _validate_policy_value(key: str, value: Any) -> Any:
@@ -1568,6 +1805,15 @@ def classify_failure(
     kr = str(kill_reason or "").lower()
     if "host_crash" in kr or "host crash" in kr or "stale running worker" in kr or "stale running worker" in low_err or "host crash" in low_err:
         return "host_crash"
+    if (
+        result.get("rpc_failure")
+        or st.get("rpc_failure")
+        or "rpc handshake failed" in low_err
+        or "rpc startup failed" in low_err
+        or "rpc handshake" in kr
+        or "rpc startup" in kr
+    ):
+        return "rpc_infra"
     diag = result.get("sandbox_exit_diagnostics") or st.get("sandbox_exit_diagnostics") or {}
     sandbox = result.get("sandbox") if isinstance(result.get("sandbox"), dict) else {}
     structured = result.get("structured_result") if isinstance(result.get("structured_result"), dict) else {}

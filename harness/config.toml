@@ -28,9 +28,10 @@ thinking = "high"
 # Extra CLI args appended to the worker's pi invocation.
 extra_args = []
 # Hard safety flags added by worker.py:
-#   --print/--mode json, --no-session, --no-extensions, --no-skills,
-#   --no-prompt-templates, --no-context-files, --no-mcp, --no-approve, --offline,
-#   --tools read,bash,edit,write,grep,find,ls
+#   --mode rpc --session-dir <state>/sessions/<slug> --session-id ciscn-<slug>
+#   (legacy fallback --mode json --no-session -- <prompt> when rpc_enabled=false),
+#   --no-extensions, --no-skills, --no-prompt-templates, --no-context-files,
+#   --no-mcp, --no-approve, --offline, --tools read,bash,edit,write,grep,find,ls
 
 [sandbox]
 # Run each per-challenge worker agent (pi) inside a Docker sandbox container
@@ -129,6 +130,42 @@ wake_events = []
 ignore_events = []
 
 [worker]
+# Persistent pi RPC worker (default true). When true worker.py starts
+# `pi --mode rpc` inside the sandbox (docker run -i) / host, performs the
+# get_state handshake, sends the attempt prompt over stdin JSONL, streams
+# events into activity/status, consumes ctl steer instructions and performs
+# graceful wrap-up before forceful cleanup. When false the legacy one-shot
+# `pi --mode json ... -- <prompt>` path is used unchanged (fallback/compat).
+rpc_enabled = true
+# Per-challenge persistent pi session directory (resolved relative to harness/;
+# state/ is mounted read-write at the same path inside the sandbox). Session
+# files survive across attempts and are NOT deleted by sandbox cleanup.
+session_dir = "../state/sessions"
+# Seconds to wait for the initial RPC get_state handshake before treating the
+# worker as an infra failure (sandbox/container startup failure still follows
+# [sandbox].on_failure; RPC handshake failure logs rpc_failed and classifies
+# as rpc_infra / separate max_infra_retries quota, never silently).
+rpc_handshake_timeout_sec = 30
+# Graceful wrap-up before force kill on soft wall/token budget, hard timeout,
+# cumulative budget, or coordinator-requested stall wrap-up. Worker sends a
+# steer/prompt asking the agent to save notes.md, keep exp/ scripts, output the
+# structured JSON result and stop, then waits wrapup_grace_sec while still
+# collecting events/usage. If it returns a candidate flag in time it goes
+# through normal flag validation; otherwise the original failure class applies.
+wrapup_enabled = true
+wrapup_grace_sec = 90
+# Optional cumulative-token guardrail across assistant turns (sum of each
+# message_end usage.totalTokens; pi usage is per-request, not session cumulative).
+# 0 disables. This is SEPARATE from max_tokens_per_attempt: that legacy budget
+# continues to use the single-request usage semantics and is NOT changed.
+max_cumulative_tokens = 0
+# Steering queue poll interval (state/control/steer/<slug>.jsonl) and status
+# heartbeat/status-write throttling. Activity heartbeat is additionally
+# throttled by heartbeat_activity_sec to avoid log spam.
+steer_poll_sec = 1.0
+heartbeat_interval_sec = 5.0
+heartbeat_activity_sec = 30.0
+status_update_interval_sec = 0.25
 # Hard timeout enforced by worker.py for the pi child. 0 = auto:
 # effective hard timeout = effective max_wall_sec + hard_timeout_grace_sec
 # (so soft wall budget always fires before the hard timeout even after the
@@ -145,10 +182,14 @@ notes_tail_chars = 6000
 force_minimal_prompt = false
 # Soft stop-loss budgets per attempt (0/None disables a budget). Exceeding either
 # kills the pi child and marks the challenge stuck with the budget reason.
-# Token budget is only a runaway guardrail (NOT a context-window limit): pi's
-# built-in session compaction reduces context but does NOT reduce cumulative
-# usage.totalTokens (which includes cacheRead). Main stop-loss remains wall time
-# + stall + max_attempts; default 1000000 avoids killing normal hard pwn progress.
+# Token budget is only a runaway guardrail (NOT a context-window limit): this
+# legacy budget uses the existing single-request usage.totalTokens semantics
+# (max/latest per-request, including cacheRead) and is intentionally unchanged;
+# pi's built-in session compaction remains on default settings. New RPC metrics
+# context_tokens (latest request) and cumulative_tokens (sum of each assistant
+# message_end usage) are reported separately; optional max_cumulative_tokens
+# below can guard cumulative usage. Main stop-loss remains wall time + stall +
+# max_attempts; default 1000000 avoids killing normal hard pwn progress.
 max_tokens_per_attempt = 1000000
 # Soft per-attempt wall budget (base; multiplied per attempt). Hard pwn tasks
 # are recommended at max_wall_sec=2400 with timeout_sec=0 (auto) or explicit

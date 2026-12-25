@@ -15,8 +15,9 @@ result). Status changes go through common.update_status / ops.py; ctl never
 edits status.json directly.
 
 Steer / parallel / consult notes:
-  - steer: queued to state/control/steer/<slug>.jsonl for the next-phase worker
-    RPC; explicitly returns delivered=false (not consumed by worker.py yet).
+  - steer: queued to state/control/steer/<slug>.jsonl; a running RPC worker
+    consumes it and acknowledges delivery/applied in <slug>.ack.json + status
+    (queued response itself still reports delivered=false until acked).
   - parallel: placeholder request; current scheduler does not run concurrent
     same-challenge attempts. Remote/local attempts SHARE one target instance.
   - consult: always goes through consult.py sanitizer/request/ask. Raw
@@ -32,6 +33,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,8 @@ from common import (
     get_interaction,
     load_config,
     load_policy_overrides,
+    load_steer_queue,
+    steer_ack_path,
     log_event,
     now_iso,
     policy_path,
@@ -343,49 +347,57 @@ def cmd_steer(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, 
     qdir = control_dir(cfg) / "steer"
     qdir.mkdir(parents=True, exist_ok=True)
     qpath = qdir / f"{slug_of(cid)}.jsonl"
+    import uuid
+
+    steer_id = f"steer-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
     record = {
+        "id": steer_id,
         "ts": now_iso(),
         "challenge_id": cid,
         "text": text,
         "status": "pending_worker_rpc",
         "delivered": False,
         "applied": False,
-        "consumer": "worker_rpc_next_phase",
+        "consumer": "worker_rpc",
         "source": "ctl",
     }
     append_jsonl(qpath, record)
-    # Count pending records in the queue for visibility.
+    # Count pending records in the queue (ack sidecar marks delivered/applied).
     pending_count = 0
+    delivered_count = 0
     try:
-        for line in qpath.read_text(encoding="utf-8").splitlines():
-            try:
-                obj = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(obj, dict) and not obj.get("delivered"):
+        for obj in load_steer_queue(cfg, cid):
+            if obj.get("delivered"):
+                delivered_count += 1
+                if not obj.get("applied"):
+                    pending_count += 1
+            else:
                 pending_count += 1
     except Exception:
         pending_count = 1
-    append_activity(cfg, cid, "status", f"steer queued (not yet delivered to worker): {text[:120]}", update=False)
-    log_event(cfg, "steer_queued", challenge_id=cid, text=text[:300], queue_file=str(qpath))
+    append_activity(cfg, cid, "steer", f"steer queued (pending RPC delivery): {text[:120]}", update=False)
+    log_event(cfg, "steer_queued", challenge_id=cid, steer_id=steer_id, text=text[:300], queue_file=str(qpath))
     return (
         {
             "ok": True,
             "action": "steer",
             "challenge": cid,
+            "id": steer_id,
             "queued": True,
             "saved": True,
             "delivered": False,
             "applied": False,
             "status": "pending_worker_rpc",
             "queue_file": str(qpath),
+            "ack_file": str(steer_ack_path(cfg, cid)),
             "pending_count": pending_count,
-            "consumer": "worker_rpc_next_phase",
+            "delivered_count": delivered_count,
+            "consumer": "worker_rpc",
             "message": (
-                "worker.py does not yet consume live steer. The instruction was queued for the "
-                "next-phase worker RPC; it has NOT been delivered to the running worker. For an "
-                "immediate effect use `ctl note --challenge <id> --text ...` (appended to notes "
-                "for the next attempt) or stop+retry."
+                "Steer instruction queued; a running RPC worker (rpc_enabled=true) polls this queue "
+                "every steer_poll_sec and acknowledges delivery/applied in the .ack.json sidecar and "
+                "status fields. If no RPC worker is running it stays pending (not dropped) for the "
+                "next attempt. For immediate next-attempt notes use `ctl note`."
             ),
             "fallback_command": f"ctl note --challenge {cid} --text \"...\"",
         },
@@ -995,8 +1007,11 @@ def schema_document() -> dict[str, Any]:
             "note": {"args": ["--challenge <cat/name>", "--text TEXT"]},
             "steer": {
                 "args": ["--challenge <cat/name>", "--text TEXT"],
-                "placeholder": True,
-                "behavior": "queues to state/control/steer/<slug>.jsonl; delivered=false until worker RPC phase",
+                "placeholder": False,
+                "behavior": (
+                    "queues to state/control/steer/<slug>.jsonl with id; running RPC worker polls and "
+                    "delivers as supplemental steer, acking delivered/applied in <slug>.ack.json + status"
+                ),
             },
             "parallel": {
                 "args": [
@@ -1046,8 +1061,9 @@ def schema_document() -> dict[str, Any]:
         "placeholder_interfaces": {
             "steer": {
                 "queue_file": "state/control/steer/<slug>.jsonl",
-                "record": {"ts": "ISO", "challenge_id": "cat/name", "text": "string", "status": "pending_worker_rpc", "delivered": False},
-                "next_phase_contract": "worker RPC consumes pending queue entries and acknowledges delivered=true/applied=true",
+                "ack_file": "state/control/steer/<slug>.ack.json",
+                "record": {"id": "steer-...", "ts": "ISO", "challenge_id": "cat/name", "text": "string", "status": "pending_worker_rpc", "delivered": False, "applied": False},
+                "consumer": "worker RPC polls queue while running (non-RPC/next attempt entries stay pending), sends supplemental steer and writes ack delivered=true/applied=true with disposition/timestamps",
             },
             "parallel": {
                 "request_file": "state/control/parallel/<slug>.json + state/control/parallel_requests.jsonl + status.parallel_requests",

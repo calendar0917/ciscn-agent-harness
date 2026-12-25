@@ -69,7 +69,7 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 - **当前在做什么**：高亮最后一次 activity（kind/tool/相对时间/tokens/摘要）+ 最近 20 条 activity 时间线（最新在前）。
 - **notes.md**：默认展开、可折叠，纯文本 `pre-wrap` 展示（最多读取 512KB，超出标记已截断），显示更新时间与字符数。
 - **Candidate Flags**：逐条展示 sub、子题名、flag（可复制）、本地已验证/候选、平台确认/失败/未提交、置信度、验证时间、来源、原因、平台回执；可直接点“平台成功/失败”。有 `subquestions` 时额外显示子题列表。
-- **结果与最近一次运行**：`last_summary` / `last_next_steps` / `last_error`；`state/results/<slug>.json` 的 duration/usage（input/output/cacheRead/reasoning/totalTokens）/stop_reason/returncode/timed_out/tool_counts/final_text（折叠）。
+- **结果与最近一次运行**：`last_summary` / `last_next_steps` / `last_error`；`state/results/<slug>.json` 的 duration/usage（input/output/cacheRead/reasoning/totalTokens）/stop_reason/returncode/timed_out/tool_counts/final_text（折叠）。API 额外提供 RPC worker 字段：`phase`、`phase_since`、`heartbeat_at`、`last_event_at`、`last_token_at`、`last_tool`、`context_tokens`、`cumulative_tokens`、`worker_mode`、`pi_session_id`、`wrapup`/`wrapup_reason`（旧 status 缺失时返回 null/0，保持向后兼容）。
 - **原始 pi 事件 tail**：默认折叠且**不请求**；展开时懒加载 `GET /api/challenge/<id>/raw-events?lines=150`，只从文件尾部读取（不整文件加载），单行超过 4000 字符截断，可手动刷新 tail。
 
 ### 5. 总管聊天面板（侧栏顶部）
@@ -150,6 +150,8 @@ POST 状态码约定：
 - 所有 JSONL 读取带 mtime+size 缓存；activity/events 只读尾部；raw events 只读尾部且限制单行长度；不会全量加载巨大的 `state/logs/*.events.jsonl`。
 - 聊天记录从 `state/supervisor/chat.jsonl` 尾部读取，`version` 为文件 `mtime_ns:size` 哈希；兼容 `[supervisor].chat_path/inbox_path/status_path` 自定义路径（`--state-dir` 会同步覆盖到 `state/supervisor/`）。`chat.jsonl` 缺失/总管未启动时 `messages=[]`，`alive=false`，页面显示离线提示与历史空态。
 - 总管状态心跳 `state/supervisor/status.json`：`running && pid 存活 && heartbeat 未超过 [dashboard].supervisor_stale_sec` 视为在线；心跳时间不进入快照语义签名（避免每 2s 刷 SSE），只有在线状态/消息/提示变化才推送。
+- RPC worker 实时字段：`status.json` 新增 `phase`（`starting/waiting_model/streaming_model/tool_running/idle/wrapping_up/finished`）、`phase_since`、`heartbeat_at`、`last_event_at`、`last_token_at`、`last_tool`、`context_tokens`（最新一轮请求 usage.totalTokens）、`cumulative_tokens`（各轮 assistant message_end usage 求和；与 `tokens_total` 旧口径并存）、`attempt_cumulative_tokens`、`worker_mode`、`pi_session_id`/`pi_session_dir`/`pi_session_file`、`wrapup_reason`/`wrapup`、`steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`。Dashboard `/api/snapshot` 的 challenge summary 与 `/api/challenge/<cat>/<name>` 均原样透传这些字段（缺失时容错），不改变既有字段与 SSE 语义；`monitor.py` digest 的 challenge 信息与 slow_workers 告警也带 phase/心跳/token 字段。
+- steer 投递状态：`state/control/steer/<slug>.jsonl` 为队列，worker ack 在 `state/control/steer/<slug>.ack.json`（以及 status 的 steer 字段）；`ctl.py steer` 返回的 `pending_count`/`delivered_count` 读取 ack 合并后统计。
 - 可选 `[dashboard]` 配置（不写则用默认值）：
   - `notes_warn_sec = 300`、`notes_stale_sec = 900`
   - `decision_stale_sec = 900`
@@ -203,7 +205,7 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 - `python3 harness/ctl.py schema`：JSON 能力自描述；`ctl policy` 管理 `state/policy.json`（max_workers / max_parallel_attempts / default_thinking / pause_all / min_free_mem_mb，coordinator 每轮热加载）；`ctl doctor` 预检；单题 retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant 等动作均记审计 `state/control/actions.jsonl`。
 - 生产动态题是平台下发的 remote target（每题单实例、全队 2 槽），通过 `ctl target-grant` 录入；`ctl target start/stop` 仅本地 benchmark 辅助，不是生产流程。
 - 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。
-- `steer`/`parallel` 为下一阶段占位接口：steer 仅入队且 `delivered=false`；parallel 仅记录请求且 `supported=false/applied=false`，remote/local 多 attempt 共享同一靶机实例，默认需 `--allow-shared-target` 确认。
+- `steer` 已接入 RPC worker：`ctl.py steer` 入队（`delivered=false` 不假装送达），运行中的 RPC worker 轮询、以补充指导消息通过 RPC `steer` 投递，并写 `state/control/steer/<slug>.ack.json` + status `steer_delivered_count` 等；legacy/non-running 时条目保留 pending。`parallel` 仍为占位：仅记录请求且 `supported=false/applied=false`，remote/local 多 attempt 共享同一靶机实例，默认需 `--allow-shared-target` 确认。
 
 命令/契约/测试详见 `harness/README.md` 的 "Orchestrator / 控制面" 章节；新增离线测试在 `harness/tests/test_control_plane.py`。
 

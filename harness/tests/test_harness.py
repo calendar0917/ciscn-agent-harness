@@ -222,6 +222,18 @@ class HarnessTestBase(unittest.TestCase):
             "stall_sec": 0,
             "inflight_tool_max_sec": 300,
             "budget_multiplier_per_attempt": 1.0,
+            # Existing offline tests use the legacy fake-pi JSON mode; dedicated
+            # RPC tests override rpc_enabled=True with a fake RPC pi script.
+            "rpc_enabled": False,
+            "session_dir": str(self.state / "sessions"),
+            "rpc_handshake_timeout_sec": 5,
+            "wrapup_enabled": True,
+            "wrapup_grace_sec": 5,
+            "max_cumulative_tokens": 0,
+            "steer_poll_sec": 0.2,
+            "heartbeat_interval_sec": 0.5,
+            "heartbeat_activity_sec": 0.5,
+            "status_update_interval_sec": 0.05,
         }
         worker_cfg.update(worker_overrides or {})
         sched_cfg = {
@@ -373,6 +385,16 @@ max_wall_sec = {worker_cfg["max_wall_sec"]}
 stall_sec = {worker_cfg["stall_sec"]}
 inflight_tool_max_sec = {worker_cfg["inflight_tool_max_sec"]}
 budget_multiplier_per_attempt = {worker_cfg["budget_multiplier_per_attempt"]}
+rpc_enabled = {_toml_value(worker_cfg["rpc_enabled"])}
+session_dir = {_toml_value(worker_cfg["session_dir"])}
+rpc_handshake_timeout_sec = {worker_cfg["rpc_handshake_timeout_sec"]}
+wrapup_enabled = {_toml_value(worker_cfg["wrapup_enabled"])}
+wrapup_grace_sec = {worker_cfg["wrapup_grace_sec"]}
+max_cumulative_tokens = {worker_cfg["max_cumulative_tokens"]}
+steer_poll_sec = {worker_cfg["steer_poll_sec"]}
+heartbeat_interval_sec = {worker_cfg["heartbeat_interval_sec"]}
+heartbeat_activity_sec = {worker_cfg["heartbeat_activity_sec"]}
+status_update_interval_sec = {worker_cfg["status_update_interval_sec"]}
 
 [competition]
 start_time = ""

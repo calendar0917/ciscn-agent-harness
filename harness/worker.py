@@ -10,8 +10,10 @@ and wall-clock soft budgets, and (c) stop promptly when the challenge enters
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -19,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -40,7 +43,16 @@ from common import (
     get_interaction,
     get_sandbox_config,
     get_subquestions,
+    clear_wrapup_request,
     load_config,
+    load_steer_acks,
+    load_steer_queue,
+    read_wrapup_request,
+    save_steer_ack,
+    steer_ack_path,
+    steer_queue_path,
+    worker_session_dir,
+    worker_session_id,
     load_prompt,
     log_event,
     match_subquestion_id,
@@ -606,6 +618,73 @@ def build_pi_command(
     return cmd
 
 
+def rpc_enabled_for(cfg: dict[str, Any], explicit: bool | None = None) -> bool:
+    """Whether the worker uses the persistent `pi --mode rpc` session path."""
+    if explicit is not None:
+        return bool(explicit)
+    worker_cfg = cfg.get("worker") or {}
+    raw = worker_cfg.get("rpc_enabled", True)
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return bool(raw)
+
+
+def build_rpc_pi_command(
+    cfg: dict[str, Any],
+    *,
+    thinking: str | None = None,
+    model: str | None = None,
+    executable: str | None = None,
+    agent_dir: str | None = None,
+    session_dir: str | Path | None = None,
+    session_id: str | None = None,
+    cid: str | None = None,
+) -> list[str]:
+    """Build `pi --mode rpc` argv for a long-lived worker session.
+
+    The initial/attempt prompt is delivered over stdin JSONL after handshake,
+    never as a positional CLI argument. Session flags resume the per-challenge
+    persistent session across attempts (no --no-session).
+    """
+    pi = cfg.get("pi") or {}
+    exe = executable or pi.get("executable") or "pi"
+    cmd = [exe]
+    if agent_dir:
+        cmd += ["--agent-dir", str(agent_dir)]
+    provider = pi.get("provider") or ""
+    model_name = str(model or "").strip() or str(pi.get("model") or "")
+    think = thinking or pi.get("thinking") or "high"
+    if provider:
+        cmd += ["--provider", str(provider)]
+    if model_name:
+        cmd += ["--model", model_name]
+    if think:
+        cmd += ["--thinking", str(think)]
+    sdir = session_dir if session_dir is not None else (
+        worker_session_dir(cfg, cid) if cid else None
+    )
+    sid = session_id or (worker_session_id(cid) if cid else None)
+    cmd += ["--mode", "rpc"]
+    if sdir is not None:
+        cmd += ["--session-dir", str(sdir)]
+    if sid:
+        cmd += ["--session-id", str(sid)]
+    cmd += [
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--no-approve",
+        "--offline",
+        "--tools",
+        "read,bash,edit,write,grep,find,ls",
+    ]
+    for extra in pi.get("extra_args") or []:
+        cmd.append(str(extra))
+    return cmd
+
+
 def build_sandbox_command(
     cfg: dict[str, Any],
     cid: str,
@@ -616,21 +695,40 @@ def build_sandbox_command(
     model: str | None = None,
     agent_dir: Path | str | None = None,
     sandbox: dict[str, Any] | None = None,
+    rpc: bool | None = None,
+    session_dir: Path | str | None = None,
+    session_id: str | None = None,
 ) -> tuple[list[str], str, str]:
     """Build the `docker run` argv for one sandboxed pi worker."""
     sb = sandbox or get_sandbox_config(cfg)
     cat = str(st.get("category") or (cid.split("/", 1)[0] if "/" in cid else "misc"))
     image = sandbox_image_for_category(cfg, cat)
     name = sandbox_container_name(cfg, cid)
-    pi_cmd = build_pi_command(
-        cfg,
-        prompt,
-        thinking=thinking,
-        model=model,
-        executable=str(sb.get("pi_executable") or "pi"),
-        agent_dir="/run/pi-agent" if agent_dir is not None else None,
-    )
+    use_rpc = rpc_enabled_for(cfg, rpc)
+    if use_rpc:
+        pi_cmd = build_rpc_pi_command(
+            cfg,
+            thinking=thinking,
+            model=model,
+            executable=str(sb.get("pi_executable") or "pi"),
+            agent_dir="/run/pi-agent" if agent_dir is not None else None,
+            session_dir=session_dir,
+            session_id=session_id,
+            cid=cid,
+        )
+    else:
+        pi_cmd = build_pi_command(
+            cfg,
+            prompt,
+            thinking=thinking,
+            model=model,
+            executable=str(sb.get("pi_executable") or "pi"),
+            agent_dir="/run/pi-agent" if agent_dir is not None else None,
+        )
     cmd: list[str] = ["docker", "run", "--name", name]
+    if use_rpc:
+        # Keep stdin open so the RPC JSONL command stream works through docker.
+        cmd.append("-i")
     if sb.get("remove_on_exit", True):
         cmd.append("--rm")
     cmd += [
@@ -768,6 +866,13 @@ class StreamParser:
         self.retry_errors: list[str] = []
         self.attempt_tokens = 0
         self.usage_updates = 0
+        # New RPC/usage metrics: pi reports per-request usage on each assistant
+        # message_end (NOT session cumulative). context_tokens is the latest
+        # request total; cumulative_tokens sums each assistant turn's request.
+        self.cumulative_tokens = 0
+        self.context_tokens = 0
+        self._turn_usage = 0
+        self._turn_active = False
 
     def _consider_usage(self, usage: Any) -> bool:
         """Keep the latest/highest non-zero usage so zero events cannot erase partial usage."""
@@ -800,9 +905,27 @@ class StreamParser:
             if isinstance(msg_obj, dict):
                 usage_candidate = msg_obj.get("usage")
         self._consider_usage(usage_candidate)
+        cand_total = _usage_total(usage_candidate) if isinstance(usage_candidate, dict) else 0
+        if cand_total > 0:
+            self.context_tokens = cand_total
+            if rtype in ("message_update", "message_end"):
+                self._turn_usage = max(self._turn_usage, cand_total)
+        if rtype == "message_start":
+            msg = rec.get("message") or {}
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                self._turn_active = True
+                self._turn_usage = 0
         if rtype == "message_end":
             msg = rec.get("message") or {}
             if msg.get("role") == "assistant":
+                turn_usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+                turn_total = _usage_total(turn_usage) if turn_usage else 0
+                if turn_total <= 0:
+                    turn_total = self._turn_usage
+                if turn_total > 0:
+                    self.cumulative_tokens += turn_total
+                self._turn_usage = 0
+                self._turn_active = False
                 content = msg.get("content")
                 texts: list[str] = []
                 if isinstance(content, str):
@@ -884,6 +1007,8 @@ class StreamParser:
             "settled_aborted": self.settled_aborted,
             "retry_errors": self.retry_errors,
             "attempt_tokens": self.attempt_tokens,
+            "cumulative_tokens": self.cumulative_tokens,
+            "context_tokens": self.context_tokens,
         }
 
 
@@ -904,6 +1029,269 @@ def parse_events(events_path: Path) -> dict[str, Any]:
                 continue
             parser.feed_record(rec)
     return parser.as_dict()
+
+
+WRAPUP_INSTRUCTION = (
+    "WRAP-UP REQUEST (operator/coordinator control; this is NOT a new challenge or a new task): "
+    "stop starting new exploration now. Before ending this turn: "
+    "(1) append your current intermediate conclusions, attempted directions, dead ends and concrete "
+    "next_steps to notes.md; "
+    "(2) make sure the current exploit/probe scripts are saved under exp/ (an exp/attempt snapshot "
+    "is archived after this attempt); "
+    "(3) end your reply with the required fenced JSON result block containing status, flags/candidate "
+    "flags (if any), summary and next_steps, then stop."
+)
+
+STEER_PREFIX = (
+    "[LIVE STEER — supplemental operator guidance for the CURRENT challenge; keep solving the current "
+    "task and do NOT treat this as a new task or replace the original prompt] "
+)
+
+
+class WorkerRPCError(RuntimeError):
+    """Transport/command failure while controlling a worker `pi --mode rpc` process."""
+
+
+class WorkerRPCClient:
+    """Strict LF-framed JSONL client for a long-lived ``pi --mode rpc`` child.
+
+    Reads stdout on a daemon thread into a queue and mirrors every raw protocol
+    line into the events file so partial usage/events survive worker kills.
+    """
+
+    def __init__(
+        self,
+        cmd: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str],
+        stderr_path: Path,
+        events_path: Path,
+        start_new_session: bool = False,
+    ):
+        self.cmd = cmd
+        self.cwd = cwd
+        self.env = env
+        self.stderr_path = stderr_path
+        self.events_path = events_path
+        self.start_new_session = start_new_session
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.records: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._events_fh: Any = None
+        self._stderr_fh: Any = None
+        self._reader: threading.Thread | None = None
+        self._write_lock = threading.Lock()
+        self._id_seq = 0
+        self._closed_record: dict[str, Any] | None = None
+        self._events_lock = threading.Lock()
+
+    def is_alive(self) -> bool:
+        proc = self.proc
+        return proc is not None and proc.poll() is None
+
+    def _next_id(self, prefix: str = "req") -> str:
+        self._id_seq += 1
+        return f"{prefix}-{self._id_seq}"
+
+    def start(self) -> None:
+        self.stderr_path.parent.mkdir(parents=True, exist_ok=True)
+        self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        self._stderr_fh = self.stderr_path.open("wb", buffering=0)
+        self._events_fh = self.events_path.open("wb", buffering=0)
+        try:
+            self.proc = subprocess.Popen(
+                self.cmd,
+                cwd=self.cwd,
+                env=self.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_fh,
+                start_new_session=self.start_new_session,
+                bufsize=0,
+            )
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._events_fh.close()
+            with contextlib.suppress(Exception):
+                self._stderr_fh.close()
+            self._events_fh = None
+            self._stderr_fh = None
+            raise
+        self._reader = threading.Thread(
+            target=self._reader_loop, name="worker-rpc-reader", daemon=True
+        )
+        self._reader.start()
+
+    def _reader_loop(self) -> None:
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while True:
+                raw = proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.rstrip(b"\r\n")
+                with self._events_lock:
+                    if self._events_fh is not None:
+                        try:
+                            self._events_fh.write(line + b"\n")
+                            self._events_fh.flush()
+                        except Exception:
+                            pass
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line.decode("utf-8", "replace"))
+                except Exception:
+                    continue
+                if isinstance(rec, dict):
+                    self.records.put(rec)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                proc.poll()
+            rc = proc.poll()
+            if rc is None:
+                with contextlib.suppress(Exception):
+                    rc = proc.wait(timeout=0.2)
+            closed = {"type": "__closed__", "returncode": rc}
+            self._closed_record = closed
+            self.records.put(closed)
+
+    def send(self, payload: dict[str, Any], *, cmd_id: str | None = None) -> str:
+        proc = self.proc
+        if proc is None or proc.stdin is None or proc.poll() is not None:
+            raise WorkerRPCError("pi rpc process is not running")
+        cid = str(cmd_id or payload.get("id") or self._next_id(str(payload.get("type") or "req")))
+        payload = dict(payload)
+        payload["id"] = cid
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            with self._write_lock:
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+        except Exception as exc:
+            raise WorkerRPCError(f"failed to write RPC command: {exc}") from exc
+        return cid
+
+    def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+        on_record: Any = None,
+    ) -> dict[str, Any]:
+        cid = self.send(payload)
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"RPC command {payload.get('type')} timed out after {timeout:g}s"
+                )
+            try:
+                rec = self.records.get(timeout=min(remaining, 0.2))
+            except queue.Empty:
+                proc = self.proc
+                if proc is not None and proc.poll() is not None and self.records.empty():
+                    raise WorkerRPCError(
+                        f"pi rpc process exited (returncode={proc.poll()}) while waiting for {payload.get('type')}"
+                    )
+                continue
+            if rec.get("type") == "__closed__":
+                self._closed_record = rec
+                raise WorkerRPCError(
+                    f"pi rpc process exited (returncode={rec.get('returncode')})"
+                )
+            if rec.get("type") == "response" and str(rec.get("id")) == cid:
+                return rec
+            if on_record is not None:
+                try:
+                    on_record(rec)
+                except Exception:
+                    pass
+
+    def close_stdin(self) -> None:
+        proc = self.proc
+        if proc is not None and proc.stdin is not None:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
+
+    def wait_exit(self, timeout: float, *, on_record: Any = None) -> int | None:
+        proc = self.proc
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while time.monotonic() < deadline:
+            while True:
+                try:
+                    rec = self.records.get_nowait()
+                except queue.Empty:
+                    break
+                if rec.get("type") != "__closed__" and on_record is not None:
+                    with contextlib.suppress(Exception):
+                        on_record(rec)
+            if proc is not None and proc.poll() is not None:
+                # Drain any records already queued by the reader.
+                while True:
+                    try:
+                        rec = self.records.get_nowait()
+                    except queue.Empty:
+                        break
+                    if rec.get("type") != "__closed__" and on_record is not None:
+                        with contextlib.suppress(Exception):
+                            on_record(rec)
+                return proc.poll()
+            time.sleep(0.05)
+        return proc.poll() if proc is not None else None
+
+    def terminate(self, *, grace: float = 2.0) -> int | None:
+        proc = self.proc
+        if proc is None:
+            return None
+        if proc.poll() is None:
+            _kill_process_tree(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=max(0.1, grace))
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(proc.pid, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=max(0.1, grace))
+                except subprocess.TimeoutExpired:
+                    pass
+        return proc.poll()
+
+    def close(self, *, grace: float = 2.0) -> None:
+        self.close_stdin()
+        self.wait_exit(grace)
+        if self.proc is not None and self.proc.poll() is None:
+            self.terminate(grace=min(1.5, grace))
+        with contextlib.suppress(Exception):
+            if self.proc is not None and self.proc.stdout is not None:
+                self.proc.stdout.close()
+        with contextlib.suppress(Exception):
+            if self._events_fh is not None:
+                self._events_fh.close()
+            self._events_fh = None
+        with contextlib.suppress(Exception):
+            if self._stderr_fh is not None:
+                self._stderr_fh.close()
+            self._stderr_fh = None
+
+
+def structured_has_candidate_flag(structured: dict[str, Any] | None) -> bool:
+    if not isinstance(structured, dict):
+        return False
+    if str(structured.get("flag") or structured.get("candidate_flag") or "").strip():
+        return True
+    items = structured.get("flags")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and str(item.get("flag") or "").strip():
+                return True
+            if isinstance(item, str) and item.strip():
+                return True
+    return False
 
 
 def extract_structured_result(text: str) -> dict[str, Any] | None:
@@ -957,6 +1345,44 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     sb_cfg = get_sandbox_config(cfg)
     sandbox_requested = bool(sb_cfg.get("enabled"))
     sandbox_name = sandbox_container_name(cfg, cid)
+    rpc_enabled = rpc_enabled_for(cfg)
+    wrapup_enabled = bool(worker_cfg.get("wrapup_enabled", True))
+    try:
+        wrapup_grace_sec = max(0.0, float(worker_cfg.get("wrapup_grace_sec", 90) or 0))
+    except (TypeError, ValueError):
+        wrapup_grace_sec = 90.0
+    try:
+        max_cumulative_tokens = max(0, int(worker_cfg.get("max_cumulative_tokens", 0) or 0))
+    except (TypeError, ValueError):
+        max_cumulative_tokens = 0
+    try:
+        steer_poll_sec = max(0.1, float(worker_cfg.get("steer_poll_sec", 1.0) or 1.0))
+    except (TypeError, ValueError):
+        steer_poll_sec = 1.0
+    try:
+        heartbeat_interval_sec = max(0.1, float(worker_cfg.get("heartbeat_interval_sec", 5.0) or 5.0))
+    except (TypeError, ValueError):
+        heartbeat_interval_sec = 5.0
+    try:
+        heartbeat_activity_sec = max(0.0, float(worker_cfg.get("heartbeat_activity_sec", 30.0) or 30.0))
+    except (TypeError, ValueError):
+        heartbeat_activity_sec = 30.0
+    try:
+        status_update_interval = max(0.05, float(worker_cfg.get("status_update_interval_sec", 0.25) or 0.25))
+    except (TypeError, ValueError):
+        status_update_interval = 0.25
+    try:
+        rpc_handshake_timeout = max(
+            0.1,
+            float(worker_cfg.get("rpc_handshake_timeout_sec", 30.0) or 30.0),
+        )
+    except (TypeError, ValueError):
+        rpc_handshake_timeout = 30.0
+    session_dir_path = worker_session_dir(cfg, cid)
+    session_id = worker_session_id(cid)
+    if rpc_enabled:
+        session_dir_path.mkdir(parents=True, exist_ok=True)
+        clear_wrapup_request(cfg, cid)
     category = str(st.get("category") or (cid.split("/", 1)[0] if "/" in cid else "misc"))
     sandbox_image = sandbox_image_for_category(cfg, category)
 
@@ -996,6 +1422,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     prompt_path.write_text(prompt, encoding="utf-8")
 
     base_tokens = int(st.get("tokens_total") or 0)
+    try:
+        base_cumulative_tokens = max(0, int(st.get("cumulative_tokens") or 0))
+    except (TypeError, ValueError):
+        base_cumulative_tokens = 0
     notes_path = cdir / "notes.md"
     notes_sig = _file_signature(notes_path)
 
@@ -1020,6 +1450,23 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         s["prompt_profile"] = profile
         s["notes_updated_at"] = now_run
         s["last_activity_at"] = now_run
+        s["phase"] = "starting"
+        s["phase_since"] = now_run
+        s["last_event_at"] = now_run
+        s["last_token_at"] = None
+        s["last_tool"] = None
+        s["heartbeat_at"] = now_run
+        s["context_tokens"] = 0
+        s["attempt_cumulative_tokens"] = 0
+        s["wrapup"] = None
+        s["wrapup_reason"] = None
+        s["steer_ack_file"] = str(steer_ack_path(cfg, cid))
+        if rpc_enabled:
+            s["pi_session_id"] = session_id
+            s["pi_session_dir"] = str(session_dir_path)
+            s["worker_mode"] = "rpc"
+        else:
+            s["worker_mode"] = "json"
 
     update_status(cfg, cid, mark_running)
     append_activity(
@@ -1356,6 +1803,919 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "sandbox_exit_diagnostics": sandbox_diag_local,
         }
 
+    def execute_rpc(backend: str, cmd_list: list[str], *, sname: str | None = None) -> dict[str, Any]:
+        parser_obj = StreamParser()
+        timed_out_local = False
+        budget_local: str | None = None
+        stall_local: str | None = None
+        waiting_local = False
+        returncode_local: int | None = None
+        start_error: str | None = None
+        rpc_failure_local: str | None = None
+        prompt_error_local: str | None = None
+        killed_by_worker_local = False
+        sandbox_diag_local: dict[str, Any] | None = None
+        diag_logged_local = False
+        t0_local = time.monotonic()
+
+        phase = "starting"
+        phase_since = now_iso()
+        last_event_at = phase_since
+        last_token_at: str | None = None
+        last_tool: str | None = None
+        heartbeat_at = phase_since
+        last_activity_ts = phase_since
+        last_status_write = 0.0
+        last_heartbeat = 0.0
+        last_heartbeat_activity = 0.0
+        last_notes_check = 0.0
+        last_status_poll = 0.0
+        last_steer_poll = 0.0
+        last_wrapup_poll = 0.0
+        prompt_accepted = False
+        prompt_disposition: str | None = None
+        agent_settled = False
+        agent_aborted: bool | None = None
+        handshake_state: dict[str, Any] = {}
+        closed_record: dict[str, Any] | None = None
+        steer_fail_until: dict[str, float] = {}
+        wrap_state: dict[str, Any] = {
+            "active": False,
+            "reason": None,
+            "trigger": None,
+            "started_at": None,
+            "deadline": None,
+            "completed": False,
+            "timed_out": False,
+            "sent": False,
+            "send_mode": None,
+            "send_error": None,
+            "grace_sec": wrapup_grace_sec,
+        }
+        wrap_injected_flags = {"timed_out": False, "budget_reason": None, "stall_reason": None}
+
+        def collect_sandbox_diag_rpc(observed: str) -> dict[str, Any] | None:
+            nonlocal sandbox_diag_local
+            if backend != "sandbox" or not sname:
+                return None
+            if sandbox_diag_local is None:
+                sandbox_diag_local = docker_inspect(cfg, sname, timeout=stop_timeout)
+                sandbox_diag_local["observed"] = observed
+                sandbox_diag_local["docker_run_returncode"] = returncode_local
+            return sandbox_diag_local
+
+        def log_sandbox_diag_rpc(observed: str) -> None:
+            nonlocal diag_logged_local
+            if diag_logged_local or not sandbox_diag_local:
+                return
+            diag = sandbox_diag_local
+            diag_logged_local = True
+            summary = (
+                f"sandbox exit diagnostics: run_rc={returncode_local} "
+                f"exit_code={diag.get('exit_code')} oom_killed={diag.get('oom_killed')} "
+                f"error={diag.get('error')}"
+            )
+            try:
+                log_event(
+                    cfg,
+                    "sandbox_exit_diagnostics",
+                    challenge_id=cid,
+                    container=sname,
+                    observed=observed,
+                    docker_run_rc=returncode_local,
+                    exit_code=diag.get("exit_code"),
+                    oom_killed=diag.get("oom_killed"),
+                    error=diag.get("error"),
+                    status=diag.get("status"),
+                    running=diag.get("running"),
+                    inspect_ok=diag.get("ok"),
+                )
+                append_activity(cfg, cid, "worker", summary)
+            except Exception:
+                pass
+
+        def live_status_flush(*, force: bool = False, activity_ts: str | None = None) -> None:
+            nonlocal last_status_write, last_activity_ts
+            now_m = time.monotonic()
+            if not force and now_m - last_status_write < status_update_interval:
+                return
+            last_status_write = now_m
+            if activity_ts:
+                last_activity_ts = activity_ts
+            cumulative_now = base_cumulative_tokens + parser_obj.cumulative_tokens
+            total_now = base_tokens + parser_obj.attempt_tokens
+
+            def mut(s: dict[str, Any]) -> None:
+                s["phase"] = phase
+                s["phase_since"] = phase_since
+                s["last_event_at"] = last_event_at
+                s["last_token_at"] = last_token_at
+                s["last_tool"] = last_tool
+                s["heartbeat_at"] = heartbeat_at
+                s["context_tokens"] = int(parser_obj.context_tokens)
+                s["cumulative_tokens"] = int(max(int(s.get("cumulative_tokens") or 0), cumulative_now))
+                s["attempt_cumulative_tokens"] = int(parser_obj.cumulative_tokens)
+                if total_now > 0:
+                    s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_now)
+                if last_activity_ts and str(last_activity_ts) >= str(s.get("last_activity_at") or ""):
+                    s["last_activity_at"] = last_activity_ts
+                if wrap_state.get("active"):
+                    s["wrapup_reason"] = wrap_state.get("reason")
+                    s["wrapup"] = {
+                        "triggered": True,
+                        "trigger": wrap_state.get("trigger"),
+                        "reason": wrap_state.get("reason"),
+                        "started_at": wrap_state.get("started_at"),
+                        "deadline": wrap_state.get("deadline_iso"),
+                        "grace_sec": wrap_state.get("grace_sec"),
+                    }
+
+            try:
+                update_status(cfg, cid, mut)
+            except FileNotFoundError:
+                pass
+
+        def set_phase(new_phase: str) -> bool:
+            nonlocal phase, phase_since
+            if phase == new_phase:
+                return False
+            phase = new_phase
+            phase_since = now_iso()
+            return True
+
+        def process_record(rec: dict[str, Any]) -> None:
+            nonlocal last_event_at, last_token_at, last_tool, last_activity_ts
+            nonlocal prompt_disposition, agent_settled, agent_aborted, closed_record, last_status_write
+            if not isinstance(rec, dict):
+                return
+            rtype = rec.get("type")
+            if rtype == "__closed__":
+                closed_record = rec
+                return
+            if rtype == "response":
+                return
+            now_s = now_iso()
+            last_event_at = now_s
+            phase_changed = False
+            token_event = False
+            event_ts_dirty = False
+            rec_events = parser_obj.feed_record(rec)
+            if rtype == "agent_start":
+                if not wrap_state.get("active"):
+                    phase_changed = set_phase("waiting_model") or phase_changed
+            elif rtype == "message_start":
+                msg = rec.get("message") or {}
+                role = msg.get("role") if isinstance(msg, dict) else None
+                if not wrap_state.get("active"):
+                    if role == "assistant":
+                        phase_changed = set_phase("streaming_model") or phase_changed
+                    else:
+                        phase_changed = set_phase("waiting_model") or phase_changed
+            elif rtype == "message_update":
+                ev = rec.get("assistantMessageEvent")
+                etype = str(ev.get("type") or "") if isinstance(ev, dict) else ""
+                if etype in (
+                    "text_delta",
+                    "thinking_delta",
+                    "toolcall_delta",
+                    "text_start",
+                    "thinking_start",
+                    "toolcall_start",
+                    "text_end",
+                    "thinking_end",
+                    "toolcall_end",
+                ):
+                    token_event = True
+                    last_token_at = now_s
+                    last_activity_ts = now_s
+                    event_ts_dirty = True
+                    if not wrap_state.get("active"):
+                        phase_changed = set_phase("streaming_model") or phase_changed
+            elif rtype == "message_end":
+                msg = rec.get("message") or {}
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    if not wrap_state.get("active"):
+                        phase_changed = set_phase("waiting_model") or phase_changed
+            elif rtype == "tool_execution_start":
+                last_tool = str(rec.get("toolName") or rec.get("tool") or "?")
+                last_activity_ts = now_s
+                event_ts_dirty = True
+                if not wrap_state.get("active"):
+                    phase_changed = set_phase("tool_running") or phase_changed
+            elif rtype == "tool_execution_update":
+                last_activity_ts = now_s
+                event_ts_dirty = True
+            elif rtype == "tool_execution_end":
+                last_activity_ts = now_s
+                event_ts_dirty = True
+                if not wrap_state.get("active"):
+                    phase_changed = set_phase("waiting_model") or phase_changed
+            elif rtype in ("turn_start", "turn_end", "agent_end", "compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end", "summarization_retry_scheduled"):
+                if not wrap_state.get("active"):
+                    phase_changed = set_phase("waiting_model") or phase_changed
+            elif rtype == "agent_settled":
+                agent_settled = True
+                agent_aborted = bool(rec.get("aborted"))
+                if not wrap_state.get("active"):
+                    phase_changed = set_phase("idle") or phase_changed
+                last_activity_ts = now_s
+                event_ts_dirty = True
+                try:
+                    append_activity(
+                        cfg,
+                        cid,
+                        "worker",
+                        f"agent settled aborted={bool(rec.get('aborted'))}",
+                        update=False,
+                    )
+                except Exception:
+                    pass
+            if rec_events:
+                emit_events(rec_events)
+                last_activity_ts = now_s
+                event_ts_dirty = True
+            if token_event or event_ts_dirty:
+                live_status_flush(
+                    force=phase_changed or token_event or rtype == "agent_settled",
+                    activity_ts=now_s,
+                )
+            else:
+                live_status_flush(force=phase_changed)
+
+        def poll_steers() -> None:
+            nonlocal last_status_write
+            if not prompt_accepted or agent_settled or wrap_state.get("active"):
+                return
+            try:
+                entries = load_steer_queue(cfg, cid)
+            except Exception:
+                return
+            now_m = time.monotonic()
+            for rec in entries:
+                if rec.get("delivered"):
+                    continue
+                if rec.get("challenge_id") not in (None, "", cid):
+                    continue
+                key = str(rec.get("_key") or "")
+                if not key:
+                    continue
+                if now_m < float(steer_fail_until.get(key) or 0.0):
+                    continue
+                text = str(rec.get("text") or "").strip()
+                if not text:
+                    save_steer_ack(
+                        cfg,
+                        cid,
+                        key,
+                        {"delivered": False, "applied": False, "last_error": "empty steer text"},
+                    )
+                    continue
+                msg = STEER_PREFIX + text
+                try:
+                    resp = client.request(
+                        {"type": "steer", "message": msg},
+                        timeout=2.5,
+                        on_record=process_record,
+                    )
+                except Exception as exc:
+                    steer_fail_until[key] = time.monotonic() + 5.0
+                    with contextlib.suppress(Exception):
+                        save_steer_ack(
+                            cfg,
+                            cid,
+                            key,
+                            {
+                                "delivered": False,
+                                "applied": False,
+                                "last_error": str(exc)[:300],
+                                "last_attempt_at": now_iso(),
+                            },
+                        )
+                    continue
+                if resp.get("success"):
+                    data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+                    disp = data.get("disposition")
+                    now_ack = now_iso()
+                    save_steer_ack(
+                        cfg,
+                        cid,
+                        key,
+                        {
+                            "delivered": True,
+                            "applied": True,
+                            "status": "applied",
+                            "delivered_at": now_ack,
+                            "applied_at": now_ack,
+                            "disposition": disp,
+                            "last_error": None,
+                        },
+                    )
+                    acks = load_steer_acks(cfg, cid)
+                    delivered_count = sum(
+                        1 for a in acks.values() if isinstance(a, dict) and a.get("delivered")
+                    )
+                    try:
+                        update_status(
+                            cfg,
+                            cid,
+                            lambda s: (
+                                s.__setitem__("steer_ack_file", str(steer_ack_path(cfg, cid))),
+                                s.__setitem__("steer_delivered_count", delivered_count),
+                                s.__setitem__("steer_last_delivered_at", now_ack),
+                            ),
+                        )
+                    except FileNotFoundError:
+                        pass
+                    append_activity(
+                        cfg,
+                        cid,
+                        "steer",
+                        f"steer delivered id={key} disposition={disp}: {text[:120]}",
+                        update=False,
+                    )
+                    log_event(
+                        cfg,
+                        "steer_delivered",
+                        challenge_id=cid,
+                        steer_id=key,
+                        disposition=disp,
+                        text=text[:300],
+                    )
+                else:
+                    err = str(resp.get("error") or "steer rejected")
+                    steer_fail_until[key] = time.monotonic() + 5.0
+                    with contextlib.suppress(Exception):
+                        save_steer_ack(
+                            cfg,
+                            cid,
+                            key,
+                            {
+                                "delivered": False,
+                                "applied": False,
+                                "last_error": err[:300],
+                                "last_attempt_at": now_iso(),
+                            },
+                        )
+
+        def stop_client_force(reason: str, *, abort: bool = False) -> None:
+            nonlocal killed_by_worker_local, returncode_local
+            killed_by_worker_local = True
+            if client.is_alive() and abort:
+                with contextlib.suppress(Exception):
+                    client.request({"type": "abort"}, timeout=1.5, on_record=process_record)
+            client.close(grace=1.5)
+            returncode_local = client.proc.poll() if client.proc is not None else returncode_local
+
+        def start_wrapup(reason: str, trigger: str) -> None:
+            nonlocal last_status_write, phase, phase_since
+            now_m = time.monotonic()
+            now_s = now_iso()
+            wrap_state.update(
+                {
+                    "active": True,
+                    "reason": reason,
+                    "trigger": trigger,
+                    "started_at": now_s,
+                    "start_time_mono": now_m,
+                    "deadline_iso": now_s,
+                    "deadline": now_m + wrapup_grace_sec,
+                    "completed": False,
+                    "timed_out": False,
+                    "sent": False,
+                    "send_mode": None,
+                    "send_error": None,
+                }
+            )
+            # Record the deadline as ISO for status/dashboard.
+            try:
+                from datetime import datetime, timezone
+
+                wrap_state["deadline_iso"] = (
+                    datetime.fromtimestamp(now_m + wrapup_grace_sec, timezone.utc)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+            except Exception:
+                wrap_state["deadline_iso"] = now_s
+            phase = "wrapping_up"
+            phase_since = now_s
+            last_status_write = 0.0
+            live_status_flush(force=True, activity_ts=now_s)
+            append_activity(
+                cfg,
+                cid,
+                "worker",
+                f"wrapup requested trigger={trigger} reason={reason}",
+                update=False,
+            )
+            log_event(
+                cfg,
+                "worker_wrapup_started",
+                challenge_id=cid,
+                trigger=trigger,
+                reason=reason,
+                grace_sec=wrapup_grace_sec,
+            )
+            if not client.is_alive():
+                wrap_state["send_error"] = "pi rpc process is not running"
+                return
+            # Prefer RPC steer: delivered after the current assistant turn's tool
+            # calls, before the next LLM call. Fallback to prompt if steering is
+            # not accepted (e.g. idle process).
+            sent_resp: dict[str, Any] | None = None
+            try:
+                resp = client.request(
+                    {"type": "steer", "message": WRAPUP_INSTRUCTION},
+                    timeout=3.0,
+                    on_record=process_record,
+                )
+                if resp.get("success"):
+                    sent_resp = resp
+                    wrap_state["send_mode"] = "steer"
+                else:
+                    wrap_state["send_error"] = str(resp.get("error") or "steer rejected")
+            except Exception as exc:
+                wrap_state["send_error"] = str(exc)[:300]
+            if sent_resp is None and client.is_alive():
+                try:
+                    resp2 = client.request(
+                        {"type": "prompt", "message": WRAPUP_INSTRUCTION, "streamingBehavior": "steer"},
+                        timeout=3.0,
+                        on_record=process_record,
+                    )
+                    if resp2.get("success"):
+                        sent_resp = resp2
+                        wrap_state["send_mode"] = "prompt_steer"
+                        wrap_state["send_error"] = None
+                    else:
+                        wrap_state["send_error"] = str(resp2.get("error") or "prompt steer rejected")
+                except Exception as exc:
+                    wrap_state["send_error"] = str(exc)[:300]
+            wrap_state["sent"] = sent_resp is not None
+            if not wrap_state["sent"]:
+                append_activity(
+                    cfg,
+                    cid,
+                    "worker",
+                    f"wrapup instruction delivery failed: {str(wrap_state.get('send_error'))[:140]}",
+                    update=False,
+                )
+            try:
+                update_status(
+                    cfg,
+                    cid,
+                    lambda s: s.__setitem__(
+                        "wrapup",
+                        {
+                            "triggered": True,
+                            "trigger": trigger,
+                            "reason": reason,
+                            "started_at": wrap_state.get("started_at"),
+                            "deadline": wrap_state.get("deadline_iso"),
+                            "grace_sec": wrapup_grace_sec,
+                            "sent": bool(wrap_state.get("sent")),
+                            "send_mode": wrap_state.get("send_mode"),
+                            "send_error": wrap_state.get("send_error"),
+                        },
+                    ),
+                )
+            except FileNotFoundError:
+                pass
+
+        client = WorkerRPCClient(
+            cmd_list,
+            cwd=str(cdir),
+            env=_clean_env(cfg),
+            stderr_path=stderr_path,
+            events_path=events_path,
+        )
+        try:
+            try:
+                client.start()
+            except Exception as exc:
+                duration_local = round(time.monotonic() - t0_local, 2)
+                if backend == "sandbox":
+                    return {
+                        "parser": parser_obj,
+                        "returncode": None,
+                        "timed_out": False,
+                        "budget_reason": None,
+                        "stall_reason": None,
+                        "waiting_target_interrupted": False,
+                        "start_error": f"failed to start {backend}: {exc}",
+                        "rpc_failure": None,
+                        "prompt_error": None,
+                        "duration": duration_local,
+                        "killed_by_worker": True,
+                        "sandbox_exit_diagnostics": None,
+                        "rpc": {"enabled": True, "handshake_state": {}},
+                    }
+                rpc_start_failure = f"rpc startup failed: {exc}"
+                log_event(cfg, "rpc_failed", challenge_id=cid, stage="start", error=str(exc))
+                append_activity(cfg, cid, "worker", rpc_start_failure[:180], update=False)
+                return {
+                    "parser": parser_obj,
+                    "returncode": None,
+                    "timed_out": False,
+                    "budget_reason": None,
+                    "stall_reason": None,
+                    "waiting_target_interrupted": False,
+                    "start_error": None,
+                    "rpc_failure": rpc_start_failure,
+                    "prompt_error": None,
+                    "duration": duration_local,
+                    "killed_by_worker": True,
+                    "sandbox_exit_diagnostics": None,
+                    "rpc": {"enabled": True, "handshake_state": {}},
+                }
+
+            # --- RPC handshake (get_state) ---
+            try:
+                state_resp = client.request(
+                    {"type": "get_state"},
+                    timeout=rpc_handshake_timeout,
+                    on_record=process_record,
+                )
+                if not state_resp.get("success") or not isinstance(state_resp.get("data"), dict):
+                    raise WorkerRPCError(
+                        f"get_state failed: {state_resp.get('error') or 'no state data'}"
+                    )
+                handshake_state = dict(state_resp.get("data") or {})
+                try:
+                    update_status(
+                        cfg,
+                        cid,
+                        lambda s: (
+                            s.__setitem__("pi_session_id", handshake_state.get("sessionId") or session_id),
+                            s.__setitem__("pi_session_file", handshake_state.get("sessionFile")),
+                            s.__setitem__("rpc_handshake", "ok"),
+                        ),
+                    )
+                except FileNotFoundError:
+                    pass
+            except Exception as exc:
+                rpc_failure_local = f"rpc handshake failed: {exc}"
+                log_event(cfg, "rpc_failed", challenge_id=cid, stage="handshake", error=str(exc))
+                append_activity(cfg, cid, "worker", rpc_failure_local[:180], update=False)
+
+            if rpc_failure_local is None:
+                # --- initial prompt for this attempt ---
+                try:
+                    prompt_resp = client.request(
+                        {"type": "prompt", "message": prompt},
+                        timeout=max(5.0, min(30.0, rpc_handshake_timeout)),
+                        on_record=process_record,
+                    )
+                    if not prompt_resp.get("success"):
+                        prompt_error_local = str(prompt_resp.get("error") or "prompt rejected")
+                    else:
+                        pdata = prompt_resp.get("data") if isinstance(prompt_resp.get("data"), dict) else {}
+                        prompt_disposition = pdata.get("disposition")
+                        prompt_accepted = True
+                        if prompt_disposition == "handled":
+                            agent_settled = True
+                        if not wrap_state.get("active") and phase in ("starting", "idle"):
+                            set_phase("waiting_model")
+                        live_status_flush(force=True)
+                except Exception as exc:
+                    prompt_error_local = str(exc)[:300]
+
+        finally:
+            pass
+
+        # If handshake/prompt failed, force cleanup and return early.
+        if rpc_failure_local is not None or prompt_error_local is not None:
+            stop_client_force("rpc failure")
+            if backend == "sandbox" and sname:
+                collect_sandbox_diag_rpc("rpc_failure")
+                docker_rm_force(cfg, sname, timeout=stop_timeout)
+            if returncode_local is None and client.proc is not None:
+                with contextlib.suppress(Exception):
+                    returncode_local = client.proc.poll()
+            duration_local = round(time.monotonic() - t0_local, 2)
+            return {
+                "parser": parser_obj,
+                "returncode": returncode_local,
+                "timed_out": False,
+                "budget_reason": None,
+                "stall_reason": None,
+                "waiting_target_interrupted": False,
+                "start_error": None,
+                "rpc_failure": rpc_failure_local,
+                "prompt_error": prompt_error_local,
+                "duration": duration_local,
+                "killed_by_worker": killed_by_worker_local,
+                "sandbox_exit_diagnostics": sandbox_diag_local,
+                "rpc": {"enabled": True, "handshake_state": handshake_state},
+            }
+
+        # --- main RPC event loop ---
+        try:
+            while True:
+                now_m = time.monotonic()
+                elapsed = now_m - t0_local
+                # Drain all queued protocol records.
+                while True:
+                    try:
+                        rec = client.records.get_nowait()
+                    except queue.Empty:
+                        break
+                    process_record(rec)
+                if closed_record is not None and client.proc is not None and client.proc.poll() is not None:
+                    returncode_local = client.proc.poll()
+                    # Drain once more after exit marker race.
+                    while True:
+                        try:
+                            rec = client.records.get_nowait()
+                        except queue.Empty:
+                            break
+                        process_record(rec)
+                    break
+
+                # Periodic notes tracking and waiting_target check.
+                if now_m - last_notes_check >= 0.5:
+                    last_notes_check = now_m
+                    check_notes()
+                if now_m - last_status_poll >= 0.5:
+                    last_status_poll = now_m
+                    current = read_status_path(status_path)
+                    if current and current.get("status") == "waiting_target":
+                        waiting_local = True
+                        append_activity(
+                            cfg,
+                            cid,
+                            "status",
+                            "waiting_target detected; stopping pi and exiting normally",
+                        )
+                        stop_client_force("waiting_target", abort=True)
+                        break
+                # Heartbeat status + throttled lightweight activity heartbeat.
+                if now_m - last_heartbeat >= heartbeat_interval_sec:
+                    last_heartbeat = now_m
+                    heartbeat_at = now_iso()
+                    live_status_flush(force=True)
+                    if (
+                        heartbeat_activity_sec > 0
+                        and now_m - last_heartbeat_activity >= heartbeat_activity_sec
+                    ):
+                        last_heartbeat_activity = now_m
+                        append_activity(
+                            cfg,
+                            cid,
+                            "heartbeat",
+                            f"phase={phase} last_tool={last_tool or '-'} "
+                            f"context_tokens={parser_obj.context_tokens} "
+                            f"cumulative_tokens={base_cumulative_tokens + parser_obj.cumulative_tokens}",
+                            update=False,
+                        )
+                # Steering queue consumption while agent is running (not during wrapup).
+                if now_m - last_steer_poll >= steer_poll_sec:
+                    last_steer_poll = now_m
+                    poll_steers()
+
+                # Wrap-up trigger checks.
+                if not wrap_state.get("active"):
+                    trigger_reason: str | None = None
+                    trigger_kind: str | None = None
+                    trigger_timeout = False
+                    trigger_budget: str | None = None
+                    trigger_stall: str | None = None
+                    if now_m - last_wrapup_poll >= 0.5:
+                        last_wrapup_poll = now_m
+                        req = read_wrapup_request(cfg, cid)
+                        if isinstance(req, dict) and req.get("reason"):
+                            trigger_reason = str(req.get("reason"))
+                            trigger_kind = str(req.get("trigger") or "coordinator")
+                            rl = trigger_reason.lower()
+                            if "stall" in rl:
+                                trigger_stall = trigger_reason
+                            elif "budget" in rl:
+                                trigger_budget = trigger_reason
+                            elif "timeout" in rl:
+                                trigger_timeout = True
+                    if trigger_reason is None and timeout > 0 and elapsed > timeout:
+                        trigger_reason = f"hard timeout after {int(elapsed)}s"
+                        trigger_kind = "hard_timeout"
+                        trigger_timeout = True
+                    if trigger_reason is None and max_wall > 0 and elapsed > max_wall:
+                        trigger_reason = (
+                            f"wall budget exceeded: {elapsed:.0f}s > max_wall_sec={max_wall:g}s "
+                            f"(base={max_wall_base:g}s, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+                        )
+                        trigger_kind = "wall_budget"
+                        trigger_budget = trigger_reason
+                    if trigger_reason is None and max_tokens > 0 and parser_obj.attempt_tokens > max_tokens:
+                        trigger_reason = (
+                            f"token budget exceeded: {parser_obj.attempt_tokens} "
+                            f"> max_tokens_per_attempt={max_tokens} "
+                            f"(base={max_tokens_base}, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+                        )
+                        trigger_kind = "token_budget"
+                        trigger_budget = trigger_reason
+                    if (
+                        trigger_reason is None
+                        and max_cumulative_tokens > 0
+                        and (base_cumulative_tokens + parser_obj.cumulative_tokens) > max_cumulative_tokens
+                    ):
+                        trigger_reason = (
+                            f"cumulative token budget exceeded: "
+                            f"{base_cumulative_tokens + parser_obj.cumulative_tokens} "
+                            f"> max_cumulative_tokens={max_cumulative_tokens} "
+                            f"(attempt_cumulative={parser_obj.cumulative_tokens}, attempt={attempt_num})"
+                        )
+                        trigger_kind = "cumulative_budget"
+                        trigger_budget = trigger_reason
+                    if trigger_reason is not None:
+                        if trigger_budget:
+                            budget_local = trigger_budget
+                        if trigger_timeout:
+                            timed_out_local = True
+                        if trigger_stall:
+                            stall_local = trigger_stall
+                        live_status_flush(force=True)
+                        if wrapup_enabled:
+                            start_wrapup(trigger_reason, trigger_kind or "budget")
+                            wrap_injected_flags.update(
+                                {
+                                    "reason": trigger_reason,
+                                    "timed_out": timed_out_local,
+                                    "budget_reason": budget_local,
+                                    "stall_reason": stall_local,
+                                }
+                            )
+                        else:
+                            append_activity(cfg, cid, "worker", trigger_reason[:180])
+                            stop_client_force(trigger_reason, abort=True)
+                            break
+                else:
+                    # wrapping_up: keep consuming events/usage until settled or deadline.
+                    if now_m - last_notes_check >= 0.5:
+                        last_notes_check = now_m
+                        check_notes()
+                    if agent_settled:
+                        wrap_state["completed"] = True
+                        wrap_state["settled_at"] = now_iso()
+                        live_status_flush(force=True)
+                        break
+                    if now_m >= float(wrap_state.get("deadline") or now_m):
+                        wrap_state["timed_out"] = True
+                        append_activity(
+                            cfg,
+                            cid,
+                            "worker",
+                            f"wrapup grace {wrapup_grace_sec:g}s expired; aborting pi",
+                        )
+                        log_event(
+                            cfg,
+                            "worker_wrapup_timeout",
+                            challenge_id=cid,
+                            trigger=wrap_state.get("trigger"),
+                            reason=wrap_state.get("reason"),
+                            grace_sec=wrapup_grace_sec,
+                        )
+                        stop_client_force("wrapup grace expired", abort=True)
+                        break
+
+                if agent_settled and not wrap_state.get("active"):
+                    break
+                if prompt_error_local is not None or rpc_failure_local is not None:
+                    break
+                # Short wait for next protocol record.
+                try:
+                    rec = client.records.get(timeout=0.05)
+                except queue.Empty:
+                    rec = None
+                if rec is not None:
+                    process_record(rec)
+        finally:
+            # Drain remaining records / collect partial usage and final text.
+            while True:
+                try:
+                    rec = client.records.get_nowait()
+                except queue.Empty:
+                    break
+                process_record(rec)
+            if client.proc is not None and client.proc.poll() is not None and returncode_local is None:
+                returncode_local = client.proc.poll()
+            if not grounded_stop if False else False:
+                pass
+        # Cleanup / orderly shutdown of the persistent RPC process.
+        try:
+            if wrap_state.get("active") and not wrap_state.get("completed"):
+                if closed_record is not None and returncode_local == 0:
+                    wrap_state["completed"] = True
+                    wrap_state["settled_at"] = now_iso()
+            if client.is_alive():
+                client.close_stdin()
+                rc_wait = client.wait_exit(
+                    2.5 if not wrap_state.get("timed_out") else 0.8,
+                    on_record=process_record,
+                )
+                if rc_wait is None and client.proc is not None and client.proc.poll() is None:
+                    with contextlib.suppress(Exception):
+                        client.request(
+                            {"type": "abort"},
+                            timeout=1.0,
+                            on_record=process_record,
+                        )
+                    killed_by_worker_local = True
+                    rc_wait = client.terminate(grace=1.0)
+                if rc_wait is not None:
+                    returncode_local = rc_wait
+            else:
+                if returncode_local is None and client.proc is not None:
+                    returncode_local = client.proc.poll()
+        finally:
+            client.close(grace=1.0)
+            while True:
+                try:
+                    rec = client.records.get_nowait()
+                except queue.Empty:
+                    break
+                process_record(rec)
+            if returncode_local is None and client.proc is not None:
+                returncode_local = client.proc.poll()
+            if backend == "sandbox" and sname:
+                if (
+                    sandbox_diag_local is None
+                    and returncode_local not in (None, 0)
+                    and not killed_by_worker_local
+                ):
+                    collect_sandbox_diag_rpc("container_exit")
+                if sandbox_diag_local is not None and returncode_local not in (None, 0):
+                    log_sandbox_diag_rpc(
+                        str(sandbox_diag_local.get("observed") or "container_exit")
+                    )
+                docker_rm_force(cfg, sname, timeout=stop_timeout)
+
+        parsed_pre = parser_obj.as_dict()
+        structured_pre = extract_structured_result(parsed_pre.get("final_text") or "")
+        wrap_success_flag = bool(
+            wrap_state.get("active")
+            and wrap_state.get("completed")
+            and structured_has_candidate_flag(structured_pre)
+        )
+        original_trigger = None
+        wrap_info: dict[str, Any] | None = None
+        if wrap_state.get("active"):
+            original_trigger = {
+                "reason": wrap_injected_flags.get("reason") or wrap_state.get("reason"),
+                "timed_out": bool(wrap_injected_flags.get("timed_out")),
+                "budget_reason": wrap_injected_flags.get("budget_reason"),
+                "stall_reason": wrap_injected_flags.get("stall_reason"),
+            }
+            if wrap_success_flag:
+                timed_out_local = False
+                budget_local = None
+                stall_local = None
+            wrap_info = {
+                "enabled": True,
+                "triggered": True,
+                "trigger": wrap_state.get("trigger"),
+                "trigger_reason": wrap_state.get("reason"),
+                "grace_sec": wrapup_grace_sec,
+                "started_at": wrap_state.get("started_at"),
+                "deadline": wrap_state.get("deadline_iso"),
+                "completed": bool(wrap_state.get("completed")),
+                "timed_out": bool(wrap_state.get("timed_out")),
+                "aborted": bool(agent_aborted),
+                "sent": bool(wrap_state.get("sent")),
+                "send_mode": wrap_state.get("send_mode"),
+                "send_error": wrap_state.get("send_error"),
+                "recovered_with_flag": bool(wrap_success_flag),
+                "original_failure": original_trigger,
+            }
+        live_status_flush(force=True)
+        duration_local = round(time.monotonic() - t0_local, 2)
+        out = {
+            "parser": parser_obj,
+            "returncode": returncode_local,
+            "timed_out": timed_out_local,
+            "budget_reason": budget_local,
+            "stall_reason": stall_local,
+            "waiting_target_interrupted": waiting_local,
+            "start_error": None,
+            "rpc_failure": rpc_failure_local,
+            "prompt_error": prompt_error_local,
+            "duration": duration_local,
+            "killed_by_worker": killed_by_worker_local,
+            "sandbox_exit_diagnostics": sandbox_diag_local,
+            "wrapup": wrap_info,
+            "rpc": {
+                "enabled": True,
+                "handshake_state": handshake_state,
+                "prompt_disposition": prompt_disposition,
+                "agent_settled": agent_settled,
+                "agent_aborted": agent_aborted,
+            },
+        }
+        return out
+
+    def run_execution(backend: str, cmd_list: list[str], *, sname: str | None = None) -> dict[str, Any]:
+        if rpc_enabled:
+            return execute_rpc(backend, cmd_list, sname=sname)
+        return execute(backend, cmd_list, sname=sname)
+
     cmd: list[str] = []
     docker_cmd: list[str] | None = None
     actual_backend = "host"
@@ -1398,6 +2758,13 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     def make_result_path() -> Path:
         return results_dir / f"{slug}.json"
 
+    def display_command(seq: list[str] | None) -> list[str]:
+        if not seq:
+            return []
+        if rpc_enabled:
+            return list(seq) + ["<prompt-via-rpc>"]
+        return list(seq[:-1]) + ["<prompt>"]
+
     outcome: dict[str, Any] | None = None
     if sandbox_requested:
         try:
@@ -1426,9 +2793,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 model=model,
                 agent_dir=agent_dir_path,
                 sandbox=sb_cfg,
+                rpc=rpc_enabled,
+                session_dir=session_dir_path if rpc_enabled else None,
+                session_id=session_id if rpc_enabled else None,
             )
             cmd = docker_cmd
-            outcome = execute("sandbox", docker_cmd, sname=sname)
+            outcome = run_execution("sandbox", docker_cmd, sname=sname)
             if outcome.get("start_error"):
                 sandbox_failure = str(outcome["start_error"])
                 cleanup_sandbox(cfg, cid, force=True)
@@ -1439,8 +2809,17 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             sandbox_failure = f"sandbox setup failed: {exc}"
             cleanup_sandbox(cfg, cid, force=True)
     else:
-        cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
-        outcome = execute("host", cmd)
+        if rpc_enabled:
+            cmd = build_rpc_pi_command(
+                cfg,
+                thinking=thinking,
+                model=model,
+                session_dir=session_dir_path,
+                session_id=session_id,
+            )
+        else:
+            cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
+        outcome = run_execution("host", cmd)
         actual_backend = "host"
 
     if sandbox_failure:
@@ -1468,8 +2847,17 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             cleanup_agent_dir()
             prompt, profile = render_prompt(False)
             prompt_path.write_text(prompt, encoding="utf-8")
-            cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
-            outcome = execute("host", cmd)
+            if rpc_enabled:
+                cmd = build_rpc_pi_command(
+                    cfg,
+                    thinking=thinking,
+                    model=model,
+                    session_dir=session_dir_path,
+                    session_id=session_id,
+                )
+            else:
+                cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
+            outcome = run_execution("host", cmd)
             actual_backend = "host"
         else:
             cleanup_agent_dir()
@@ -1483,8 +2871,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             result = {
                 "challenge_id": cid,
                 "ts": now_iso(),
-                "command": (docker_cmd[:-1] + ["<prompt>"]) if docker_cmd else [],
-                "docker_command": (docker_cmd[:-1] + ["<prompt>"]) if docker_cmd else None,
+                "command": display_command(docker_cmd),
+                "docker_command": display_command(docker_cmd) or None,
                 "backend": "sandbox",
                 "prompt_profile": profile,
                 "attempt": attempt_num,
@@ -1580,20 +2968,28 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     returncode = outcome.get("returncode")
     timed_out = bool(outcome.get("timed_out"))
     budget_reason = outcome.get("budget_reason")
+    stall_reason = outcome.get("stall_reason")
+    rpc_failure = outcome.get("rpc_failure")
+    prompt_failure = outcome.get("prompt_error")
+    wrapup_info = outcome.get("wrapup") if isinstance(outcome.get("wrapup"), dict) else None
+    rpc_outcome = outcome.get("rpc") if isinstance(outcome.get("rpc"), dict) else None
     waiting_target_interrupted = bool(outcome.get("waiting_target_interrupted"))
     duration = float(outcome.get("duration") or 0.0)
+    wrapup_recovered = bool(wrapup_info and wrapup_info.get("recovered_with_flag"))
+    wrapup_triggered_any = bool(wrapup_info and wrapup_info.get("triggered"))
 
     check_notes()
-    if budget_reason is None and max_wall > 0 and duration > max_wall:
-        budget_reason = (
-            f"wall budget exceeded: {duration:.0f}s > max_wall_sec={max_wall:g}s "
-            f"(base={max_wall_base:g}s, multiplier={budget_multiplier:g}, attempt={attempt_num})"
-        )
-    if budget_reason is None and max_tokens > 0 and parser.attempt_tokens > max_tokens:
-        budget_reason = (
-            f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens} "
-            f"(base={max_tokens_base}, multiplier={budget_multiplier:g}, attempt={attempt_num})"
-        )
+    if not wrapup_triggered_any:
+        if budget_reason is None and max_wall > 0 and duration > max_wall:
+            budget_reason = (
+                f"wall budget exceeded: {duration:.0f}s > max_wall_sec={max_wall:g}s "
+                f"(base={max_wall_base:g}s, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+            )
+        if budget_reason is None and max_tokens > 0 and parser.attempt_tokens > max_tokens:
+            budget_reason = (
+                f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens} "
+                f"(base={max_tokens_base}, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+            )
     parsed = parser.as_dict()
     structured = extract_structured_result(parsed.get("final_text") or "")
     stderr_tail = ""
@@ -1607,11 +3003,15 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
     sandbox_exit_diagnostics = outcome.get("sandbox_exit_diagnostics")
     killed_by_worker = bool(outcome.get("killed_by_worker"))
+    attempt_cumulative_tokens = int(parser.cumulative_tokens or 0)
+    cumulative_tokens = int(base_cumulative_tokens + attempt_cumulative_tokens)
+    context_tokens = int(parser.context_tokens or _usage_total(parsed.get("usage")))
+    error_message = parsed.get("error_message") or prompt_failure or rpc_failure
     result = {
         "challenge_id": cid,
         "ts": now_iso(),
-        "command": cmd[:-1] + ["<prompt>"] if cmd else [],
-        "docker_command": (docker_cmd[:-1] + ["<prompt>"]) if docker_cmd else None,
+        "command": display_command(cmd),
+        "docker_command": display_command(docker_cmd) or None,
         "backend": actual_backend,
         "prompt_profile": profile,
         "attempt": attempt_num,
@@ -1630,8 +3030,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "base_timeout_sec": timeout_base,
             "timeout_auto": timeout_auto,
             "hard_timeout_grace_sec": hard_timeout_grace,
+            "max_cumulative_tokens": max_cumulative_tokens,
         },
-        "usage_partial": bool(parser.attempt_tokens > 0 and (timed_out or budget_reason or killed_by_worker)),
+        "usage_partial": bool(
+            parser.attempt_tokens > 0
+            and (timed_out or budget_reason or stall_reason or killed_by_worker)
+        ),
         "waiting_target_interrupted": waiting_target_interrupted,
         "returncode": returncode,
         "killed_by_worker": killed_by_worker,
@@ -1640,8 +3044,23 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         "stderr_file": str(stderr_path),
         "prompt_file": str(prompt_path),
         "usage": parsed.get("usage"),
+        "context_tokens": context_tokens,
+        "cumulative_tokens": cumulative_tokens,
+        "attempt_cumulative_tokens": attempt_cumulative_tokens,
         "stop_reason": parsed.get("stop_reason"),
-        "error_message": parsed.get("error_message"),
+        "error_message": error_message,
+        "rpc_failure": rpc_failure,
+        "prompt_error": prompt_failure,
+        "stall_reason": stall_reason,
+        "wrapup": wrapup_info,
+        "rpc": {
+            "enabled": bool(rpc_enabled),
+            "mode": "rpc" if rpc_enabled else "json",
+            "session_id": session_id if rpc_enabled else None,
+            "session_dir": str(session_dir_path) if rpc_enabled else None,
+            "handshake_state": (rpc_outcome or {}).get("handshake_state") if rpc_outcome else None,
+            "prompt_disposition": (rpc_outcome or {}).get("prompt_disposition") if rpc_outcome else None,
+        },
         "settled_aborted": parsed.get("settled_aborted"),
         "retry_errors": parsed.get("retry_errors"),
         "tool_counts": parsed.get("tool_counts"),
@@ -1657,11 +3076,15 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "failure": sandbox_failure,
         },
     }
+    if stall_reason:
+        result["reason"] = "stall"
+        result["kill_reason"] = stall_reason
     result_path = make_result_path()
     atomic_write_json(result_path, result)
 
     pi_error = (
         timed_out
+        or bool(prompt_failure)
         or returncode not in (0, None)
         or parsed.get("stop_reason") in ("error", "aborted")
         or parsed.get("settled_aborted") is True
@@ -1673,7 +3096,14 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     candidate_flags: list[dict[str, Any]] = []
 
     sandbox_infra_reason: str | None = None
-    if sandbox_used and not timed_out and not budget_reason and not killed_by_worker:
+    if (
+        sandbox_used
+        and not timed_out
+        and not budget_reason
+        and not stall_reason
+        and not rpc_failure
+        and not killed_by_worker
+    ):
         diag = sandbox_exit_diagnostics if isinstance(sandbox_exit_diagnostics, dict) else {}
         if returncode not in (0, None) or diag.get("oom_killed") or diag.get("exit_code") in (137,) or diag.get("error"):
             if returncode not in (0, None) or diag.get("oom_killed") or diag.get("exit_code") not in (None, 0):
@@ -1684,13 +3114,33 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
     def apply_result(s: dict[str, Any]) -> None:
         s = normalize_status(s)
+        now_end = now_iso()
         s["worker_pid"] = None
         s["last_result_file"] = str(result_path)
         s["last_duration_sec"] = duration
         s["last_usage"] = parsed.get("usage")
         s["last_stop_reason"] = parsed.get("stop_reason")
         s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_tokens)
-        s["last_activity_at"] = now_iso()
+        s["last_activity_at"] = now_end
+        s["phase"] = "finished"
+        s["phase_since"] = now_end
+        s["heartbeat_at"] = now_end
+        s["last_event_at"] = s.get("last_event_at") or now_end
+        s["context_tokens"] = context_tokens
+        s["cumulative_tokens"] = max(int(s.get("cumulative_tokens") or 0), cumulative_tokens)
+        s["attempt_cumulative_tokens"] = attempt_cumulative_tokens
+        s["wrapup"] = wrapup_info
+        if rpc_enabled:
+            hs = (rpc_outcome or {}).get("handshake_state")
+            hs = hs if isinstance(hs, dict) else {}
+            s["pi_session_id"] = hs.get("sessionId") or s.get("pi_session_id") or session_id
+            s["pi_session_dir"] = str(session_dir_path)
+        if rpc_failure:
+            s["rpc_failure"] = rpc_failure
+        else:
+            s.pop("rpc_failure", None)
+        if prompt_failure:
+            s["prompt_error"] = prompt_failure
         if sandbox_exit_diagnostics:
             s["sandbox_exit_diagnostics"] = sandbox_exit_diagnostics
         s["last_budget"] = result.get("effective_budget")
@@ -1811,7 +3261,13 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             if structured.get("next_steps"):
                 s["last_next_steps"] = str(structured.get("next_steps"))[:500]
 
-        if budget_reason:
+        if rpc_failure:
+            s["status"] = "stuck"
+            s["last_error"] = str(rpc_failure)[:300]
+        elif stall_reason:
+            s["status"] = "stuck"
+            s["last_error"] = str(stall_reason)[:300]
+        elif budget_reason:
             s["status"] = "stuck"
             s["last_error"] = budget_reason
         elif timed_out:
@@ -1886,7 +3342,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     flag_candidate = it.get("flag")
                     break
         exit_reason = (
-            budget_reason
+            rpc_failure
+            or prompt_failure
+            or stall_reason
+            or budget_reason
             or (f"pi timeout after {timeout:g}s" if timed_out else None)
             or (sandbox_infra_reason if sandbox_infra_reason else None)
             or result.get("error_message")
@@ -1919,6 +3378,11 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "thinking": thinking,
                 "model": model,
                 "sandbox_exit_diagnostics": sandbox_exit_diagnostics,
+                "context_tokens": context_tokens,
+                "cumulative_tokens": cumulative_tokens,
+                "attempt_cumulative_tokens": attempt_cumulative_tokens,
+                "rpc": bool(rpc_enabled),
+                "wrapup": wrapup_info,
             },
         )
 
@@ -1951,6 +3415,11 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         status=updated.get("status"),
         sandbox=sandbox_used,
         sandbox_fallback=sandbox_fallback,
+        rpc=bool(rpc_enabled),
+        wrapup_triggered=bool(wrapup_triggered_any),
+        wrapup_recovered=bool(wrapup_recovered),
+        context_tokens=context_tokens,
+        cumulative_tokens=cumulative_tokens,
     )
     restore_signal_handlers()
     if waiting_target_interrupted:

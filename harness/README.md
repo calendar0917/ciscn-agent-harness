@@ -70,15 +70,18 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
  coordinator.py (deterministic event loop; SQLite state/harness.db + JSONL)
    ├── reloads dynamic policy state/policy.json each schedule round
    ├── scheduler: wave gating, priority, max_workers, pause_all, host memory guard, remote target gating
-   ├── spawn worker.py per challenge ──► sandbox container: pi --mode json (headless, cwd=challenge dir)
+   ├── spawn worker.py per challenge ──► sandbox container: persistent pi --mode rpc session (cwd=challenge dir)
+   │      │   (docker run -i; stdin/stdout JSONL; get_state handshake -> prompt/steer/abort; legacy --mode json when rpc_enabled=false)
    │      └── host fallback only when [sandbox].enabled=false or on_failure=fallback_host
    │      ├── built-in tools: read, bash, edit, write, grep, find, ls
    │      ├── coordinator.py ctr-acquire / ctr-release (remote targets only)
    │      ├── consult.py request (sanitized consultant queue)
-   │      └── writes notes.md / activity.jsonl / exp/ / status.json
+   │      ├── writes notes.md / activity.jsonl / exp/ / status.json
+   │      └── per-question persistent session under state/sessions/<slug>/ (resumed across attempts)
    ├── finalize: regex-verify each candidate flag -> state/flags.jsonl
    │      multi-subquestion solved / partial (progress e.g. 3/6)
-   ├── stall detection + soft token/wall budgets + hard timeout kill (process group)
+   ├── phase/heartbeat-aware stall detection + graceful wrapup (wrapup_grace_sec) before force kill
+   ├── soft token/wall budgets + hard timeout + coordinator force-kill fallback (process group)
    ├── orphan live-worker adoption + graceful SIGINT/SIGTERM shutdown
    └── board CLI: python3 coordinator.py board [--json]
    │
@@ -95,7 +98,9 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 `state/` layout (runtime):
 - `policy.json` — dynamic control-plane policy overrides (`ctl policy`; see contract below)
 - `control/actions.jsonl` — audit log of all mutating `ctl.py` actions
-- `control/steer/<slug>.jsonl` — queued steer instructions (next-phase worker RPC consumer)
+- `control/steer/<slug>.jsonl` + `<slug>.ack.json` — queued steer instructions + worker delivery/applied ack sidecar
+- `control/wrapup/<slug>.json` — coordinator -> RPC worker graceful wrapup request
+- `sessions/<slug>/` — persistent per-challenge pi session directory (survives attempts/sandbox cleanup)
 - `control/parallel/` + `parallel_requests.jsonl` — placeholder parallel-attempt requests
 - `orchestrator/cursor.json` — monitor byte offsets + state signature (only monitor write)
 - `harness.db` — SQLite target/container leases (`containers` table)
@@ -123,7 +128,7 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `common.py` | Config/path helpers, atomic status read-modify-write with file locks, metadata/flag normalization + legacy migration, activity/JSONL helpers, notes compaction, flag format verification. |
 | `intake.py` | Create challenge layout/status/notes from flags or `--scan-inbox`. Reads/writes `interaction`, `subquestions`, `python_env`; auto-detects `work/.venv/bin/python`. |
 | `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI. |
-| `worker.py` | Builds interaction-trimmed prompt, runs one `pi` process while streaming JSONL events into `activity.jsonl`, enforces soft budgets/notes tracking, parses structured single/multi flag results, updates `status.json`. |
+| `worker.py` | Builds interaction-trimmed prompt, runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, phase/heartbeat status, graceful wrapup) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results, updates `status.json`. |
 | `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop`, `requeue`, `note`, `abandon`, `set`, `pending`). JSON-friendly stdout. |
 | `monitor.py` | Read-only situation monitor + alert digest (`watch --json/--once/--timeout/--follow`), cursor in `state/orchestrator/cursor.json`. |
 | `ctl.py` | Orchestrator control-plane CLI: dynamic policy, challenge actions, status/doctor/intake/target helper, sanitized consult, schema/help; audits to `state/control/actions.jsonl`. |
@@ -245,9 +250,9 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 - Coordinator 在 `__init__` 以及每次 `schedule()`（每轮循环）重新读取并合并 policy；`board_data()` 暴露 `policy`。Worker 启动时同样应用 policy（保证 `default_thinking` 真正生效）。
 - `ctl policy get` 返回 `effective` / `defaults` / `overrides` / `path` / `exists`；`ctl policy set` 支持 `--max-workers/--max-parallel-attempts/--default-thinking/--min-free-mem-mb/--pause-all/--resume-all/--unset KEY` 以及 `key=value` 位置参数。
 
-#### 占位接口当前行为与下一阶段契约
+#### 控制面接口行为（steer 已接入 RPC worker，parallel 仍为占位）
 
-- **`steer`（实时指导）**：本轮写入 `state/control/steer/<slug>.jsonl`（记录 `{ts, challenge_id, text, status:"pending_worker_rpc", delivered:false, applied:false}`），追加 activity/event，返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"` 与 `fallback_command`（立即生效用 `ctl note` 或 stop+retry），**不假装已送达**。下一阶段 worker RPC 需：启动/运行中轮询该队列，消费 pending 记录并回写 `delivered:true/applied:true`（或写入独立 ack 文件/status 字段），同时保留 note 退化路径。
+- **`steer`（实时指导，已接入 RPC worker）**：`ctl.py steer` 写入 `state/control/steer/<slug>.jsonl`（记录含 `id`、`ts`、`challenge_id`、`text`、`status:"pending_worker_rpc"`、`delivered:false`、`applied:false`），返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"`、`ack_file`、`fallback_command`（不假装已送达）。运行中的 RPC worker 每 `[worker].steer_poll_sec` 轮询该队列，把未 ack 记录通过 RPC `steer` 作为**补充指导**发送（消息带 `[LIVE STEER ...]` 前缀，明确不是新任务/不覆盖原 prompt）；命令成功后写 ack 侧车 `state/control/steer/<slug>.ack.json` 的 `entries.<id>`：`{delivered:true, applied:true, status:"applied", delivered_at, applied_at, disposition}`，并在 status 更新 `steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`、追加 activity `kind=steer` 与事件 `steer_delivered`。`ctl steer` 读取 ack 统计 `pending_count`/`delivered_count`；已 ack 条目不重复发送。若当前 worker 是 legacy `rpc_enabled=false` 或未消费（尚未启动/已结束），条目保留 pending 不丢失，下一次 RPC attempt 继续消费；同时保留 `ctl note` 退化路径。
 - **`parallel`（同题多路）**：当前 scheduler/worker 不支持并发同题 attempt，命令只保存请求到 `state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`，返回 `supported=false, applied=false, scheduled=false`。**共享单靶机策略**：生产 `remote` 题每个 challenge 只有一个平台靶机实例，所有 attempt 共享同一 target，可能互相干扰/打崩/改状态；`remote`/`local` 默认拒绝（`ok=false, requires_shared_target_ack=true`），必须显式 `--allow-shared-target` 才记录请求并带强烈提示；`static` 无靶机但共享 challenge `work/exp/notes` 工作区。下一阶段 scheduler/worker 需支持同题多 attempt/隔离工作目录/共享 target 协调（互斥或只读探测）并消费该请求；当前不假设每 attempt 有独立靶机。
 - **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
 
@@ -268,7 +273,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -282,9 +287,10 @@ Docker invocations).
 - **pi/Node in the image**: `ciscn/pwn-rev`, `ciscn/web` and
   `ciscn/crypto-ml-forensics` ship Node.js 22 (`/opt/node`) and
   `@earendil-works/pi-coding-agent` 1.10.0 (`/opt/pi/bin/pi`). The container
-  runs the same `pi` CLI flags as host (`--mode json --no-session ... --offline
-  --no-approve`), so no host Node/nix bind mounts are needed and the version is
-  pinned in the Dockerfile.
+  runs the same `pi` CLI flags as host (`--mode rpc --session-dir ... --session-id
+  ... --offline --no-approve` by default; legacy `--mode json --no-session`
+  when `[worker].rpc_enabled=false`), so no host Node/nix bind mounts are needed
+  and the version is pinned in the Dockerfile.
 - **Image mapping**: `pwn/rev -> ciscn/pwn-rev:latest`,
   `web -> ciscn/web:latest`,
   `crypto/ml/forensics/misc -> ciscn/crypto-ml-forensics:latest`, unknown
@@ -298,12 +304,13 @@ Docker invocations).
     `consult.py request` and `ops.py` CLI work inside the sandbox.
   - `state/` bind-mounted read-write at the same path (needed by helper CLIs
     for the SQLite target lease DB, status locks, consult requests and JSONL
-    event logs). If `--config` points outside `harness/`, that config file is
-    mounted read-only too.
+    event logs). It also holds persistent per-challenge RPC sessions at
+    `state/sessions/<slug>/` so `--session-dir` resolves identically inside
+    and outside the sandbox and survives `docker rm`/cleanup. If `--config`
+    points outside `harness/`, that config file is mounted read-only too.
   - a per-container **minimal pi config dir** (filtered copy, host temp dir
     removed after exit) mounted read-write at `/run/pi-agent`
-    (`--agent-dir /run/pi-agent`; pi needs lock files even with
-    `--no-session`), not `~/.pi/agent`.
+    (`--agent-dir /run/pi-agent`; pi needs lock files), not `~/.pi/agent`.
   - Never mounted: `docker.sock`, `~/.ssh`, host home/PI sessions, other
     credentials.
 - **Provider config/credentials (prototype boundary)**: `worker.py` copies only
@@ -338,14 +345,20 @@ Docker invocations).
   entrypoint also exposes passwordless `sudo` shims for `apt-get`/`pip`/`npm`
   on `PATH` so the agent can install dependencies without running the solver as
   root. `user = "root"` or explicit `uid:gid` switches that behavior.
-- **Events/timeouts/cleanup**: container stdout (`pi --mode json`) is redirected
-  to `state/logs/<slug>.events.jsonl` and stderr to `.stderr.log`, so worker
-  streaming/activity/token/wall budgets and waiting_target interruption work
-  unchanged. Killing a sandboxed worker calls `docker rm -f <name>`.
-  Cleanup is defensive and idempotent on normal exit, hard timeout, budget
-  stop, waiting_target exit, coordinator `_kill_worker`/stall kill, finalize,
-  SIGTERM/SIGINT, and coordinator restart orphan recovery
-  (`docker ps -a --filter label=ciscn.sandbox=1`, keeping live adopted workers).
+- **Events/timeouts/cleanup**: in RPC mode (`default`) container stdout carries
+  the JSONL protocol/event stream (`docker run -i`, stdin kept open for
+  prompt/steer/abort commands) and stderr goes to `.stderr.log`; every raw
+  protocol/event line is mirrored to `state/logs/<slug>.events.jsonl`. In
+  legacy JSON mode stdout is redirected to the same events file. Killing a
+  sandboxed worker calls `docker rm -f <name>`; host RPC children are also
+  terminated via process-tree kill and orphan cleanup scans `/proc` for
+  `--mode rpc --session-id <worker_session_id>` (adopted live workers are kept).
+  Cleanup is defensive and idempotent on normal exit, graceful wrapup timeout,
+  hard timeout, budget stop, waiting_target exit, coordinator `_kill_worker`/
+  stall force-kill, finalize, SIGTERM/SIGINT, and coordinator restart orphan
+  recovery (`docker ps -a --filter label=ciscn.sandbox=1`, keeping live adopted
+  workers). Temporary `/tmp/ciscn-sbx-pi-*` pi config dirs are removed;
+  `state/sessions/<slug>/` is intentionally preserved.
 - **Startup failure policy**: Docker unavailable, image missing, or container
   startup timeout/error is logged as `sandbox_failed` with stderr/error in
   `status.last_error` and `results/<slug>.json`. `[sandbox].on_failure = "stuck"`
@@ -467,38 +480,121 @@ Per-challenge `activity.jsonl` (append-only) record format:
 
 `tool`/`tokens`/`phase`/`tool_call_id` are optional; extra fields are allowed.
 Worker emits compact tool call/result summaries (never full output), notes.md
-update events, candidate flag events, status/lifecycle events, and final token
+update events, candidate flag events, steer delivery events (`kind=steer`),
+throttled lightweight heartbeat events (`kind=heartbeat`, at most every
+`[worker].heartbeat_activity_sec`), status/lifecycle events, and final token
 usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
-`tokens_total` (cumulative across attempts).
+`tokens_total` (cumulative across attempts), plus the RPC fields below.
+
+### RPC persistent session, phase/heartbeat, wrapup, steer
+
+- **RPC mode (`[worker].rpc_enabled = true` default)**: worker starts
+  `pi --mode rpc` (inside sandbox via `docker run -i`, stdin/stdout interactive;
+  host fallback directly), keeps existing safety flags (`--provider/--model/
+  --thinking`, `--no-extensions --no-skills --no-prompt-templates
+  --no-context-files --no-mcp --no-approve --offline --tools ...`, minimal
+  sandbox env/config dir, credential filtering, resource limits), performs a
+  `get_state` handshake, sends the full attempt prompt via RPC `prompt` over
+  stdin, and streams responses/events into `events.jsonl`, `activity.jsonl`
+  and `status.json`. `rpc_enabled=false` preserves the legacy one-shot
+  `pi --mode json ... -- <prompt>` path unchanged (no steer/wrapup in legacy
+  mode; useful for fallback/tests). If RPC startup/handshake fails, worker logs
+  `rpc_failed`, writes a clear `status.last_error`/`result.rpc_failure`, and
+  classifies `rpc_infra` (counts toward `max_infra_retries`, not normal
+  `max_attempts`; never silently falls back).
+- **Persistent session across attempts**: each challenge uses a fixed
+  `--session-dir <state>/sessions/<slug>` + `--session-id ciscn-<slug>`
+  (`[worker].session_dir` configurable) with `cwd = challenges/<cat>/<name>`.
+  pi resolves `--session-id` for the current cwd, so attempt 2+ resumes the same
+  session file and receives the new attempt prompt (with `## Attempt history`,
+  `## Strategy`, notes/consult blocks) as a new user message instead of starting
+  a fresh session. pi built-in compaction is untouched (no compaction config
+  changes). Sessions are preserved across attempts, solved, manual requeue and
+  abandon for audit/resume; they are NOT deleted by sandbox cleanup. Delete
+  `state/sessions/<slug>/` manually if a truly fresh session is desired.
+- **Live phase / heartbeat**: status fields `phase` (`starting`,
+  `waiting_model`, `streaming_model`, `tool_running`, `idle`, `wrapping_up`,
+  `finished`), `phase_since`, `last_event_at`, `last_token_at`, `last_tool`,
+  `heartbeat_at`, `worker_mode`, `pi_session_id`, `pi_session_dir`. Status
+  writes are throttled (`[worker].status_update_interval_sec`, default 0.25s,
+  always immediately on phase change); status heartbeat updates every
+  `[worker].heartbeat_interval_sec` (default 5s) and a lightweight activity
+  `heartbeat` record is written at most every `[worker].heartbeat_activity_sec`
+  (default 30s) to avoid log spam.
+- **Usage metrics (corrected per-request semantics)**: pi reports usage per
+  assistant request (each `message_end`), not a session cumulative. Worker now
+  records `context_tokens` = latest request `usage.totalTokens` and
+  `cumulative_tokens` = sum of each assistant `message_end` usage (session-wide
+  across persistent attempts via `base_cumulative_tokens`; per-attempt value is
+  `attempt_cumulative_tokens`). Existing `max_tokens_per_attempt` budget and
+  `tokens_total` accounting keep their legacy semantics (based on the existing
+  max/latest single-request `attempt_tokens`, unchanged). Optional
+  `[worker].max_cumulative_tokens` (default **0 = disabled**) can guard the new
+  cumulative metric; when exceeded it triggers the same graceful wrapup with
+  reason `cumulative token budget exceeded` and classifies as `budget`.
+- **Graceful wrapup instead of SIGKILL**: on soft wall/token/cumulative budget,
+  hard timeout, or coordinator-requested stall wrapup, an RPC worker sends a
+  wrap-up instruction via RPC `steer` (fallback `prompt` with
+  `streamingBehavior:"steer"`), enters `phase=wrapping_up`, and waits
+  `[worker].wrapup_grace_sec` (default 90s) while still collecting events/usage.
+  The instruction tells the agent to stop exploring, append intermediate
+  conclusions/next steps to `notes.md`, keep current scripts in `exp/` (an
+  attempt snapshot is archived by coordinator), output the required fenced JSON
+  result, and end. If it finishes within grace with a candidate flag, normal
+  flag validation runs (original budget/timeout trigger is recorded in
+  `result.wrapup` but cleared so it can solve). If not (no flag / still running
+  / error), worker aborts the RPC turn, closes stdin, terminates/cleans the
+  process/container and records the original failure class
+  (`wall_timeout`/`budget`/`stall` etc). Result JSON, `attempt_history`, and
+  partial usage are always persisted (events file is flushed per record).
+  `[worker].wrapup_enabled=false` restores immediate stop without the grace
+  window. Legacy `rpc_enabled=false` mode keeps immediate stop.
+- **Steer consumption**: see control-plane section above; worker polls
+  `state/control/steer/<slug>.jsonl` every `steer_poll_sec`, never resends
+  acked entries, writes `<slug>.ack.json`, and keeps pending entries untouched
+  when not RPC/running (not dropped).
 
 ### Stall detection (`[worker].stall_sec`, `[worker].inflight_tool_max_sec`)
 
-- A worker is **active** if EITHER `activity.jsonl` OR `notes.md` was updated
-  within the window. Notes-only staleness no longer kills.
-- Kill only when **both** activity and notes are stale for more than `stall_sec`
-  (baseline `started_at` is a grace floor).
+- Legacy/fallback workers (no phase): active if EITHER `activity.jsonl` OR
+  `notes.md` was updated within the window; only both stale > `stall_sec` is
+  stalled (baseline `started_at` is a grace floor).
+- RPC phase-aware semantics: `streaming_model` with a fresh `last_token_at`
+  (within `stall_sec`) is **never** mis-killed as stalled even if notes/activity
+  are stale; `tool_running` is bounded by `inflight_tool_max_sec`; `idle` /
+  `waiting_model` with no progress/activity/notes beyond `stall_sec` are stalled;
+  `wrapping_up` is exempt (coordinator enforces the wrapup deadline instead).
+  Existing activity/notes fallback and config knobs remain.
 - An in-flight tool call (`tool` `phase=start` without matching `end`) is active
   while younger than `[worker].inflight_tool_max_sec` (default 300s). Once older
   than that threshold it is treated as stalled even if notes changed, preventing
   hanging interactive commands from burning the whole wall budget.
-- A stall kill is a complete cleanup: worker/pi process group is terminated,
-  sandbox `docker rm -f`, temporary `/tmp/ciscn-sbx-pi-*` config dir removed,
-  result JSON written with `"reason":"stall"`, `status.json`/
-  `attempt_history` updated with `failure_type="stall"`, target lease released,
-  and event `worker_stalled`/`worker_killed` logged. If `kill_on_stall=false` it
-  only logs `worker_stalled`.
+- On stall with RPC+wrapup enabled, coordinator writes a wrapup request file
+  `state/control/wrapup/<slug>.json` and waits `wrapup_grace_sec` (plus small
+  slack) instead of immediate kill; if the worker solves during wrapup it goes
+  through normal validation, otherwise worker records `stall` or coordinator
+  force-kills after the deadline. Force-kill path remains a complete cleanup:
+  worker/pi process group terminated, sandbox `docker rm -f`, orphan host RPC
+  child killed, temporary `/tmp/ciscn-sbx-pi-*` config dir removed, result JSON
+  written with `"reason":"stall"`, `status.json`/`attempt_history` updated with
+  `failure_type="stall"`, target lease released, and event
+  `worker_stalled`/`worker_killed` logged. If `kill_on_stall=false` it only logs
+  `worker_stalled`.
 
 ### Budgets
 
 - Soft per-attempt budgets: `[worker].max_tokens_per_attempt` (default shipped
   **1000000**; `0`/unset/None disables), `[worker].max_wall_sec` (0 disables).
-  Exceeding kills pi, writes result JSON, and marks `stuck` with an explicit
-  budget reason. **Token budget is only a runaway guardrail, not a context-window
-  limit**: pi's built-in session compaction reduces context but does not reduce
-  cumulative `usage.totalTokens` (which includes `cacheRead`). Budget/token
-  statistics use pi `usage.totalTokens` (including `cacheRead`); main stop-loss
-  is wall time + stall + `max_attempts`, so normal hard pwn progress should not
-  be killed at 250k/400k tokens.
+  Exceeding triggers graceful wrapup (RPC mode) / kills pi (legacy), writes
+  result JSON, and marks `stuck` with an explicit budget reason unless wrapup
+  returns a candidate flag. **Token budget is only a runaway guardrail, not a
+  context-window limit**: pi's built-in session compaction reduces context but
+  does not reduce per-request usage accounting. Existing budget/statistics use
+  pi single-request `usage.totalTokens` (including `cacheRead`) unchanged;
+  new `context_tokens`/`cumulative_tokens` are reported separately and do NOT
+  trigger `max_tokens_per_attempt`. Optional `max_cumulative_tokens` defaults to
+  0 (disabled). Main stop-loss is wall time + stall + `max_attempts`, so normal
+  hard pwn progress should not be killed at 250k/400k tokens.
 - `[worker].budget_multiplier_per_attempt` (e.g. **1.25**) relaxes both budgets
   per attempt: `effective = base * multiplier^(attempt-1)`. Effective/base
   values are stored in `result.effective_budget` and `status.last_budget`; the
@@ -521,12 +617,14 @@ usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
   soft wall budget).
 - **Partial usage on timeout/kill:** `StreamParser` records non-zero usage from
   `message_start`/`message_update`/`message_end`/`turn_end` (including nested
-  `message.usage`) and never lets a later zero-usage event erase it. Hard
-  timeout / token-wall budget / stall / coordinator kills therefore write the
-  last partial usage into result JSON, `attempt_history[].tokens`, and
-  `status.tokens_total`/`last_usage` (coordinator parses the events log when a
-  killed worker did not write result JSON). Budget decisions use the same
-  `usage.totalTokens` (including `cacheRead`) accounting as reporting.
+  `message.usage`) and never lets a later zero-usage event erase it; RPC events
+  are flushed line-by-line into the events log. Graceful wrapup timeout,
+  hard timeout / token-wall budget / cumulative budget / stall / coordinator
+  kills therefore write the last partial usage into result JSON,
+  `attempt_history[].tokens`, and `status.tokens_total`/`last_usage` (coordinator
+  parses the events log when a killed worker did not write result JSON). Budget
+  decisions use the same `usage.totalTokens` (including `cacheRead`) accounting
+  as before.
 - **Host memory protection (`[scheduling].min_free_mem_mb`,
   `mem_check_interval_sec`):** before spawning new workers coordinator reads
   `MemAvailable` from `/proc/meminfo` (fallback `MemFree+Buffers+Cached`;
@@ -536,9 +634,11 @@ usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
   per-loop spam); existing workers keep running. Once memory recovers,
   `host_memory_recovered` is logged and scheduling resumes. `run --once` waits
   for recovery while schedulable work is queued.
-- Every kill path (worker timeout/budget, coordinator stall/hard-timeout,
-  `ops.py stop`, sandbox abnormal exit) writes/keeps a result JSON and runs
-  sandbox + temporary pi-config cleanup.
+- Every kill path (worker timeout/budget/wrapup timeout, coordinator
+  stall/hard-timeout force-kill, `ops.py stop`/abandon, sandbox abnormal exit)
+  writes/keeps a result JSON and runs sandbox + temporary pi-config + host orphan
+  RPC child cleanup. Coordinator hard limit remains `timeout + coordinator_grace_sec`
+  (and stall wrapup waits up to `wrapup_grace_sec` before forcing kill).
 
 ### Sandbox exit diagnostics
 
@@ -615,6 +715,7 @@ solved / abandoned / waiting_target / global budget -> no auto retry
 | `budget` | token/wall soft budget exceeded | yes |
 | `wall_timeout` | hard timeout / pi timeout | yes |
 | `sandbox_infra` | docker start failure, container exit 137/OOM/non-zero | **no** (separate `max_infra_retries`, recorded in `infra_failures`) |
+| `rpc_infra` | RPC startup/get_state handshake failure or timeout | **no** (separate `max_infra_retries`, recorded in `infra_failures`) |
 | `pi_error` | pi nonzero/error/aborted stop reason | yes |
 | `no_result` | worker ended without structured JSON result | yes |
 | `partial_incomplete` | some subquestions verified, others missing | yes |
@@ -679,6 +780,13 @@ In addition to legacy fields, status now maintains:
 - `last_summary`, `last_next_steps`, `total_elapsed_sec`, `priority`, `thinking`
 - `attempt_history`: list of attempt records (see contract above)
 - `last_failure_type`: classification of the latest non-solved outcome
+- RPC worker fields: `phase`, `phase_since`, `last_event_at`, `last_token_at`,
+  `last_tool`, `heartbeat_at`, `worker_mode` (`rpc|json`), `pi_session_id`,
+  `pi_session_dir`, `pi_session_file`, `rpc_handshake`, `context_tokens`,
+  `cumulative_tokens`, `attempt_cumulative_tokens`, `wrapup_reason`,
+  `wrapup` (`{triggered,trigger,reason,started_at,deadline,grace_sec,sent,
+  send_mode,send_error,completed,timed_out,recovered_with_flag,...}`),
+  `steer_ack_file`, `steer_delivered_count`, `steer_last_delivered_at`
 - `flags[].flag_confidence`/`confidence`, `flags[].evidence`,
   `flags[].needs_review`/`review_status`/`review_reason` (manual review)
 - `auto_retry_scheduled`, `next_retry_at`, `retry_source`,
@@ -714,8 +822,9 @@ In addition to legacy fields, status now maintains:
 
 Worker isolation: each worker process gets its own challenge directory, `dist/`
 untouched, `work/`/`exp/` for artifacts (plus per-attempt snapshots
-`exp/attempt-<N>/`), and its own `pi` session (`--no-session`).
-Sandboxes/targets are not implicitly attached to `work/`.
+`exp/attempt-<N>/`), and its own persistent per-challenge `pi` session under
+`state/sessions/<slug>/` (resumed across attempts; legacy `--no-session` when
+`rpc_enabled=false`). Sandboxes/targets are not implicitly attached to `work/`.
 
 ## Usage
 
@@ -895,7 +1004,12 @@ new confidence/evidence fields are optional for old records).
   hard_timeout_grace_sec, coordinator_grace_sec, notes_tail_chars,
   force_minimal_prompt, max_tokens_per_attempt (default 1000000; 0/None unlimited),
   max_wall_sec, budget_multiplier_per_attempt (default 1.25),
-  stall_sec, inflight_tool_max_sec (default 300)
+  stall_sec, inflight_tool_max_sec (default 300),
+  rpc_enabled (default true), session_dir (default `../state/sessions`),
+  rpc_handshake_timeout_sec (default 30), wrapup_enabled (default true),
+  wrapup_grace_sec (default 90), max_cumulative_tokens (default 0 disabled),
+  steer_poll_sec (default 1.0), heartbeat_interval_sec (default 5.0),
+  heartbeat_activity_sec (default 30.0), status_update_interval_sec (default 0.25)
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
 - `[scheduling]` max_workers, min_free_mem_mb (default 2048; 0 disables),
   mem_check_interval_sec, optional meminfo_path, max_containers, container TTLs, priority_fn
@@ -944,6 +1058,15 @@ hard_timeout_grace_sec = 45
 budget_multiplier_per_attempt = 1.25
 stall_sec = 600
 inflight_tool_max_sec = 300
+rpc_enabled = true
+session_dir = "../state/sessions"
+rpc_handshake_timeout_sec = 30
+wrapup_enabled = true
+wrapup_grace_sec = 90
+max_cumulative_tokens = 0
+steer_poll_sec = 1.0
+heartbeat_interval_sec = 5.0
+heartbeat_activity_sec = 30.0
 
 [scheduling]
 max_workers = 4              # 27G host: 7x4g sandboxes + Java targets caused OOM
@@ -981,9 +1104,22 @@ that no dummy flag leaks into imported challenge state/notes/description, and
 `--fresh` rebuilds without them. Harness intake/prompts do not special-case or
 expose dummy flags.
 
-## Pi non-interactive invocation — verified findings (pi 1.10.0)
+## Pi non-interactive invocation — verified findings (pi 1.10.0 / 1.11.0)
 
-Worker command (unchanged, with per-attempt `--thinking` selection):
+Default worker command is now persistent RPC mode (prompt sent via stdin JSONL
+after `get_state`; `--session-dir`/`--session-id` resume across attempts):
+
+```bash
+pi --provider magpie --model group/opgs --thinking high \
+   --mode rpc \
+   --session-dir <repo>/state/sessions/<slug> --session-id ciscn-<slug> \
+   --no-extensions --no-skills --no-prompt-templates \
+   --no-context-files --no-mcp --no-approve --offline \
+   --tools read,bash,edit,write,grep,find,ls
+```
+
+Legacy fallback (`[worker].rpc_enabled=false`) uses the original one-shot JSON
+command (with per-attempt `--thinking` selection):
 
 ```bash
 cd challenges/<cat>/<name>
@@ -998,19 +1134,41 @@ env -u PI_SESSION_ID -u PI_SESSION_FILE -u PI_PROVIDER -u PI_MODEL \
      -- "$PROMPT"
 ```
 
-Key conclusions:
-- **Use `--mode json`**: stdout is strict JSONL. Worker streams events from the
-  redirected file while pi runs (avoiding stdout pipe deadlock) and reads final
-  assistant text from the last assistant `message_end`; checks `stopReason` and
-  `agent_settled.aborted`.
-- **Redirect stdout/stderr to files** (worker does); never use an unread pipe.
+Key conclusions (verified with pi 1.11.0 real RPC sandbox smoke + offline fake
+RPC tests):
+- **RPC protocol**: strict LF-framed JSONL on stdin/stdout; `response` records
+  correlate by `id`, session events stream on stdout (`agent_start`,
+  `message_start/update/end`, `tool_execution_start/end`, `agent_settled`,
+  compaction/retry events). `get_state` returns `sessionId`/`sessionFile`;
+  `prompt` response only means accepted (`data.disposition` = started/queued/
+  handled), completion is `agent_settled`. `steer` queues supplemental guidance
+  delivered after the current assistant turn; `abort` cancels. stdout is read
+  continuously on a thread (no unread pipe deadlock) and mirrored line-by-line
+  to the events file; stderr is separate `.stderr.log`, never parsed as
+  protocol. Closing stdin requests orderly shutdown; timeout path sends
+  `abort`, closes stdin, then terminates/force-cleans.
+- **`--mode json` legacy**: stdout is strict JSONL; worker streams from the
+  redirected file and reads final assistant text from the last assistant
+  `message_end`; checks `stopReason` and `agent_settled.aborted`.
 - **Sanitize nested `PI_*` env**; pass provider/model explicitly.
-- **`--no-approve --no-context-files --no-session`** prevent project trust prompt
-  and parent context leakage; `--offline` disables version/network catalog calls
-  but model API calls still work.
-- **Timeout/budgets**: worker kills the pi process tree on hard timeout or
-  token/wall soft budget; coordinator enforces hard timeout on the worker
-  process group. Never put pi in a separate session from its worker.
+- **`--no-approve --no-context-files`** prevent project trust prompt and parent
+  context leakage; legacy additionally uses `--no-session`, RPC uses fixed
+  `--session-dir`/`--session-id` (persistent per challenge, same cwd required
+  for pi to resume the existing session file). `--offline` disables
+  version/network catalog calls but model API calls still work.
+- **Timeout/budgets**: worker triggers graceful wrapup first (RPC) and falls
+  back to killing the pi process tree; coordinator enforces hard timeout /
+  stall wrapup deadline on the worker process group. Never put pi in a separate
+  session from its worker.
+- **Real smoke result (temporary dir, not live state)**: docker `-i` + real
+  `pi --mode rpc` inside `ciscn/crypto-ml-forensics` completed `ls` + notes +
+  structured JSON in ~13s; `get_state` handshake succeeded, events/logs/result
+  written, session file created under `state/sessions/<slug>/`, container
+  removed (`docker ps` clean); a second RPC `get_state` with same
+  cwd/session-dir/session-id reported the same sessionFile and
+  `messageCount=9` (session resume verified without another model call).
+  Latest request `usage.totalTokens` was 4923 (cumulative sum across turns
+  17404, dominated by cacheRead), confirming context vs cumulative semantics.
 - **Consultant model** is intentionally not hardcoded; `consult.py ask` exits 2
   until `[consult].model` is configured.
 - **Verifier trust boundary**: worker-written verification is reset/ignored;
@@ -1042,12 +1200,22 @@ Key conclusions:
 - Supervisor cursor persistence is at-least-once across a crash mid-wake: a
   crash before cursor save may re-read the same event, though RPC crashes mid-
   turn are retried once using the persisted session.
-- Control-plane placeholders this round: `ctl steer` only queues instructions
-  (`delivered=false`) until worker RPC exists; `ctl parallel` records requests
+- `ctl steer` is consumed by running RPC workers and acked via
+  `state/control/steer/<slug>.ack.json` + status fields; when a legacy
+  (`rpc_enabled=false`) or non-running worker is present entries stay pending
+  (not dropped). `ctl parallel` remains a placeholder: it records requests
   (`supported=false, applied=false`) and does NOT run concurrent same-challenge
   attempts; `max_parallel_attempts` is accepted in policy but reserved for that
   next phase. Remote/local parallel attempts share the single target instance
   and remote/local requests require `--allow-shared-target` acknowledgement.
+- RPC session resume relies on pi resolving `--session-id` in the current
+  working directory: worker always runs with `cwd=challenges/<cat>/<name>`.
+  Real pi session filenames include a timestamp prefix (`<ts>_<id>.jsonl`);
+  use handshake `sessionFile` or `status.pi_session_file` rather than assuming
+  a filename. Sessions are intentionally preserved after solved/abandon; remove
+  `state/sessions/<slug>/` manually for a fresh session. RPC handshake failure
+  is classified `rpc_infra` (no silent fallback to legacy JSON; flip
+  `rpc_enabled=false` manually to use the legacy path).
 - Local benchmark targets (`ctl target start/stop/status`) are offline simulation
   helpers only; production dynamic challenges use platform-issued remote targets
   granted via `ctl target-grant` (one target instance per challenge, 2 slots).
@@ -1064,9 +1232,9 @@ Key conclusions:
    `pending_flag_submission` items and writing `flag-result`.
 3. Auto-dispatch pending consult requests with rate limits and inject answers
    into `notes.md`.
-4. Worker RPC phase: consume `state/control/steer/<slug>.jsonl` with delivered/
-   applied acknowledgements; implement `max_parallel_attempts` same-challenge
+4. Remaining RPC/scheduling work: `max_parallel_attempts` same-challenge
    parallel attempts with shared-target coordination and isolated workspaces
-   (remote/local attempts share ONE platform target instance).
+   (remote/local attempts share ONE platform target instance); richer
+   dashboard visualization of phase/steer/wrapup timelines.
 5. Stronger scheduling/reporting metrics (per-category quotas, token/cost
    timeline, post-competition export).

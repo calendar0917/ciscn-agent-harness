@@ -34,6 +34,10 @@ from common import (
     atomic_write_json,
     challenge_dir,
     classify_failure,
+    clear_wrapup_request,
+    write_wrapup_request,
+    kill_orphan_worker_rpc_children,
+    INFRA_FAILURE_TYPES,
     cleanup_agent_dir_path,
     cleanup_orphan_sandboxes,
     cleanup_sandbox,
@@ -250,7 +254,7 @@ class Coordinator:
             infra = 0
         from_attempts = max(0, int(st.get("attempts") or 0) - infra)
         from_history = sum(
-            1 for e in entries if str(e.get("failure_type") or "") != "sandbox_infra"
+            1 for e in entries if str(e.get("failure_type") or "") not in INFRA_FAILURE_TYPES
         )
         return max(from_history, from_attempts)
 
@@ -264,7 +268,7 @@ class Coordinator:
         except (TypeError, ValueError):
             counted = 0
         from_history = sum(
-            1 for e in entries if str(e.get("failure_type") or "") == "sandbox_infra"
+            1 for e in entries if str(e.get("failure_type") or "") in INFRA_FAILURE_TYPES
         )
         return max(from_history, counted)
 
@@ -328,7 +332,7 @@ class Coordinator:
         last_failure = self._last_attempt_failure_type(st)
         infra_failures = self._infra_failure_count(st)
         if normal_failed < max_att:
-            if last_failure == "sandbox_infra" and infra_failures > self.max_infra_retries():
+            if last_failure in INFRA_FAILURE_TYPES and infra_failures > self.max_infra_retries():
                 return False, "max_infra_retries"
             return True, "consult_retry" if st.get("retry_source") == "consult" else "auto_retry"
         if int(st.get("consult_extra_attempts_left") or 0) > 0:
@@ -357,8 +361,8 @@ class Coordinator:
             return "Previous attempt stalled: wrap every script with timeout, never wait on stdin, update notes between tool calls."
         if ft in ("budget", "wall_timeout"):
             return "Previous attempt hit budget: persist intermediate results to notes/exp earlier and avoid repeated exploration."
-        if ft == "sandbox_infra":
-            return "Previous attempt failed due to sandbox infrastructure; retry in a fresh sandbox from saved artifacts."
+        if ft in ("sandbox_infra", "rpc_infra"):
+            return "Previous attempt failed due to sandbox/RPC infrastructure; retry in a fresh sandbox/session from saved artifacts."
         if ft == "worker_reported_stuck":
             return "Previous attempt reported stuck; follow next_steps but choose a genuinely new direction."
         if ft in ("pi_error", "no_result"):
@@ -607,7 +611,7 @@ class Coordinator:
             }
             upsert_attempt_history(st, entry)
             hist = self._history_entries(st)
-            st["infra_failures"] = sum(1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra")
+            st["infra_failures"] = sum(1 for e in hist if str(e.get("failure_type") or "") in INFRA_FAILURE_TYPES)
             st["next_strategy"] = self._next_strategy_text(st)
 
         try:
@@ -1218,6 +1222,8 @@ class Coordinator:
         cleanup_sandbox(self.cfg, cid)
         self.cleanup_agent_dir_for_status(cid)
         self._cleanup_proc_agent_dirs(cid)
+        kill_orphan_worker_rpc_children(self.cfg, cid)
+        clear_wrapup_request(self.cfg, cid)
         self.release_container(cid)
         st_before = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
         attempt_no = max(1, int(st_before.get("attempts") or 1))
@@ -1301,7 +1307,7 @@ class Coordinator:
             upsert_attempt_history(st, entry)
             hist = self._history_entries(st)
             st["infra_failures"] = sum(
-                1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra"
+                1 for e in hist if str(e.get("failure_type") or "") in INFRA_FAILURE_TYPES
             )
             st["auto_retry_scheduled"] = False
             st["next_retry_at"] = None
@@ -1774,7 +1780,7 @@ class Coordinator:
             upsert_attempt_history(st, entry)
             hist = self._history_entries(st)
             st["infra_failures"] = sum(
-                1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra"
+                1 for e in hist if str(e.get("failure_type") or "") in INFRA_FAILURE_TYPES
             )
 
             if st.get("status") in ("stuck", "partial"):
@@ -1812,6 +1818,7 @@ class Coordinator:
             outcome["last_error"] = st.get("last_error")
 
         cleanup_sandbox(self.cfg, cid)
+        clear_wrapup_request(self.cfg, cid)
         try:
             updated = update_status(self.cfg, cid, mut)
         except FileNotFoundError:
@@ -2049,6 +2056,7 @@ class Coordinator:
         cmd = [sys.executable, str(WORKER_SCRIPT), "--challenge", cid]
         if self.config_path:
             cmd += ["--config", str(self.config_path)]
+        clear_wrapup_request(self.cfg, cid)
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -2071,6 +2079,14 @@ class Coordinator:
             attempt_no = st["attempts"]
             st["started_at"] = now_iso()
             st["dispatched_at"] = now_iso()
+            st["phase"] = "starting"
+            st["phase_since"] = st["dispatched_at"]
+            st["last_event_at"] = st["dispatched_at"]
+            st["heartbeat_at"] = st["dispatched_at"]
+            st["last_token_at"] = None
+            st["last_tool"] = None
+            st["wrapup"] = None
+            st["wrapup_reason"] = None
             st["finished_at"] = None
             st["container"] = None
             st["auto_retry_scheduled"] = False
@@ -2178,6 +2194,8 @@ class Coordinator:
         cleanup_sandbox(self.cfg, cid)
         self.cleanup_agent_dir_for_status(cid, st_before)
         self._cleanup_proc_agent_dirs(cid)
+        kill_orphan_worker_rpc_children(self.cfg, cid)
+        clear_wrapup_request(self.cfg, cid)
         attempt_before = int(st_before.get("attempts") or 0)
         result_path, result_data = self.write_kill_result(
             cid,
@@ -2207,6 +2225,78 @@ class Coordinator:
             kill=bool((self.cfg.get("scheduling") or {}).get("kill_on_stall", True)),
         )
 
+    def _worker_wrapup_settings(self) -> tuple[bool, float]:
+        worker_cfg = self.cfg.get("worker") or {}
+        raw = worker_cfg.get("rpc_enabled", True)
+        if isinstance(raw, str):
+            rpc = raw.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            rpc = bool(raw)
+        wrap = bool(worker_cfg.get("wrapup_enabled", True))
+        try:
+            grace = max(0.0, float(worker_cfg.get("wrapup_grace_sec", 90) or 0))
+        except (TypeError, ValueError):
+            grace = 90.0
+        return (rpc and wrap and grace > 0), grace
+
+    def _request_graceful_wrapup(
+        self, cid: str, child: dict[str, Any], reason: str, *, trigger: str
+    ) -> bool:
+        """Ask the RPC worker to wrap up gracefully instead of force-killing it."""
+        graceful, grace = self._worker_wrapup_settings()
+        if not graceful or child.get("wrapup_requested"):
+            return False
+        now_mono = time.monotonic()
+        st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        deadline = now_mono + grace + 2.0
+        phase = str(st.get("phase") or "")
+        if phase == "wrapping_up":
+            w = st.get("wrapup") if isinstance(st.get("wrapup"), dict) else {}
+            wd_epoch = parse_iso(w.get("deadline"))
+            if wd_epoch is not None:
+                deadline = now_mono + max(0.2, wd_epoch - now_ts())
+            child["wrapup_requested"] = reason
+            child["wrapup_trigger"] = trigger
+            child["wrapup_kill_reason"] = reason
+            child["wrapup_deadline"] = deadline
+            log_event(
+                self.cfg,
+                "worker_wrapup_observed",
+                challenge_id=cid,
+                trigger=trigger,
+                reason=reason,
+                grace_sec=grace,
+            )
+            return True
+        try:
+            write_wrapup_request(self.cfg, cid, reason, trigger=trigger)
+        except Exception:
+            return False
+        child["wrapup_requested"] = reason
+        child["wrapup_trigger"] = trigger
+        child["wrapup_kill_reason"] = reason
+        child["wrapup_deadline"] = deadline
+        try:
+            append_activity(
+                self.cfg,
+                cid,
+                "worker",
+                f"graceful wrapup requested by coordinator: {reason[:160]}",
+                update=False,
+            )
+        except Exception:
+            pass
+        log_event(
+            self.cfg,
+            "worker_wrapup_requested",
+            challenge_id=cid,
+            trigger=trigger,
+            reason=reason,
+            grace_sec=grace,
+            deadline_in_sec=round(grace + 2.0, 2),
+        )
+        return True
+
     def _check_stall(self, cid: str, st: dict[str, Any], child: dict[str, Any], now: float) -> str | None:
         worker_cfg = self.cfg.get("worker") or {}
         stall_sec = float(worker_cfg.get("stall_sec") or 0)
@@ -2217,6 +2307,9 @@ class Coordinator:
         except (TypeError, ValueError):
             inflight_max = 300.0
         cdir = challenge_dir(self.cfg, cid)
+        phase = str(st.get("phase") or "").strip()
+        if phase in ("wrapping_up", "finished"):
+            return None
         raw_started = child.get("started_epoch") or parse_iso(st.get("started_at")) or now
         try:
             # Activity timestamps are second-resolution ISO strings; truncate the
@@ -2247,7 +2340,41 @@ class Coordinator:
         notes_epoch = max(notes_epoch, float(started_epoch))
         activity_age = now - activity_epoch
         notes_age = now - notes_epoch
-        # Activity OR notes update keeps the worker alive; only kill when both are stale.
+        phase_since_epoch = parse_iso(st.get("phase_since")) or 0.0
+        last_token_epoch = parse_iso(st.get("last_token_at")) or 0.0
+
+        # Phase-aware stall semantics (RPC workers):
+        #  - streaming_model with fresh token deltas is never stalled;
+        #  - tool_running is bounded by inflight_tool_max_sec;
+        #  - idle/waiting_model with no progress beyond stall_sec is stalled
+        #    (coordinator then requests graceful wrapup first).
+        if phase == "streaming_model":
+            if last_token_epoch > 0 and now - last_token_epoch <= stall_sec:
+                return None
+            if phase_since_epoch > 0 and now - phase_since_epoch <= stall_sec:
+                return None
+        elif phase in ("idle", "waiting_model"):
+            progress_epoch = max(activity_epoch, notes_epoch, phase_since_epoch)
+            age = now - progress_epoch
+            if age > stall_sec:
+                return (
+                    f"phase={phase} no progress for {int(age)}s (> {stall_sec:g}s); "
+                    f"no activity for {int(activity_age)}s; "
+                    f"notes.md not updated for {int(notes_age)}s"
+                )
+            return None
+        elif phase == "tool_running" and not info.get("in_flight"):
+            tool_epoch = phase_since_epoch or activity_epoch
+            age = now - tool_epoch
+            if inflight_max > 0 and age > inflight_max:
+                return (
+                    f"phase=tool_running for {int(age)}s "
+                    f"(> inflight_tool_max_sec={inflight_max:g}s)"
+                )
+            return None
+
+        # Legacy fallback: activity OR notes update keeps the worker alive;
+        # only stall when both are stale.
         if activity_age > stall_sec and notes_age > stall_sec:
             return (
                 f"no activity for {int(activity_age)}s (> {stall_sec:g}s); "
@@ -2261,6 +2388,7 @@ class Coordinator:
             grace = float(worker_cfg.get("coordinator_grace_sec", 45) or 0)
         except (TypeError, ValueError):
             grace = 45.0
+        graceful_wrapup, wrapup_grace = self._worker_wrapup_settings()
         kill_on_stall = bool((self.cfg.get("scheduling") or {}).get("kill_on_stall", True))
         for cid, child in list(self.children.items()):
             proc = child["proc"]
@@ -2277,8 +2405,30 @@ class Coordinator:
                 timeout = float(limits["timeout_sec"])
                 hard_limit = timeout + grace if timeout > 0 else 0.0
                 if hard_limit > 0 and elapsed > hard_limit:
-                    self._kill_worker(cid, f"worker hard timeout after {int(elapsed)}s")
-                    rc = proc.poll()
+                    hard_reason = f"worker hard timeout after {int(elapsed)}s"
+                    if graceful_wrapup:
+                        if not child.get("wrapup_requested"):
+                            self._request_graceful_wrapup(
+                                cid, child, hard_reason, trigger="hard_timeout"
+                            )
+                        if (
+                            child.get("wrapup_requested")
+                            and now_mono >= float(child.get("wrapup_deadline") or 0)
+                        ):
+                            log_event(
+                                self.cfg,
+                                "worker_wrapup_timeout",
+                                challenge_id=cid,
+                                reason=hard_reason,
+                                phase=(st or {}).get("phase"),
+                            )
+                            self._kill_worker(
+                                cid, child.get("wrapup_kill_reason") or hard_reason
+                            )
+                            rc = proc.poll()
+                    else:
+                        self._kill_worker(cid, hard_reason)
+                        rc = proc.poll()
                 else:
                     if st and st.get("status") not in ("abandoned", "waiting_target"):
                         stall_reason = self._check_stall(cid, st, child, now_ts())
@@ -2287,12 +2437,61 @@ class Coordinator:
                                 self._notify_stall(cid, stall_reason)
                                 child["stall_logged"] = True
                             if kill_on_stall:
-                                self._kill_worker(cid, f"worker stalled: {stall_reason}")
-                                rc = proc.poll()
+                                if graceful_wrapup:
+                                    if not child.get("wrapup_requested"):
+                                        self._request_graceful_wrapup(
+                                            cid,
+                                            child,
+                                            f"worker stalled: {stall_reason}",
+                                            trigger="stall",
+                                        )
+                                    if (
+                                        child.get("wrapup_requested")
+                                        and now_mono
+                                        >= float(child.get("wrapup_deadline") or 0)
+                                    ):
+                                        log_event(
+                                            self.cfg,
+                                            "worker_wrapup_timeout",
+                                            challenge_id=cid,
+                                            reason=f"worker stalled: {stall_reason}",
+                                            phase=(st or {}).get("phase"),
+                                        )
+                                        self._kill_worker(
+                                            cid,
+                                            child.get("wrapup_kill_reason")
+                                            or f"worker stalled: {stall_reason}",
+                                        )
+                                        rc = proc.poll()
+                                else:
+                                    self._kill_worker(
+                                        cid, f"worker stalled: {stall_reason}"
+                                    )
+                                    rc = proc.poll()
                             else:
                                 child["stall_detected"] = stall_reason
                         elif child.get("stall_logged") and not kill_on_stall:
                             child["stall_logged"] = False
+                    # A graceful wrapup requested earlier may continue while phase
+                    # is wrapping_up (so _check_stall returns None); enforce deadline.
+                    if (
+                        rc is None
+                        and child.get("wrapup_requested")
+                        and now_mono >= float(child.get("wrapup_deadline") or 0)
+                    ):
+                        kill_reason = str(
+                            child.get("wrapup_kill_reason")
+                            or "worker wrapup grace expired"
+                        )
+                        log_event(
+                            self.cfg,
+                            "worker_wrapup_timeout",
+                            challenge_id=cid,
+                            reason=kill_reason,
+                            phase=(st or {}).get("phase"),
+                        )
+                        self._kill_worker(cid, kill_reason)
+                        rc = proc.poll()
                 if rc is None:
                     continue
             hard_timeout = bool(child.get("hard_timeout"))

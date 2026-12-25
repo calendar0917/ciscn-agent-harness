@@ -31,6 +31,8 @@ from common import (
     ensure_runtime_dirs,
     get_interaction,
     get_subquestions,
+    clear_wrapup_request,
+    kill_orphan_worker_rpc_children,
     iter_challenge_status_paths,
     load_config,
     log_event,
@@ -373,6 +375,8 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     previous = st.get("status")
     cleanup_sandbox(cfg, cid, force=True)
     coord.cleanup_agent_dir_for_status(cid, st)
+    kill_orphan_worker_rpc_children(cfg, cid)
+    clear_wrapup_request(cfg, cid)
     attempt_no = int(st.get("attempts") or 0)
     result_path, _result_data = coord.write_kill_result(
         cid,
@@ -388,6 +392,9 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["finished_at"] = now_iso()
         s["worker_pid"] = None
         s["container"] = None
+        s["phase"] = "finished"
+        s["phase_since"] = now_iso()
+        s["heartbeat_at"] = now_iso()
         s["auto_retry_scheduled"] = False
         s["next_retry_at"] = None
         s["last_result_file"] = str(result_path)
@@ -481,6 +488,7 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         updated = update_status(cfg, cid, mut)
     except FileNotFoundError:
         return _error("requeue", f"unknown challenge: {cid}")
+    clear_wrapup_request(cfg, cid)
     append_activity(
         cfg,
         cid,
@@ -553,6 +561,8 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     reason = args.reason or "abandoned by operator"
     cleanup_sandbox(cfg, cid, force=True)
     coord.cleanup_agent_dir_for_status(cid, st)
+    kill_orphan_worker_rpc_children(cfg, cid)
+    clear_wrapup_request(cfg, cid)
     result_path, _result_data = coord.write_kill_result(cid, reason, returncode=None)
 
     def mut(s: dict[str, Any]) -> None:
@@ -562,6 +572,9 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["finished_at"] = now_iso()
         s["worker_pid"] = None
         s["container"] = None
+        s["phase"] = "finished"
+        s["phase_since"] = now_iso()
+        s["heartbeat_at"] = now_iso()
         s["auto_retry_scheduled"] = False
         s["next_retry_at"] = None
         s["retry_source"] = None
