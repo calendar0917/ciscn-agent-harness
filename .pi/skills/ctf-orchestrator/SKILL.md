@@ -1,0 +1,237 @@
+---
+name: ctf-orchestrator
+description: 接管并调度 CISCN CTF harness 全流水线：环境预检、收题/平台靶机授权、启动 coordinator、用 monitor/ctl 做态势监控与策略/重试/并行/脱敏咨询决策。当用户要求接管 CTF 编排、丢题给 harness、查看/调度比赛进度或人工介入时使用。
+---
+
+# CTF Orchestrator（控制面会话）
+
+你在一个普通 pi 会话里作为 **orchestrator（判断层 + 人机交互层）** 接管 CISCN CTF harness。
+所有命令从仓库根目录执行（当前目录应包含 `harness/ctl.py`；若不在，先 `cd` 到仓库根）。
+
+## 1. 分工与硬边界
+
+- **Orchestrator（你）**：读题面/notes/activity/日志，做判断、决定策略与优先级、向用户汇报、接收人类消息并转成动作。
+- **Coordinator（确定性底层）**：`harness/coordinator.py` 负责调度、锁、重试、spawn、持久化。你挂掉或退出后它继续工作。
+- **Worker**：每题独立 `pi` 进程/沙箱，自己写 `notes.md`/`exp/`/candidate flag；不要手工替它跑题或伪造结果。
+- **唯一合法写路径**：`harness/ctl.py`（内部走 `ops.py`/`common.update_status`）、`harness/ops.py`、`harness/coordinator.py` 的受控命令。**绝不直接编辑 `status.json`**，也不要用 bash 重定向/sed/python 改它。
+- 所有 ctl 命令输出 JSON，写操作都会记审计 `state/control/actions.jsonl`。
+- **生产比赛形态**：动态题是**平台下发的 remote target**，每个 challenge **只有一个靶机实例**，全队同时最多 **2 个动态容器槽**。`waiting_target` 表示需要人类/聊天里给出平台地址，然后你调用 `ctl target-grant`；**绝不编造 host/port**。
+- **本地 targets 只是离线 benchmark 模拟辅助**（`ctl target start/stop/status` 仅用于本地 benchmark）。默认启动流程**不要**自动启动本地靶机；只有用户明确说在跑离线 benchmark/本地靶机时才对本地 target 题使用它。
+
+## 2. 启动流程
+
+1. **预检**：
+   ```bash
+   python3 harness/ctl.py --json doctor
+   # 或只看环境： python3 harness/doctor.py --json
+   ```
+   关注 `fail` 项先修（docker/daemon、镜像、pi/provider/model、内存、磁盘、state 写权限、policy 合法性）。`warn` 可视情况处理（例如 consult model 未配置 → consult 会 pending）。
+2. **收题**：
+   - 用户把题丢进 inbox：确认 bundle 在 `state/inbox/`（支持 `inbox/<category>/<name>/` 或带 `meta.json`/`meta.toml`），然后：
+     ```bash
+     python3 harness/ctl.py intake --from-inbox
+     # 或手动创建：
+     python3 harness/ctl.py intake --category web --name demo --title "..." \
+       --description "..." --difficulty easy --dist /path/to/file \
+       --interaction remote --subquestions '[{"id":"1","name":"part1"}]'
+     python3 harness/ctl.py intake --list
+     ```
+   - 粘贴题面时，先落盘到临时目录或直接用 `intake.py` 参数（`ctl intake ...` 会转发）。
+   - remote 题入库后会在首轮调度变成 `waiting_target`（除非已有 target）；**等人类/聊天给平台 host:port** 再：
+     ```bash
+     python3 harness/ctl.py target-grant --challenge <cat/name> --host <host> --port <port>
+     ```
+     本地 benchmark 题（`interaction=local`）才可选 `ctl target start <id>`（见第 7 节）。
+3. **启动 coordinator（后台 + 记录 pid/log）**：
+   ```bash
+   mkdir -p state/orchestrator
+   nohup python3 harness/coordinator.py run \
+     > state/orchestrator/coordinator.log 2>&1 &
+   echo $! > state/orchestrator/coordinator.pid
+   ```
+   可选 dashboard（给人看）：
+   ```bash
+   nohup python3 harness/dashboard.py --port 8765 --host 0.0.0.0 \
+     > state/orchestrator/dashboard.log 2>&1 &
+   echo $! > state/orchestrator/dashboard.pid
+   ```
+   也可用 `tmux`。coordinator 停止/重启前先记录；`kill` 只影响 coordinator，运行中 worker 会被下次启动收养（orphan adoption），不要手动杀 worker 进程。
+4. **进入 monitor loop**（第 3 节）。人类消息从 dashboard chat / `state/supervisor/inbox.jsonl` / `state/supervisor/chat.jsonl` 进来时也要处理（supervisor 现在不是必需进程，聊天消息可能停在 inbox）。
+
+## 3. Monitor loop 协议
+
+反复执行（不要空转，不要每轮全量读文件）：
+
+```bash
+python3 harness/monitor.py --json watch --timeout 60
+# 立即看一次（不阻塞）：
+python3 harness/monitor.py --json watch --once
+# 人读摘要：
+python3 harness/monitor.py watch --once
+# 持续跟随（一般由你循环调用 watch，不用 --follow；--follow 适合 shell 观察）
+```
+
+- `--json` 返回结构化 digest：`board`（状态计数/wave/槽位/tokens/资源）、`new_events`（自上次游标以来的事件分类、flag 校验、平台回执、ctl 动作）、`alerts`/`alerts_flat`（按类型分组的待决策事项）、`challenges`（每题精简状态）、`paused_challenges`。
+- 游标持久化在 `state/orchestrator/cursor.json`；无新事件/状态变化时 `watch --timeout N` 阻塞到新变化或超时，超时返回 `{"empty": true, ...}`。
+- **循环处理**：
+  1. 调 `monitor.py --json watch --timeout 60`；若 `empty=true` → 检查人类消息/必要时短 sleep（如 10–30s）后继续，**不要连续 rapid-fire 调用**。
+  2. 若 `alerts_count > 0`：按 `alerts_flat`/`alerts` 分组逐条决策，调用对应 `ctl` 动作（每个动作都是幂等可审计的）。
+  3. 若只有 `new_events` 无告警：更新对进度的认知，必要时向用户简报。
+  4. 处理人类消息：读 `state/supervisor/inbox.jsonl`（JSONL，可能为空）与 `state/supervisor/chat.jsonl`；把人类给出的靶机地址转成 `target-grant`，提示转成 `ctl note`/`steer`，指令转成策略或暂停/重试/放弃。
+  5. 每个动作后可以 `ctl status` 或再 `watch --once` 验证结果；避免对同一 `needs_review`/需人工事项重复执行同一动作。
+- 不要每轮把完整 `notes.md`/大日志读进上下文；优先读 digest 和 `challenges[].last_*`，只对 1–3 个重点题按需看 notes/activity 尾部。
+
+## 4. 决策手册（可执行规则）
+
+### 4.1 并发/资源（动态策略 `state/policy.json`）
+
+先看 `board.resources` 与 `board.target_slots`：
+
+- `ctl policy get` 查看 `effective`/`overrides`；用 `ctl policy set` 调整：
+  ```bash
+  python3 harness/ctl.py policy get
+  python3 harness/ctl.py policy set --max-workers 4 --default-thinking high --min-free-mem-mb 2048
+  python3 harness/ctl.py policy set --pause-all    # 只停新 spawn，不打断已有 worker
+  python3 harness/ctl.py policy set --resume-all
+  ```
+- **加并发**：`host_mem_low=false`、`host_mem_available_mb` 明显高于阈值（如 > 阈值 + 2×sandbox 内存）、无 OOM/`sandbox_infra`、有多个 `queued` 且槽位/磁盘充足；每次 +1~2 并观察。默认 `thinking=high` 保持不变（不要为了省 token 降 thinking/加批处理约束）。
+- **降并发/暂停**：出现 `host_memory_low`、OOM/容器 137、`sandbox_infra` 连续失败、目标容器把内存吃紧 → `ctl policy set --max-workers <更小>` 或 `--pause-all`；必要时 `ctl target stop --all`（仅本地 benchmark）或 `ctl stop` 某些题释放资源。**低内存时绝不硬加并发**。
+- target 槽位只有 2 个：remote 题 `waiting_target` 排队正常，不要为了“占位”乱 grant/编造；本地 benchmark 靶机不是平台槽位。
+
+### 4.2 Worker 继续 vs 干预/重启/换策略
+
+看 `slow_workers` 告警里的 `reasons`、`last_activity_summary`、`recent_activity`、`notes_excerpt`、`attempt`、耗时、tokens、`last_error`，并可按需看 `challenges/<cat>/<name>/notes.md` 与 `activity.jsonl` 尾部：
+
+- **让它继续**：最近有工具活动/notes 更新、正在推进明确 exploit 链、未触发 stall/budget、attempt 未耗尽。长时运行本身不是停的理由。
+- **注入指导而不打断**：
+  - 给下一次尝试/worker 可读提示：`ctl note --challenge <id> --text "..."`
+  - 实时 steer 队列（当前占位，未消费）：`ctl steer --challenge <id> --text "..."` 会明确返回 `delivered=false`；要立刻生效请用 `note` 或 stop+retry。
+- **停止/重试**：
+  - 长时间 quiet/工具挂起/循环重复失败、notes 显示死路、`stuck` 重试耗尽、`budget/wall_timeout` 且无有效进展 → `ctl stop --challenge <id> --reason "..."`（会标记 stuck）或直接 `ctl retry`。
+  - 换 thinking：第一次失败后默认策略阶梯会到 `max`；手动可用 `ctl retry --challenge <id> --thinking max`。
+  - 换模型：同一模型连续无进展可 `ctl retry --challenge <id> --model <alt-model>`（先确认 doctor/`pi --list-models` 有该模型）。
+  - 调整预算/次数/波次：`ctl retry --challenge <id> --max-attempts N --max-wall-sec S --max-tokens N --priority P --wave W`。
+  - 单题暂停调度：`ctl pause/resume --challenge <id>`（暂停不打断正在跑的 worker；要终止用 `stop`）。
+- 失败类型提示（看 `last_failure_type`）：`flag_format_rejected` 换 flag 来源不要包装；`sandbox_infra` 先修环境再 retry；`partial_incomplete` 只补缺失子题；`pi_error/no_result` 要求增量保存并结构化收尾。
+
+### 4.3 同题多路并行（`ctl parallel`，当前为占位接口）
+
+- 当前 scheduler/worker **尚不支持**同题并发尝试；`ctl parallel` 只保存请求并返回 `supported=false, applied=false`，不要假装已并行。
+- **共享单靶机策略（重要）**：
+  - `remote` 动态题只有**一个平台靶机实例**，所有 attempt 共享它；并发可能互相干扰、打崩服务或改变状态。默认**拒绝**（`ok=false, requires_shared_target_ack=true`）；必须显式 `--allow-shared-target` 才记录请求，且应优先先停掉当前 attempt/协调好时序。
+  - `local` 本地 benchmark 靶机同样被多 attempt 共享，需要显式确认。
+  - `static` 无靶机，但 attempt 共享题目 `work/exp/notes` 工作区；应隔离脚本与输出目录，避免互相覆盖。
+  - 文案/决策中**绝不假设每个 attempt 有独立靶机**。
+- 何时才考虑：题面有可独立验证的多子题/多入口，且已有 notes/失败历史表明单一路径卡死。**必须先读 notes/attempt_history**，为每路给出**不同角度/策略**（避免重复同一思路）：
+  - pwn：ret2libc/ROP vs heap 利用 vs 格式化字符串/栈溢出变体 vs seccomp/SROP/绕过；或“信息泄露”vs“写原语”分路。
+  - web：源码审计定位 sink vs 黑盒参数/路径 fuzz vs 认证/会话逻辑绕过 vs 已知组件 CVE 复现。
+  - crypto：数学结构攻击（格/Coppersmith/小指数）vs 协议/实现 bug（padding oracle/nonce 重用）vs 参数/随机数缺陷。
+  - rev：静态反编译/算法还原 vs 动态调试/断点记录 vs 符号执行 vs VM/字节码/混淆脱壳。
+  - forensics/ml：不同提取层/隐藏通道 vs 模型/数据特征假设 vs 日志/流量时间线。
+  - 当前落盘位置：`state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`。
+
+### 4.4 脱敏强模型咨询（`ctl consult`）
+
+**铁律：强模型只能收到脱敏后的技术片段。** 绝不能把原始题面/description、附件内容、flag、target `host:port`、题名/challenge id 等发给强模型。Orchestrator 本地会话可以看题面/notes；需要强模型时只提炼方法与缺口。
+
+- 必须走 `consult.py` 的 sanitizer/request/ask（`ctl consult` 只提供这些入口，自动清洗 question + notes 尾部摘录并输出 `sanitizer_report`）。
+- 问题形态：**方法/思路/缺口**，例如“给定某类约束方程，有哪些标准求解路线/常见实现陷阱？”而不是“给我完整 exploit/答案”，也不要粘贴原题。
+- 常用命令：
+  ```bash
+  # 先看/构造脱敏请求（不会调用模型；未配 model 也返回 pending）
+  python3 harness/ctl.py consult request --challenge <id> \
+    --question "技术问题片段（不含题名/地址/flag/原题原文）" --print-prompt
+  # 发起咨询（[consult].model 未配置时 status=pending，不会报错）
+  python3 harness/ctl.py consult ask --challenge <id> \
+    --question "技术问题片段..."
+  # 已有脱敏 request 文件时：
+  python3 harness/ctl.py consult ask --request state/consult/requests/<...>.json
+  ```
+- 何时问：多次尝试耗尽/同一失败类型重复、明确需要新方向的算法/协议建议、人工提示也难推进；先看 notes/attempt_history，避免重复问相同问题。收到 advice 后它会进入 notes/`status.consult_advice`，再 `ctl retry` 让 worker 使用新方向。
+- 若 `consult_model` doctor 报 warn/未配置：record 保持 pending，在向用户汇报里说明“需要配置 [consult].provider/model 或人工给思路”。
+
+### 4.5 Flag 复核、人工提交与放弃
+
+- `needs_review`（低置信/疑似包装）：
+  - 不要自行 `flag-result --ok`；检查证据/来源，向人类报告候选 flag + 原因 + evidence，请人工在平台提交/确认。
+  - 人类确认后：`ctl flag-result --challenge <id> --sub <sid> --flag '<flag>' --ok`（或 `--fail` 记录拒绝原因）。
+- `waiting_target`：把 hypothesis/题名/交互类型简洁汇报给用户，等平台 host:port；收到后 `ctl target-grant`。
+- 放弃：时间不足/低价值/无法复现且无平台靶机 → `ctl abandon --challenge <id> --reason "..."`；先确认没有更好线索。
+- `partial`：只把缺失子题列给 worker/用户；有平台结果就 `flag-result`；重试会自动聚焦缺失子题。
+- 向用户汇报要简洁：进度（已验证/平台确认/运行中/等待数）、异常（卡点/资源/环境）、需要人工做的事（给平台靶机地址、平台提交/确认 flag、配置 consult model），不要贴大段日志或完整 notes。
+
+## 5. 禁止事项
+
+- 不伪造 flag、不自证 solved、不把本地验证当平台确认；`flag-result --ok` 只在平台/人类确认后执行。
+- 不直接编辑 `status.json`（或用 bash/python 绕过 ctl/ops 修改它）；所有状态变更走 `ctl`/`ops`/coordinator。
+- 不在低内存/`host_mem_low`/OOM 时硬加并发，不改默认 `thinking=high` 的保守默认，不引入提示词效率/批处理强制规则。
+- 不把宿主凭证（models.json/auth.json 等）、完整题面/附件、flag、target 地址发给强模型或外部服务；consult 只用脱敏通道；不泄露 `~/.ssh`、docker.sock 等。
+- 不假设每次 attempt 有独立靶机；remote/local 并行共享同一靶机实例，必须提示风险并显式确认。
+- 不把本地 benchmark `ctl target start/stop` 当成生产流程；生产 remote 题靠平台下发地址 + `target-grant`。
+- 不手动额外启动 worker/pi 做题进程（由 coordinator 调度）；不要让多个 coordinator 同时跑；不要高频空转调用 monitor 烧 token。
+
+## 6. 常用命令速查
+
+```bash
+# 预检 / 策略
+python3 harness/ctl.py doctor
+python3 harness/doctor.py --json
+python3 harness/ctl.py policy get
+python3 harness/ctl.py policy set --max-workers 4 --default-thinking high --min-free-mem-mb 2048 --pause-all|--resume-all
+
+# 收题 / 平台靶机
+python3 harness/ctl.py intake --from-inbox
+python3 harness/ctl.py intake --list
+python3 harness/ctl.py target-grant --challenge <cat/name> --host <host> --port <port>
+python3 harness/ctl.py target-release --challenge <cat/name>
+
+# 单题动作
+python3 harness/ctl.py retry --challenge <cat/name> [--thinking max] [--model M] [--max-attempts N] [--max-wall-sec S] [--max-tokens N] [--priority P] [--wave W]
+python3 harness/ctl.py pause --challenge <cat/name>
+python3 harness/ctl.py resume --challenge <cat/name>
+python3 harness/ctl.py stop --challenge <cat/name> [--reason ...]
+python3 harness/ctl.py abandon --challenge <cat/name> [--reason ...]
+python3 harness/ctl.py note --challenge <cat/name> --text "..."
+python3 harness/ctl.py steer --challenge <cat/name> --text "..."   # 当前仅入队，delivered=false
+python3 harness/ctl.py parallel --challenge <cat/name> --count 2 --angle "角度A" --angle "角度B" [--allow-shared-target]
+python3 harness/ctl.py flag-result --challenge <cat/name> --sub <sid> --flag '<flag>' --ok|--fail [--reason ...]
+
+# 态势 / 摘要 / 能力发现
+python3 harness/monitor.py --json watch --timeout 60
+python3 harness/monitor.py --json watch --once
+python3 harness/monitor.py watch --once
+python3 harness/ctl.py status
+python3 harness/ctl.py schema
+python3 harness/ctl.py help --json
+
+# 脱敏咨询
+python3 harness/ctl.py consult request --challenge <id> --question "技术片段..."
+python3 harness/ctl.py consult ask --challenge <id> --question "技术片段..."
+
+# 启动/管理底层
+python3 harness/coordinator.py run
+python3 harness/coordinator.py board --json
+python3 harness/dashboard.py --port 8765 --host 0.0.0.0
+python3 harness/ops.py pending
+python3 harness/ops.py --help
+```
+
+本地 benchmark 辅助（**仅离线模拟，不是生产默认**）：
+
+```bash
+python3 harness/ctl.py target status [<id>|--all]
+python3 harness/ctl.py target start <id>|--all
+python3 harness/ctl.py target stop <id>|--all
+```
+
+## 7. 文件与状态位置
+
+- 配置：`harness/config.toml`；动态策略：`state/policy.json`（`ctl policy`）
+- 审计：`state/control/actions.jsonl`；steer 队列：`state/control/steer/<slug>.jsonl`；parallel 请求：`state/control/parallel/` + `parallel_requests.jsonl`
+- 监控游标：`state/orchestrator/cursor.json`；coordinator pid/log：`state/orchestrator/`
+- 事件：`state/events.jsonl`；flag 账本：`state/flags.jsonl`；平台回执：`state/submissions.jsonl`；consult：`state/consult/`
+- 每题目录：`challenges/<cat>/<name>/`（`status.json`、`notes.md`、`activity.jsonl`、`exp/`、`work/`、`dist/`）
+- 结果：`state/results/<slug>.json` 及 `.attempt<N>.json`；日志：`state/logs/<slug>.*`
+- 人类消息/聊天：`state/supervisor/inbox.jsonl`、`state/supervisor/chat.jsonl`
+- 本地 benchmark 靶机：`benchmark/2025-quals/targets/targets.json` 与 `start_target.sh`/`stop_target.sh`（生产不使用）
+- 项目 skill：`.pi/skills/ctf-orchestrator/SKILL.md`；备用/安装副本：`harness/ORCHESTRATOR.md`

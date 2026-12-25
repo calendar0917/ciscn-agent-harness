@@ -195,6 +195,18 @@ python3 harness/dashboard.py --port 8799 --host 127.0.0.1
 curl -sS http://127.0.0.1:8799/api/snapshot
 ```
 
+## Orchestrator 控制面（与 dashboard 并行）
+
+普通 pi 会话可通过项目 skill `ctf-orchestrator`（`.pi/skills/ctf-orchestrator/SKILL.md`，同内容副本 `harness/ORCHESTRATOR.md`）接管流水线；控制面脚本与 dashboard 共用同一份 state/ops 契约：
+
+- `python3 harness/monitor.py --json watch --timeout 60`：只读态势/告警 digest（游标 `state/orchestrator/cursor.json`）；`--once` 立即返回，超时无变化返回 `empty: true`。
+- `python3 harness/ctl.py schema`：JSON 能力自描述；`ctl policy` 管理 `state/policy.json`（max_workers / max_parallel_attempts / default_thinking / pause_all / min_free_mem_mb，coordinator 每轮热加载）；`ctl doctor` 预检；单题 retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant 等动作均记审计 `state/control/actions.jsonl`。
+- 生产动态题是平台下发的 remote target（每题单实例、全队 2 槽），通过 `ctl target-grant` 录入；`ctl target start/stop` 仅本地 benchmark 辅助，不是生产流程。
+- 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。
+- `steer`/`parallel` 为下一阶段占位接口：steer 仅入队且 `delivered=false`；parallel 仅记录请求且 `supported=false/applied=false`，remote/local 多 attempt 共享同一靶机实例，默认需 `--allow-shared-target` 确认。
+
+命令/契约/测试详见 `harness/README.md` 的 "Orchestrator / 控制面" 章节；新增离线测试在 `harness/tests/test_control_plane.py`。
+
 ## 已知限制
 
 - 总管聊天面板默认无身份认证：`from` 只是展示标签，不能视为可信身份；与 dashboard 整体一样仅限可信内网使用。

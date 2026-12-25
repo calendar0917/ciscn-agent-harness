@@ -45,7 +45,16 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 ## Architecture
 
 ```
- inbox/ (manual or semi-auto platform drops)
+ ORDINARY pi SESSION + project skill (.pi/skills/ctf-orchestrator/SKILL.md)
+   │  (judgement / human interaction; NOT a daemon; safe to close anytime)
+   ├── monitor.py watch --json ──► state/orchestrator/cursor.json (read-only digest/alerts)
+   ├── ctl.py ──► policy (state/policy.json), challenge actions, doctor, intake, sanitized consult
+   │      ├── ops.py (locked status/ledger writes, submissions, pending)
+   │      ├── consult.py (sanitized request/ask; NEVER raw statement/flag/target)
+   │      └── state/control/actions.jsonl (audit), steer/parallel queues
+   │
+   ▼ (human drops challenge / grants platform remote target host:port)
+ inbox/ or manual intake
    │  meta.json/toml + attachments
    ▼
  intake.py ──► challenges/<cat>/<name>/
@@ -59,7 +68,8 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
    │
    ▼
  coordinator.py (deterministic event loop; SQLite state/harness.db + JSONL)
-   ├── scheduler: wave gating, priority, max worker concurrency, host memory guard, remote target gating
+   ├── reloads dynamic policy state/policy.json each schedule round
+   ├── scheduler: wave gating, priority, max_workers, pause_all, host memory guard, remote target gating
    ├── spawn worker.py per challenge ──► sandbox container: pi --mode json (headless, cwd=challenge dir)
    │      └── host fallback only when [sandbox].enabled=false or on_failure=fallback_host
    │      ├── built-in tools: read, bash, edit, write, grep, find, ls
@@ -72,25 +82,22 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
    ├── orphan live-worker adoption + graceful SIGINT/SIGTERM shutdown
    └── board CLI: python3 coordinator.py board [--json]
    │
- ops.py (operator control plane; JSON stdout)
-   ├── target-grant / target-release / flag-result
-   ├── stop / requeue / note / abandon / set / pending
-   └── writes state/submissions.jsonl and updates status.json under file locks
-
  dashboard.py (local web console + SSE, separate process, read-only + ops.py actions)
    ├── /api/snapshot, /api/stream, /api/pending, /api/challenge/...
    ├── /api/chat, /api/chat/send  ──► state/supervisor/chat.jsonl + inbox.jsonl
    └── renders chat panel, pending queue, challenge list/drawer, events feed
 
- supervisor.py (总管: OPTIONAL advisory judgement + human interaction, NOT on critical path)
-   ├── persistent `pi --mode rpc` session (session-dir/session-id resume)
-   ├── wakes on events.jsonl + supervision/inbox.jsonl + periodic patrol
-   ├── tools: read,bash,grep,find,ls; cwd=repo root
-   ├── allowed mutations only via ops.py (requeue/note/set/abandon/stop/pending)
-   └── writes state/supervisor/{chat,decisions,inbox,status,cursor}.jsonl/json
+ supervisor.py (OPTIONAL legacy advisory agent; NOT required; not started by coordinator)
+   └── old daemon-style supervisor; the recommended production form is the ordinary
+       pi session + ctf-orchestrator skill above (monitor/ctl + coordinator only)
 ```
 
 `state/` layout (runtime):
+- `policy.json` — dynamic control-plane policy overrides (`ctl policy`; see contract below)
+- `control/actions.jsonl` — audit log of all mutating `ctl.py` actions
+- `control/steer/<slug>.jsonl` — queued steer instructions (next-phase worker RPC consumer)
+- `control/parallel/` + `parallel_requests.jsonl` — placeholder parallel-attempt requests
+- `orchestrator/cursor.json` — monitor byte offsets + state signature (only monitor write)
 - `harness.db` — SQLite target/container leases (`containers` table)
 - `flags.jsonl` — append-only local flag verification ledger (valid + rejected)
 - `submissions.jsonl` — append-only platform submission receipts written by `ops.py`
@@ -118,6 +125,10 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI. |
 | `worker.py` | Builds interaction-trimmed prompt, runs one `pi` process while streaming JSONL events into `activity.jsonl`, enforces soft budgets/notes tracking, parses structured single/multi flag results, updates `status.json`. |
 | `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop`, `requeue`, `note`, `abandon`, `set`, `pending`). JSON-friendly stdout. |
+| `monitor.py` | Read-only situation monitor + alert digest (`watch --json/--once/--timeout/--follow`), cursor in `state/orchestrator/cursor.json`. |
+| `ctl.py` | Orchestrator control-plane CLI: dynamic policy, challenge actions, status/doctor/intake/target helper, sanitized consult, schema/help; audits to `state/control/actions.jsonl`. |
+| `doctor.py` | Read-only environment preflight (docker/images/memory/disk/pi+models/tests/state dirs/policy/local targets) with pass/warn/fail + suggestions. |
+| `ORCHESTRATOR.md` + `.pi/skills/ctf-orchestrator/SKILL.md` | Project skill for an ordinary pi session to take over and schedule the pipeline. |
 | `supervisor.py` | Long-lived supervisor (总管) over a persistent pi RPC session: event/inbox/patrol wakes, merged summaries, RPC timeout/crash restart with session resume, chat/decisions/status files. Not started by coordinator. |
 | `dashboard.py` + `static/` | Zero-dependency web console + SSE, pending queue, challenge drawer, events, and supervisor chat panel (`/api/chat`, `/api/chat/send`). |
 | `prompts/supervisor.md` | Supervisor system prompt: capability boundaries, allowed ops.py commands, forbidden actions, Chinese output format. |
@@ -125,6 +136,139 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `prompts/base.md` + category playbooks | Rules/checklists. Live-target sections are marked `<!-- live:start -->...<!-- live:end -->` and stripped for `static`/`local`. |
 | `tests/` + `run_tests.sh` | Offline unit/integration tests using a fake `pi` executable (no tokens). |
 | `smoke_test.py` | End-to-end local smoke test (one short real pi call, resets gitignored runtime state). |
+
+## Orchestrator / 控制面（普通 pi 会话 + skill）
+
+最终形态：用户随便开一个普通 `pi` 会话，加载项目 skill `ctf-orchestrator`（`.pi/skills/ctf-orchestrator/SKILL.md`，pi 1.10 会从仓库内 `.pi/skills/` 发现；项目 skill 需要信任项目），就能用一条消息把题丢给它并接管整条流水线：收题 → 等待/授权平台 target → 后台启动 coordinator → 循环 `monitor.py watch` 读态势与告警 → 通过 `ctl.py` 做策略/重试/暂停/脱敏咨询/人工复核决策。
+
+分工：
+
+- **Orchestrator（普通 pi 会话 + skill）**：判断层 + 人机交互层，不在关键路径上；会话关闭/崩溃时 coordinator 与 worker 继续运行。
+- **Coordinator**：确定性底层（锁、调度、重试、持久化），每轮重新读取动态 policy。
+- **Worker**：每题独立 pi 进程/沙箱，只通过既有流程写 notes/activity/candidate flag。
+- **唯一写路径**：`ctl.py` / `ops.py` / coordinator；agent 不直接改 `status.json`。所有 ctl 写动作记审计 `state/control/actions.jsonl`。
+
+若某个环境没有从项目目录发现 skill：可把 `.pi/skills/ctf-orchestrator/SKILL.md`（或同内容的 `harness/ORCHESTRATOR.md`）复制到 `~/.pi/agent/skills/ctf-orchestrator/SKILL.md`，然后在普通 pi 会话里用 `/skill:ctf-orchestrator` 加载。项目 skill 发现路径参考 pi 文档的 `.pi/skills/` 与 `.agents/skills/`（本项目使用 `.pi/skills/`，避免同名冲突）。
+
+### 一条消息丢题后的典型流程
+
+```bash
+# 1. 环境预检（只读）
+python3 harness/ctl.py --json doctor
+
+# 2. 收题（inbox 或 ctl intake 参数转发）
+python3 harness/ctl.py intake --from-inbox
+python3 harness/ctl.py intake --list
+
+# 3. 生产比赛：remote 题等平台/聊天给出 host:port 后授权（每题只有一个靶机实例，全队最多 2 个动态槽）
+python3 harness/ctl.py target-grant --challenge web/demo --host <platform-host> --port <port>
+# 本地 benchmark 只是离线模拟辅助，不是生产默认；仅 benchmark 可用 ctl target start/stop
+
+# 4. 后台启动 coordinator（记录 pid/log；dashboard 可选）
+mkdir -p state/orchestrator
+nohup python3 harness/coordinator.py run > state/orchestrator/coordinator.log 2>&1 &
+echo $! > state/orchestrator/coordinator.pid
+
+# 5. monitor loop（orchestrator 会话反复执行）
+python3 harness/monitor.py --json watch --timeout 60
+python3 harness/monitor.py --json watch --once
+```
+
+### `monitor.py`（态势与告警，只读）
+
+```bash
+python3 harness/monitor.py watch --json [--once] [--timeout SEC] [--follow]
+python3 harness/monitor.py watch [--once]          # 中文可读摘要
+```
+
+- 游标持久化到 `state/orchestrator/cursor.json`（可配 `[orchestrator].cursor_path`）；只写游标文件，不改 status/challenges。
+- digest 字段：
+  - `board`: 状态计数、active_wave、运行数、verified_flags、平台确认数、tokens/时间、target 槽位（只读 SQLite lease）、`policy`、`resources`（host `MemAvailable`/阈值、sandbox 容器数、本地 benchmark 靶机状态/健康）。
+  - `new_events`: 自游标以来的事件分类摘要（challenge/worker/flag/consult/resource/sandbox/control/other，过滤 `worker_started` 等噪音计数）、`flags` 验证账本、`submissions` 平台回执、`actions` ctl 审计。
+  - `alerts` / `alerts_flat`: 按类型分组（`needs_review`、`stuck`、`waiting_target`、`slow_workers`、`resource`、`sandbox_infra`、`retry_exhausted`、`consult_pending`、`partial`、`todo`、`new_challenges`），每条带 `challenge_id` 与建议动作；`slow_workers` 附 attempt/耗时/tokens/最近 activity/notes 摘要/last_error。
+  - `challenges`: 每题精简状态（status、attempts/max、elapsed、last_activity、last_error、flags 进度、interaction、next_retry_at、paused 等）。
+- `--once` 立即返回完整 digest；默认 `watch` 若已有游标且无新事件/状态变化会阻塞轮询（`[orchestrator].watch_poll_sec`）直到新变化或 `--timeout`（默认 `watch_timeout_sec=60`）超时，超时返回 `{"empty": true, "timed_out": true, ...}` 空 digest，避免 agent 空转。`--follow` 持续输出（JSON 模式为每行一个 digest）。
+
+### `ctl.py`（策略与动作控制面，JSON stdout）
+
+```bash
+python3 harness/ctl.py schema            # 或 help --json：能力自描述
+python3 harness/ctl.py doctor            # 复用 doctor.py
+python3 harness/ctl.py status            # 只读摘要（不移动 monitor 游标）
+
+# 动态策略
+python3 harness/ctl.py policy get
+python3 harness/ctl.py policy set --max-workers 4 --max-parallel-attempts 1 \
+  --default-thinking high --min-free-mem-mb 2048 --pause-all|--resume-all
+python3 harness/ctl.py policy set max_workers=3 pause_all=false --unset min_free_mem_mb
+
+# 单题操作
+python3 harness/ctl.py retry --challenge cat/name [--thinking max] [--model M] \
+  [--max-attempts N] [--max-wall-sec S] [--max-tokens N] [--priority P] [--wave W]
+python3 harness/ctl.py pause --challenge cat/name      # 暂停调度/重试，不打断运行中 worker
+python3 harness/ctl.py resume --challenge cat/name
+python3 harness/ctl.py stop --challenge cat/name --reason "..."
+python3 harness/ctl.py abandon --challenge cat/name --reason "..."
+python3 harness/ctl.py note --challenge cat/name --text "..."
+python3 harness/ctl.py steer --challenge cat/name --text "..."
+python3 harness/ctl.py parallel --challenge cat/name --count 2 --angle "A" --angle "B" [--thinking max] [--allow-shared-target]
+python3 harness/ctl.py flag-result --challenge cat/name --sub <sid> --flag '<flag>' --ok|--fail [--reason ...]
+python3 harness/ctl.py target-grant --challenge cat/name --host H --port P
+python3 harness/ctl.py target-release --challenge cat/name
+
+# 收题 / 脱敏咨询
+python3 harness/ctl.py intake --from-inbox     # 转发到 intake.py，--from-inbox -> --scan-inbox
+python3 harness/ctl.py consult request --challenge cat/name --question "脱敏技术片段..." [--print-prompt]
+python3 harness/ctl.py consult ask --challenge cat/name --question "脱敏技术片段..."
+python3 harness/ctl.py consult ask --request state/consult/requests/<...>.json
+
+# 本地 benchmark 辅助（仅离线模拟；生产 remote 靶机平台下发，不用这些命令）
+python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
+```
+
+- 所有命令输出 JSON；参数/未知 key 错误也返回 `{ok:false,error}`。写操作（policy set、retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant/target-release/consult/intake/target start/stop）追加审计记录到 `state/control/actions.jsonl`：`{ts, command, args, result}`。
+- 状态写入全部复用 `ops.py` / `common.update_status`（文件锁 + 原子替换）。`retry` 扩展了 `--model/--max-attempts/--max-wall-sec/--max-tokens/--wave`，分别写入 status override / metadata。
+
+#### 动态策略契约（`state/policy.json`）
+
+- 路径：`[policy].path`（默认 `../state/policy.json`，即 `state/policy.json`）；文件内容为 JSON object，仅保存覆盖项（缺省键沿用 config 默认）。
+- 允许键（未知 key 或类型/范围错误会报错，policy get/set 返回失败；coordinator 侧记录 `policy_invalid` 并忽略无效文件）：
+
+| key | 类型 | 默认来源 | 生效行为 |
+|---|---|---|---|
+| `max_workers` | int >= 1 | `[scheduling].max_workers` | scheduler 并发 spawn 上限 |
+| `max_parallel_attempts` | int >= 1 | `[policy].max_parallel_attempts` (1) | 预留给下一阶段同题并行尝试；当前调度器仍单 attempt |
+| `default_thinking` | `off/minimal/low/medium/high/xhigh/max` | `[pi].thinking` (high) | 覆盖默认 thinking（attempt 1 及 `[scheduling].attempt_thinking[0]`；per-challenge override 仍优先）；worker 启动时也读取 policy |
+| `min_free_mem_mb` | number >= 0 | `[scheduling].min_free_mem_mb` (2048) | 覆盖 host memory guard 阈值；0 禁用 |
+| `pause_all` | bool | false | true 时停止新 spawn（不打断已有 worker）；现有 worker 继续监控/收尾；run_forever 继续轮询，恢复后继续调度 |
+
+- Coordinator 在 `__init__` 以及每次 `schedule()`（每轮循环）重新读取并合并 policy；`board_data()` 暴露 `policy`。Worker 启动时同样应用 policy（保证 `default_thinking` 真正生效）。
+- `ctl policy get` 返回 `effective` / `defaults` / `overrides` / `path` / `exists`；`ctl policy set` 支持 `--max-workers/--max-parallel-attempts/--default-thinking/--min-free-mem-mb/--pause-all/--resume-all/--unset KEY` 以及 `key=value` 位置参数。
+
+#### 占位接口当前行为与下一阶段契约
+
+- **`steer`（实时指导）**：本轮写入 `state/control/steer/<slug>.jsonl`（记录 `{ts, challenge_id, text, status:"pending_worker_rpc", delivered:false, applied:false}`），追加 activity/event，返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"` 与 `fallback_command`（立即生效用 `ctl note` 或 stop+retry），**不假装已送达**。下一阶段 worker RPC 需：启动/运行中轮询该队列，消费 pending 记录并回写 `delivered:true/applied:true`（或写入独立 ack 文件/status 字段），同时保留 note 退化路径。
+- **`parallel`（同题多路）**：当前 scheduler/worker 不支持并发同题 attempt，命令只保存请求到 `state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`，返回 `supported=false, applied=false, scheduled=false`。**共享单靶机策略**：生产 `remote` 题每个 challenge 只有一个平台靶机实例，所有 attempt 共享同一 target，可能互相干扰/打崩/改状态；`remote`/`local` 默认拒绝（`ok=false, requires_shared_target_ack=true`），必须显式 `--allow-shared-target` 才记录请求并带强烈提示；`static` 无靶机但共享 challenge `work/exp/notes` 工作区。下一阶段 scheduler/worker 需支持同题多 attempt/隔离工作目录/共享 target 协调（互斥或只读探测）并消费该请求；当前不假设每 attempt 有独立靶机。
+- **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
+
+### `doctor.py`（环境预检，只读）
+
+```bash
+python3 harness/doctor.py [--config PATH] [--json]
+python3 harness/ctl.py doctor
+```
+
+检查项（每项 `pass`/`warn`/`fail` + 修复建议）：`policy` 合法性、`docker_daemon`、`sandbox_images`（ciscn 镜像）、`target_images`（本地 benchmark 镜像，可选）、`memory`（MemAvailable 对比 policy 阈值）、`disk`（`[doctor].disk_warn_free_gb/disk_fail_free_gb`）、`pi_cli`、`worker_model`/`consult_model`（执行 `pi --list-models` 解析，不调用模型生成）、`harness_tests`（`run_tests.sh`）、`state_dirs` 可写、`local_targets`（本地 benchmark 容器状态/health，可选；生产 remote 不依赖）。
+
+### 测试
+
+```bash
+cd harness && ./run_tests.sh
+# 新增控制面测试（含在 run_tests.sh 中）：
+python3 -m unittest harness.tests.test_control_plane -v
+```
+
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -767,6 +911,12 @@ new confidence/evidence fields are optional for old records).
 - `[intake]` default wave by difficulty
 - `[consult]` provider/model/executable/thinking/timeout/keywords,
   auto_on_exhausted (default true), consult_extra_attempts (default 1)
+- `[policy]` path (dynamic policy file, default `../state/policy.json`),
+  max_parallel_attempts (placeholder default 1), optional pause_all default
+- `[orchestrator]` cursor_path, audit_log, targets_dir (local benchmark helper
+  only), watch_poll_sec/watch_timeout_sec, long_running_sec/quiet_sec/
+  inflight_tool_max_sec (monitor alert thresholds)
+- `[doctor]` disk_warn_free_gb/disk_fail_free_gb
 - `[supervisor]` enabled (explicit start only), provider/model/thinking
   (empty inherits `[pi]`), patrol_interval_sec (default 300),
   max_events_per_wake, max_wake_retries, poll/heartbeat/timeout/abort_grace,
@@ -892,6 +1042,19 @@ Key conclusions:
 - Supervisor cursor persistence is at-least-once across a crash mid-wake: a
   crash before cursor save may re-read the same event, though RPC crashes mid-
   turn are retried once using the persisted session.
+- Control-plane placeholders this round: `ctl steer` only queues instructions
+  (`delivered=false`) until worker RPC exists; `ctl parallel` records requests
+  (`supported=false, applied=false`) and does NOT run concurrent same-challenge
+  attempts; `max_parallel_attempts` is accepted in policy but reserved for that
+  next phase. Remote/local parallel attempts share the single target instance
+  and remote/local requests require `--allow-shared-target` acknowledgement.
+- Local benchmark targets (`ctl target start/stop/status`) are offline simulation
+  helpers only; production dynamic challenges use platform-issued remote targets
+  granted via `ctl target-grant` (one target instance per challenge, 2 slots).
+- `monitor.py` blocking watch polls file mtimes/state signature (stdlib only); an
+  abrupt file rewrite/truncation is detected via inode/size reset, and an empty
+  timeout digest intentionally omits current board/alerts (it means "no new
+  change since cursor").
 
 ## Next steps
 
@@ -901,5 +1064,9 @@ Key conclusions:
    `pending_flag_submission` items and writing `flag-result`.
 3. Auto-dispatch pending consult requests with rate limits and inject answers
    into `notes.md`.
-4. Stronger scheduling/reporting metrics (per-category quotas, token/cost
+4. Worker RPC phase: consume `state/control/steer/<slug>.jsonl` with delivered/
+   applied acknowledgements; implement `max_parallel_attempts` same-challenge
+   parallel attempts with shared-target coordination and isolated workspaces
+   (remote/local attempts share ONE platform target instance).
+5. Stronger scheduling/reporting metrics (per-category quotas, token/cost
    timeline, post-competition export).

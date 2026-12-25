@@ -28,6 +28,7 @@ from typing import Any
 from common import (
     active_wave,
     append_activity,
+    apply_policy_to_config,
     append_human_note,
     append_jsonl,
     atomic_write_json,
@@ -148,6 +149,10 @@ class Coordinator:
         else:
             self.config_path = cfg.get("_config_path")
         ensure_runtime_dirs(cfg)
+        self._policy_state: dict[str, Any] | None = None
+        self._policy_error_logged: str | None = None
+        self._policy_paused_logged = False
+        self.refresh_policy(log_change=False)
         self.state_dir = path_cfg(cfg, "state_dir")
         self.db_path = self.state_dir / "harness.db"
         self.children: dict[str, dict[str, Any]] = {}
@@ -159,6 +164,44 @@ class Coordinator:
         self._init_db()
 
     # ---------- retry / strategy / consult helpers ----------
+    def refresh_policy(self, *, log_change: bool = True) -> dict[str, Any]:
+        """Reload state/policy.json and overlay it onto the in-memory config.
+
+        Called at Coordinator startup and at the start of every schedule round
+        so ctl policy edits take effect on the next round without restarting.
+        pause_all only blocks new spawns; running workers are never interrupted.
+        """
+        info = apply_policy_to_config(self.cfg, strict=False)
+        err = info.get("error")
+        if err:
+            if self._policy_error_logged != err:
+                self._policy_error_logged = err
+                try:
+                    log_event(
+                        self.cfg,
+                        "policy_invalid",
+                        error=err,
+                        path=info.get("path"),
+                    )
+                except Exception:
+                    pass
+        else:
+            self._policy_error_logged = None
+        eff = dict(info.get("effective") or {})
+        if log_change and self._policy_state is not None and eff != self._policy_state:
+            try:
+                log_event(
+                    self.cfg,
+                    "policy_reloaded",
+                    effective=eff,
+                    overrides=info.get("overrides") or {},
+                    path=info.get("path"),
+                )
+            except Exception:
+                pass
+        self._policy_state = eff
+        return info
+
     def _sched_cfg(self) -> dict[str, Any]:
         return self.cfg.get("scheduling") or {}
 
@@ -1794,6 +1837,7 @@ class Coordinator:
 
     # ---------- scheduling ----------
     def schedule(self) -> int:
+        self.refresh_policy(log_change=True)
         active = active_wave(self.cfg)
         retry_on_wave3 = bool((self.cfg.get("scheduling") or {}).get("requeue_stuck_on_wave3", True))
         statuses = self.all_statuses()
@@ -1805,6 +1849,8 @@ class Coordinator:
             wave = int(st.get("wave") or 1)
             eligible = active is None or wave <= active
             if not eligible:
+                continue
+            if st.get("paused"):
                 continue
             interaction = get_interaction(st)
             status = st.get("status")
@@ -1957,6 +2003,7 @@ class Coordinator:
         for s in statuses:
             if (
                 s.get("status") == "queued"
+                and not s.get("paused")
                 and (active is None or int(s.get("wave") or 1) <= active)
                 and s.get("id") not in self.children
             ):
@@ -1968,6 +2015,21 @@ class Coordinator:
         free = max_workers - len(self.children)
         spawned = 0
         self._mem_blocked_last_schedule = False
+        pause_all = bool((self.cfg.get("_policy_effective") or {}).get("pause_all", False))
+        if pause_all:
+            if queued and not self._policy_paused_logged:
+                self._policy_paused_logged = True
+                log_event(
+                    self.cfg,
+                    "policy_pause_active",
+                    queued=len(queued),
+                    running_workers=len(self.children),
+                    reason="policy pause_all=true; existing workers continue",
+                )
+            return 0
+        if self._policy_paused_logged:
+            self._policy_paused_logged = False
+            log_event(self.cfg, "policy_resumed", queued=len(queued), running_workers=len(self.children))
         if queued and free > 0 and not self._memory_allows_spawn():
             return 0
         for st in queued:
@@ -2344,6 +2406,7 @@ class Coordinator:
             "verified_flags": len(verified),
             "containers": self.list_containers(),
             "container_limit": self._max_containers(),
+            "policy": self.cfg.get("_policy_effective") or {},
             "challenges": sorted(statuses, key=lambda s: s.get("id", "")),
         }
 

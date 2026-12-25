@@ -63,6 +63,190 @@ def ensure_runtime_dirs(cfg: dict[str, Any]) -> None:
     (state_dir / "locks").mkdir(parents=True, exist_ok=True)
 
 
+# ---------------------------------------------------------------------------
+# Dynamic control-plane policy (state/policy.json overrides config defaults)
+# ---------------------------------------------------------------------------
+
+THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+POLICY_KEYS = (
+    "max_workers",
+    "max_parallel_attempts",
+    "default_thinking",
+    "pause_all",
+    "min_free_mem_mb",
+)
+
+
+class PolicyError(ValueError):
+    """Raised when the dynamic policy file has unknown keys or invalid values."""
+
+
+def policy_path(cfg: dict[str, Any]) -> Path:
+    """Path to the dynamic policy override file (state/policy.json by default)."""
+    raw = (cfg.get("policy") or {}).get("path")
+    if raw:
+        return resolve_path(cfg, str(raw))
+    return path_cfg(cfg, "state_dir") / "policy.json"
+
+
+def control_dir(cfg: dict[str, Any]) -> Path:
+    return path_cfg(cfg, "state_dir") / "control"
+
+
+def orchestrator_dir(cfg: dict[str, Any]) -> Path:
+    return path_cfg(cfg, "state_dir") / "orchestrator"
+
+
+def _validate_policy_value(key: str, value: Any) -> Any:
+    if key in ("max_workers", "max_parallel_attempts"):
+        if isinstance(value, bool):
+            raise PolicyError(f"policy {key} must be an integer >= 1, got bool")
+        try:
+            ival = int(value)
+        except (TypeError, ValueError):
+            raise PolicyError(f"policy {key} must be an integer >= 1, got {value!r}")
+        if ival < 1:
+            raise PolicyError(f"policy {key} must be >= 1, got {ival}")
+        return ival
+    if key == "min_free_mem_mb":
+        if isinstance(value, bool):
+            raise PolicyError("policy min_free_mem_mb must be a number >= 0, got bool")
+        try:
+            fval = float(value)
+        except (TypeError, ValueError):
+            raise PolicyError(f"policy min_free_mem_mb must be a number >= 0, got {value!r}")
+        if fval < 0:
+            raise PolicyError(f"policy min_free_mem_mb must be >= 0, got {fval:g}")
+        return int(fval) if fval.is_integer() else fval
+    if key == "default_thinking":
+        if not isinstance(value, str) or not value.strip():
+            raise PolicyError("policy default_thinking must be a non-empty string")
+        level = value.strip().lower()
+        if level not in THINKING_LEVELS:
+            raise PolicyError(
+                f"policy default_thinking must be one of {list(THINKING_LEVELS)}, got {value!r}"
+            )
+        return level
+    if key == "pause_all":
+        if not isinstance(value, bool):
+            raise PolicyError(f"policy pause_all must be a boolean, got {value!r}")
+        return value
+    raise PolicyError(f"unknown policy key: {key!r}")
+
+
+def validate_policy_overrides(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise PolicyError("policy file must contain a JSON object")
+    unknown = sorted(k for k in data if k not in POLICY_KEYS)
+    if unknown:
+        raise PolicyError(
+            f"unknown policy key(s): {', '.join(unknown)}; allowed: {', '.join(POLICY_KEYS)}"
+        )
+    return {k: _validate_policy_value(k, v) for k, v in data.items()}
+
+
+def load_policy_overrides(cfg: dict[str, Any], *, strict: bool = True) -> tuple[dict[str, Any], Path]:
+    """Load + validate state/policy.json overrides. Missing file = no overrides."""
+    path = policy_path(cfg)
+    if not path.exists():
+        return {}, path
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        if strict:
+            raise PolicyError(f"cannot parse policy file {path}: {exc}")
+        return {}, path
+    return validate_policy_overrides(raw), path
+
+
+def config_policy_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
+    sched = cfg.get("scheduling") or {}
+    pi_cfg = cfg.get("pi") or {}
+    pol_cfg = cfg.get("policy") or {}
+    try:
+        max_workers = max(1, int(sched.get("max_workers", 6)))
+    except (TypeError, ValueError):
+        max_workers = 6
+    try:
+        max_parallel = max(1, int(pol_cfg.get("max_parallel_attempts", 1) or 1))
+    except (TypeError, ValueError):
+        max_parallel = 1
+    try:
+        min_mem_raw = sched.get("min_free_mem_mb", 2048)
+        min_mem_f = max(0.0, float(min_mem_raw if min_mem_raw is not None else 2048))
+    except (TypeError, ValueError):
+        min_mem_f = 2048.0
+    min_mem: Any = int(min_mem_f) if min_mem_f.is_integer() else min_mem_f
+    thinking = str(pi_cfg.get("thinking") or "high").strip().lower() or "high"
+    return {
+        "max_workers": max_workers,
+        "max_parallel_attempts": max_parallel,
+        "default_thinking": thinking,
+        "pause_all": bool(pol_cfg.get("pause_all", False)),
+        "min_free_mem_mb": min_mem,
+    }
+
+
+def get_effective_policy(cfg: dict[str, Any], *, strict: bool = True) -> dict[str, Any]:
+    """Return merged effective policy (config defaults + state/policy.json)."""
+    defaults = dict(cfg.get("_policy_base_defaults") or config_policy_defaults(cfg))
+    overrides, path = load_policy_overrides(cfg, strict=strict)
+    effective = dict(defaults)
+    effective.update(overrides)
+    return {
+        "effective": effective,
+        "defaults": defaults,
+        "overrides": overrides,
+        "path": str(path),
+        "exists": path.exists(),
+    }
+
+
+def apply_policy_to_config(cfg: dict[str, Any], *, strict: bool = False) -> dict[str, Any]:
+    """Overlay dynamic policy onto an in-memory config dict.
+
+    Returns the effective policy description (see get_effective_policy). When
+    strict=False an invalid policy file is recorded under cfg['_policy_error']
+    and ignored (callers such as coordinator can log it without crashing).
+    """
+    if "_policy_base_defaults" not in cfg:
+        cfg["_policy_base_defaults"] = config_policy_defaults(cfg)
+    base_defaults = dict(cfg["_policy_base_defaults"])
+    try:
+        info = get_effective_policy(cfg, strict=strict)
+        err = None
+    except PolicyError as exc:
+        info = {
+            "effective": base_defaults,
+            "defaults": base_defaults,
+            "overrides": {},
+            "path": str(policy_path(cfg)),
+            "exists": policy_path(cfg).exists(),
+        }
+        err = str(exc)
+    eff = dict(info["effective"])
+    sched = cfg.setdefault("scheduling", {})
+    sched["max_workers"] = int(eff["max_workers"])
+    sched["min_free_mem_mb"] = eff["min_free_mem_mb"]
+    pi_cfg = cfg.setdefault("pi", {})
+    pi_cfg["thinking"] = str(eff["default_thinking"])
+    levels = sched.get("attempt_thinking")
+    if isinstance(levels, list) and levels:
+        levels = list(levels)
+        levels[0] = str(eff["default_thinking"])
+        sched["attempt_thinking"] = levels
+    elif isinstance(levels, str) and levels.strip():
+        sched["attempt_thinking"] = [str(eff["default_thinking"])]
+    cfg["_policy_effective"] = eff
+    cfg["_policy_overrides"] = dict(info.get("overrides") or {})
+    cfg["_policy_path"] = info.get("path")
+    if err is None:
+        cfg.pop("_policy_error", None)
+    else:
+        cfg["_policy_error"] = err
+    return {"effective": eff, "defaults": info.get("defaults") or {}, "overrides": info.get("overrides") or {}, "path": info.get("path"), "exists": info.get("exists"), "error": err}
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 

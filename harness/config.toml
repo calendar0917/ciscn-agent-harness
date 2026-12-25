@@ -273,6 +273,37 @@ keywords = [
   "flag格式",
 ]
 
+[policy]
+# Dynamic control-plane policy overrides (merged over config defaults).
+# Read by coordinator at every schedule round and by workers at startup.
+# Allowed state/policy.json keys: max_workers, max_parallel_attempts,
+# default_thinking, pause_all, min_free_mem_mb. Unknown keys are errors.
+path = "../state/policy.json"
+# Default max_parallel_attempts (reserved for next-phase parallel attempts;
+# current scheduler executes one attempt per challenge at a time).
+max_parallel_attempts = 1
+# pause_all = false  # policy override: true blocks new spawns only
+
+[orchestrator]
+# Read-only monitor cursor + control-plane audit paths.
+cursor_path = "../state/orchestrator/cursor.json"
+audit_log = "../state/control/actions.jsonl"
+# Local benchmark targets are an OFFLINE SIMULATION helper only, NOT the
+# production model (production remote targets are platform-issued, one instance
+# per challenge, max 2 dynamic slots globally, granted via `ctl target-grant`).
+targets_dir = "../benchmark/2025-quals/targets"
+watch_poll_sec = 0.5
+watch_timeout_sec = 60
+# Monitor alert thresholds (seconds) for running workers.
+long_running_sec = 1800
+quiet_sec = 600
+inflight_tool_max_sec = 300
+
+[doctor]
+# Disk free-space thresholds (GB) used by doctor.py preflight.
+disk_warn_free_gb = 5.0
+disk_fail_free_gb = 2.0
+
 [dashboard]
 # Optional dashboard tuning (defaults shown).
 chat_limit = 100

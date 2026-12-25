@@ -25,6 +25,7 @@ from typing import Any
 
 from common import (
     append_activity,
+    apply_policy_to_config,
     atomic_write_json,
     challenge_dir,
     classify_failure,
@@ -1963,6 +1964,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", default=None)
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
+    # Dynamic control-plane policy (state/policy.json) also applies when a
+    # worker is launched directly (e.g. default_thinking). Invalid policy files
+    # are ignored here; the coordinator logs policy_invalid on its schedule loop.
+    apply_policy_to_config(cfg, strict=False)
     return run_challenge(cfg, args.challenge)
 
 

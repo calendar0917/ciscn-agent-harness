@@ -208,7 +208,10 @@ class HarnessTestBase(unittest.TestCase):
                      scheduling_overrides: dict[str, Any] | None = None,
                      pi_overrides: dict[str, Any] | None = None,
                      sandbox_overrides: dict[str, Any] | None = None,
-                     consult_overrides: dict[str, Any] | None = None) -> None:
+                     consult_overrides: dict[str, Any] | None = None,
+                     orchestrator_overrides: dict[str, Any] | None = None,
+                     policy_overrides: dict[str, Any] | None = None,
+                     doctor_overrides: dict[str, Any] | None = None) -> None:
         worker_cfg = {
             "timeout_sec": 20,
             "coordinator_grace_sec": 3,
@@ -299,6 +302,28 @@ class HarnessTestBase(unittest.TestCase):
             "extra_args": [],
         }
         sb_cfg.update(sandbox_overrides or {})
+        orch_cfg = {
+            "cursor_path": str(self.state / "orchestrator" / "cursor.json"),
+            "audit_log": str(self.state / "control" / "actions.jsonl"),
+            "targets_dir": str(self.root / "targets"),
+            "watch_poll_sec": 0.05,
+            "watch_timeout_sec": 0.5,
+            "long_running_sec": 1800,
+            "quiet_sec": 600,
+            "inflight_tool_max_sec": 300,
+        }
+        orch_cfg.update(orchestrator_overrides or {})
+        pol_cfg = {
+            "path": str(self.state / "policy.json"),
+            "max_parallel_attempts": 1,
+            "pause_all": False,
+        }
+        pol_cfg.update(policy_overrides or {})
+        doc_cfg = {
+            "disk_warn_free_gb": 5.0,
+            "disk_fail_free_gb": 2.0,
+        }
+        doc_cfg.update(doctor_overrides or {})
         text = f'''[paths]
 challenges_dir = {(self.challenges).as_posix()!r}
 state_dir = {str(self.state)!r}
@@ -401,6 +426,25 @@ keywords = {_toml_value(consult_cfg["keywords"])}
 [proxy]
 http = ""
 https = ""
+
+[policy]
+path = {_toml_value(pol_cfg["path"])}
+max_parallel_attempts = {int(pol_cfg["max_parallel_attempts"])}
+pause_all = {_toml_value(bool(pol_cfg["pause_all"]))}
+
+[orchestrator]
+cursor_path = {_toml_value(orch_cfg["cursor_path"])}
+audit_log = {_toml_value(orch_cfg["audit_log"])}
+targets_dir = {_toml_value(orch_cfg["targets_dir"])}
+watch_poll_sec = {orch_cfg["watch_poll_sec"]}
+watch_timeout_sec = {orch_cfg["watch_timeout_sec"]}
+long_running_sec = {orch_cfg["long_running_sec"]}
+quiet_sec = {orch_cfg["quiet_sec"]}
+inflight_tool_max_sec = {orch_cfg["inflight_tool_max_sec"]}
+
+[doctor]
+disk_warn_free_gb = {doc_cfg["disk_warn_free_gb"]}
+disk_fail_free_gb = {doc_cfg["disk_fail_free_gb"]}
 '''
         self.config_path.write_text(text, encoding="utf-8")
         self.cfg = load_config(self.config_path)

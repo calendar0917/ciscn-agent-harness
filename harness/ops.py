@@ -420,6 +420,19 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     cid = args.challenge
     outcome: dict[str, Any] = {}
+    model = getattr(args, "model", None)
+    max_attempts = getattr(args, "max_attempts", None)
+    max_wall_sec = getattr(args, "max_wall_sec", None)
+    max_tokens = getattr(args, "max_tokens", None)
+    wave = getattr(args, "wave", None)
+    if max_attempts is not None and int(max_attempts) < 1:
+        return _error("requeue", "--max-attempts must be >= 1")
+    if max_wall_sec is not None and float(max_wall_sec) < 0:
+        return _error("requeue", "--max-wall-sec must be >= 0")
+    if max_tokens is not None and int(max_tokens) < 0:
+        return _error("requeue", "--max-tokens must be >= 0")
+    if wave is not None and int(wave) not in (1, 2, 3):
+        return _error("requeue", "--wave must be 1, 2 or 3")
 
     def mut(st: dict[str, Any]) -> None:
         st = normalize_status(st)
@@ -434,10 +447,35 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         st["auto_retry_exhausted"] = False
         st["consult_retry"] = False
         st["last_attempt_source"] = "manual_requeue"
+        st.pop("paused", None)
+        st.pop("paused_at", None)
         if args.thinking:
             st["thinking"] = str(args.thinking)
         if args.priority is not None:
             st["priority"] = int(args.priority)
+        if model is not None and str(model).strip():
+            st["model"] = str(model).strip()
+        if wave is not None:
+            st["wave"] = int(wave)
+        meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+        meta = dict(meta)
+        if max_attempts is not None:
+            meta["max_attempts"] = int(max_attempts)
+            st["max_attempts"] = int(max_attempts)
+        if max_wall_sec is not None:
+            meta["max_wall_sec"] = float(max_wall_sec)
+        if max_tokens is not None:
+            meta["max_tokens_per_attempt"] = int(max_tokens)
+        st["metadata"] = meta
+        outcome.update(
+            {
+                "model": st.get("model"),
+                "max_attempts": meta.get("max_attempts"),
+                "max_wall_sec": meta.get("max_wall_sec"),
+                "max_tokens_per_attempt": meta.get("max_tokens_per_attempt"),
+                "wave": st.get("wave"),
+            }
+        )
 
     try:
         updated = update_status(cfg, cid, mut)
@@ -471,6 +509,13 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "consult_extra_attempts_left": updated.get("consult_extra_attempts_left"),
             "thinking": updated.get("thinking"),
             "priority": updated.get("priority"),
+            "model": updated.get("model"),
+            "wave": updated.get("wave"),
+            "overrides": {
+                "max_attempts": outcome.get("max_attempts"),
+                "max_wall_sec": outcome.get("max_wall_sec"),
+                "max_tokens_per_attempt": outcome.get("max_tokens_per_attempt"),
+            },
         }
     )
 
@@ -718,7 +763,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("requeue", help="requeue a challenge")
     p.add_argument("--challenge", required=True)
     p.add_argument("--thinking", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--max-attempts", type=int, default=None)
+    p.add_argument("--max-wall-sec", type=float, default=None)
+    p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--priority", type=int, default=None)
+    p.add_argument("--wave", type=int, default=None)
     p.add_argument("--config", default=None)
 
     p = sub.add_parser("note", help="append a human note to notes.md")
