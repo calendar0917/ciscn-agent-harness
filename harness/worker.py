@@ -44,6 +44,7 @@ from common import (
     get_sandbox_config,
     get_subquestions,
     clear_wrapup_request,
+    INFRA_FAILURE_TYPES,
     load_config,
     load_steer_acks,
     load_steer_queue,
@@ -1052,6 +1053,10 @@ class WorkerRPCError(RuntimeError):
     """Transport/command failure while controlling a worker `pi --mode rpc` process."""
 
 
+class WorkerInterrupted(RuntimeError):
+    """Raised when a signal requests the worker to stop gracefully."""
+
+
 class WorkerRPCClient:
     """Strict LF-framed JSONL client for a long-lived ``pi --mode rpc`` child.
 
@@ -1182,10 +1187,19 @@ class WorkerRPCClient:
         *,
         timeout: float,
         on_record: Any = None,
+        cancel_check: Any = None,
     ) -> dict[str, Any]:
         cid = self.send(payload)
         deadline = time.monotonic() + max(0.05, float(timeout))
         while True:
+            if cancel_check is not None:
+                try:
+                    if cancel_check():
+                        raise WorkerInterrupted("worker interrupted by signal")
+                except WorkerInterrupted:
+                    raise
+                except Exception:
+                    pass
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
@@ -1536,6 +1550,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         waiting_local = False
         returncode_local: int | None = None
         start_error: str | None = None
+        interrupted_local = False
         killed_by_worker_local = False
         sandbox_diag_local: dict[str, Any] | None = None
         diag_logged_local = False
@@ -1582,6 +1597,20 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 pass
 
         with events_path.open("w", encoding="utf-8") as out_f, stderr_path.open("w", encoding="utf-8") as err_f:
+            if signal_cancelled():
+                duration_local = round(time.monotonic() - t0_local, 2)
+                return {
+                    "parser": parser_obj,
+                    "returncode": None,
+                    "timed_out": False,
+                    "budget_reason": None,
+                    "waiting_target_interrupted": False,
+                    "start_error": None,
+                    "signal": worker_signal.get("name"),
+                    "duration": duration_local,
+                    "killed_by_worker": False,
+                    "sandbox_exit_diagnostics": None,
+                }
             try:
                 proc = subprocess.Popen(
                     cmd_list,
@@ -1639,6 +1668,21 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             if backend == "sandbox":
                 deadline = time.monotonic() + max(1.0, start_timeout)
                 while True:
+                    if signal_cancelled():
+                        append_activity(cfg, cid, "worker", f"signal {worker_signal.get('name')} received during sandbox startup")
+                        stop_pi(signal.SIGTERM)
+                        return {
+                            "parser": parser_obj,
+                            "returncode": returncode_local,
+                            "timed_out": False,
+                            "budget_reason": None,
+                            "waiting_target_interrupted": False,
+                            "start_error": None,
+                            "signal": worker_signal.get("name"),
+                            "duration": round(time.monotonic() - t0_local, 2),
+                            "killed_by_worker": True,
+                            "sandbox_exit_diagnostics": sandbox_diag_local,
+                        }
                     rc = proc.poll()
                     if rc is not None:
                         try:
@@ -1736,6 +1780,11 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         if rc is not None:
                             returncode_local = rc
                             break
+                        if signal_cancelled():
+                            interrupted_local = True
+                            append_activity(cfg, cid, "worker", f"signal {worker_signal.get('name')} received; stopping pi")
+                            stop_pi(signal.SIGTERM)
+                            break
                         if timeout > 0 and elapsed > timeout:
                             timed_out_local = True
                             append_activity(cfg, cid, "worker", f"hard timeout after {int(elapsed)}s")
@@ -1798,6 +1847,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "budget_reason": budget_local,
             "waiting_target_interrupted": waiting_local,
             "start_error": None,
+            "signal": worker_signal.get("name") if interrupted_local else None,
             "duration": duration_local,
             "killed_by_worker": killed_by_worker_local,
             "sandbox_exit_diagnostics": sandbox_diag_local,
@@ -1813,6 +1863,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         start_error: str | None = None
         rpc_failure_local: str | None = None
         prompt_error_local: str | None = None
+        interrupted_local = False
         killed_by_worker_local = False
         sandbox_diag_local: dict[str, Any] | None = None
         diag_logged_local = False
@@ -2228,6 +2279,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     {"type": "steer", "message": WRAPUP_INSTRUCTION},
                     timeout=3.0,
                     on_record=process_record,
+                    cancel_check=signal_cancelled,
                 )
                 if resp.get("success"):
                     sent_resp = resp
@@ -2242,6 +2294,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         {"type": "prompt", "message": WRAPUP_INSTRUCTION, "streamingBehavior": "steer"},
                         timeout=3.0,
                         on_record=process_record,
+                        cancel_check=signal_cancelled,
                     )
                     if resp2.get("success"):
                         sent_resp = resp2
@@ -2331,10 +2384,13 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
             # --- RPC handshake (get_state) ---
             try:
+                if signal_cancelled():
+                    raise WorkerInterrupted("worker interrupted by signal")
                 state_resp = client.request(
                     {"type": "get_state"},
                     timeout=rpc_handshake_timeout,
                     on_record=process_record,
+                    cancel_check=signal_cancelled,
                 )
                 if not state_resp.get("success") or not isinstance(state_resp.get("data"), dict):
                     raise WorkerRPCError(
@@ -2353,18 +2409,24 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     )
                 except FileNotFoundError:
                     pass
+            except WorkerInterrupted:
+                interrupted_local = True
             except Exception as exc:
-                rpc_failure_local = f"rpc handshake failed: {exc}"
-                log_event(cfg, "rpc_failed", challenge_id=cid, stage="handshake", error=str(exc))
-                append_activity(cfg, cid, "worker", rpc_failure_local[:180], update=False)
+                if signal_cancelled():
+                    interrupted_local = True
+                else:
+                    rpc_failure_local = f"rpc handshake failed: {exc}"
+                    log_event(cfg, "rpc_failed", challenge_id=cid, stage="handshake", error=str(exc))
+                    append_activity(cfg, cid, "worker", rpc_failure_local[:180], update=False)
 
-            if rpc_failure_local is None:
+            if rpc_failure_local is None and not interrupted_local:
                 # --- initial prompt for this attempt ---
                 try:
                     prompt_resp = client.request(
                         {"type": "prompt", "message": prompt},
-                        timeout=max(5.0, min(30.0, rpc_handshake_timeout)),
+                        timeout=max(1.0, min(30.0, rpc_handshake_timeout)),
                         on_record=process_record,
+                        cancel_check=signal_cancelled,
                     )
                     if not prompt_resp.get("success"):
                         prompt_error_local = str(prompt_resp.get("error") or "prompt rejected")
@@ -2377,15 +2439,29 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         if not wrap_state.get("active") and phase in ("starting", "idle"):
                             set_phase("waiting_model")
                         live_status_flush(force=True)
+                except WorkerInterrupted:
+                    interrupted_local = True
                 except Exception as exc:
-                    prompt_error_local = str(exc)[:300]
+                    if signal_cancelled():
+                        interrupted_local = True
+                    elif isinstance(exc, (TimeoutError, WorkerRPCError)):
+                        # Prompt RPC transport/response failure (timeout, closed
+                        # pipe, process exit before accepting the prompt) is an
+                        # RPC infrastructure failure, not a model/pi_error.
+                        rpc_failure_local = f"rpc prompt failed: {exc}"
+                        log_event(cfg, "rpc_failed", challenge_id=cid, stage="prompt", error=str(exc))
+                        append_activity(cfg, cid, "worker", rpc_failure_local[:180], update=False)
+                    else:
+                        prompt_error_local = str(exc)[:300]
 
         finally:
             pass
 
-        # If handshake/prompt failed, force cleanup and return early.
-        if rpc_failure_local is not None or prompt_error_local is not None:
-            stop_client_force("rpc failure")
+        # If handshake/prompt failed or a signal arrived, force cleanup and return early.
+        if interrupted_local or rpc_failure_local is not None or prompt_error_local is not None:
+            if interrupted_local:
+                append_activity(cfg, cid, "worker", f"signal {worker_signal.get('name')} received; aborting RPC session")
+            stop_client_force("signal" if interrupted_local else "rpc failure", abort=interrupted_local)
             if backend == "sandbox" and sname:
                 collect_sandbox_diag_rpc("rpc_failure")
                 docker_rm_force(cfg, sname, timeout=stop_timeout)
@@ -2401,6 +2477,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "stall_reason": None,
                 "waiting_target_interrupted": False,
                 "start_error": None,
+                "signal": worker_signal.get("name") if interrupted_local else None,
                 "rpc_failure": rpc_failure_local,
                 "prompt_error": prompt_error_local,
                 "duration": duration_local,
@@ -2421,15 +2498,25 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     except queue.Empty:
                         break
                     process_record(rec)
-                if closed_record is not None and client.proc is not None and client.proc.poll() is not None:
-                    returncode_local = client.proc.poll()
-                    # Drain once more after exit marker race.
+                if closed_record is not None:
+                    # stdout EOF / reader closed: never keep looping until wall
+                    # timeout waiting for events that can no longer arrive.
+                    if client.proc is not None and client.proc.poll() is not None:
+                        returncode_local = client.proc.poll()
+                    else:
+                        with contextlib.suppress(Exception):
+                            returncode_local = client.terminate(grace=0.5)
                     while True:
                         try:
                             rec = client.records.get_nowait()
                         except queue.Empty:
                             break
                         process_record(rec)
+                    break
+                if signal_cancelled():
+                    append_activity(cfg, cid, "worker", f"signal {worker_signal.get('name')} received; aborting RPC session")
+                    interrupted_local = True
+                    stop_client_force("signal", abort=True)
                     break
 
                 # Periodic notes tracking and waiting_target check.
@@ -2606,11 +2693,15 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     wrap_state["completed"] = True
                     wrap_state["settled_at"] = now_iso()
             if client.is_alive():
-                client.close_stdin()
-                rc_wait = client.wait_exit(
-                    2.5 if not wrap_state.get("timed_out") else 0.8,
-                    on_record=process_record,
-                )
+                if interrupted_local or signal_cancelled():
+                    killed_by_worker_local = True
+                    rc_wait = client.terminate(grace=0.5)
+                else:
+                    client.close_stdin()
+                    rc_wait = client.wait_exit(
+                        2.5 if not wrap_state.get("timed_out") else 0.8,
+                        on_record=process_record,
+                    )
                 if rc_wait is None and client.proc is not None and client.proc.poll() is None:
                     with contextlib.suppress(Exception):
                         client.request(
@@ -2695,6 +2786,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "stall_reason": stall_local,
             "waiting_target_interrupted": waiting_local,
             "start_error": None,
+            "signal": worker_signal.get("name") if (interrupted_local or signal_cancelled()) else None,
             "rpc_failure": rpc_failure_local,
             "prompt_error": prompt_error_local,
             "duration": duration_local,
@@ -2731,6 +2823,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             agent_dir_path = None
 
     old_handlers: dict[int, Any] = {}
+    worker_signal: dict[str, Any] = {"signum": None, "name": None}
 
     def restore_signal_handlers() -> None:
         for sig, handler in old_handlers.items():
@@ -2740,20 +2833,21 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 pass
         old_handlers.clear()
 
-    if sandbox_requested:
-        def _on_signal(signum: int, _frame: Any) -> None:
-            try:
-                cleanup_sandbox(cfg, cid, force=True)
-            except Exception:
-                pass
-            cleanup_agent_dir()
-            raise SystemExit(128 + signum)
-
+    def _on_signal(signum: int, _frame: Any) -> None:
         try:
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                old_handlers[sig] = signal.signal(sig, _on_signal)
+            worker_signal["name"] = signal.Signals(signum).name
         except Exception:
-            old_handlers.clear()
+            worker_signal["name"] = str(signum)
+        worker_signal["signum"] = int(signum)
+
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.signal(sig, _on_signal)
+    except Exception:
+        old_handlers.clear()
+
+    def signal_cancelled() -> bool:
+        return bool(worker_signal.get("signum"))
 
     def make_result_path() -> Path:
         return results_dir / f"{slug}.json"
@@ -2766,7 +2860,9 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         return list(seq[:-1]) + ["<prompt>"]
 
     outcome: dict[str, Any] | None = None
-    if sandbox_requested:
+    if signal_cancelled():
+        append_activity(cfg, cid, "worker", f"signal {worker_signal.get('name')} received before execution")
+    if sandbox_requested and not signal_cancelled():
         try:
             agent_dir_path = Path(tempfile.mkdtemp(prefix="ciscn-sbx-pi-"))
             try:
@@ -2808,7 +2904,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         except Exception as exc:
             sandbox_failure = f"sandbox setup failed: {exc}"
             cleanup_sandbox(cfg, cid, force=True)
-    else:
+    elif not signal_cancelled():
         if rpc_enabled:
             cmd = build_rpc_pi_command(
                 cfg,
@@ -2821,6 +2917,21 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
         outcome = run_execution("host", cmd)
         actual_backend = "host"
+    else:
+        from_types = StreamParser()
+        outcome = {
+            "parser": from_types,
+            "returncode": None,
+            "timed_out": False,
+            "budget_reason": None,
+            "stall_reason": None,
+            "waiting_target_interrupted": False,
+            "start_error": None,
+            "signal": worker_signal.get("name"),
+            "duration": 0.0,
+            "killed_by_worker": False,
+            "sandbox_exit_diagnostics": None,
+        }
 
     if sandbox_failure:
         log_event(
@@ -2963,7 +3074,20 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             restore_signal_handlers()
             return 1
 
-    assert outcome is not None
+    if outcome is None:
+        outcome = {
+            "parser": StreamParser(),
+            "returncode": None,
+            "timed_out": False,
+            "budget_reason": None,
+            "stall_reason": None,
+            "waiting_target_interrupted": False,
+            "start_error": None,
+            "signal": worker_signal.get("name"),
+            "duration": 0.0,
+            "killed_by_worker": False,
+            "sandbox_exit_diagnostics": None,
+        }
     parser = outcome["parser"]
     returncode = outcome.get("returncode")
     timed_out = bool(outcome.get("timed_out"))
@@ -2971,6 +3095,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     stall_reason = outcome.get("stall_reason")
     rpc_failure = outcome.get("rpc_failure")
     prompt_failure = outcome.get("prompt_error")
+    start_error = outcome.get("start_error")
+    signal_name = outcome.get("signal") or (worker_signal.get("name") if signal_cancelled() else None)
     wrapup_info = outcome.get("wrapup") if isinstance(outcome.get("wrapup"), dict) else None
     rpc_outcome = outcome.get("rpc") if isinstance(outcome.get("rpc"), dict) else None
     waiting_target_interrupted = bool(outcome.get("waiting_target_interrupted"))
@@ -3006,7 +3132,13 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     attempt_cumulative_tokens = int(parser.cumulative_tokens or 0)
     cumulative_tokens = int(base_cumulative_tokens + attempt_cumulative_tokens)
     context_tokens = int(parser.context_tokens or _usage_total(parsed.get("usage")))
-    error_message = parsed.get("error_message") or prompt_failure or rpc_failure
+    error_message = (
+        parsed.get("error_message")
+        or prompt_failure
+        or rpc_failure
+        or start_error
+        or (f"worker interrupted by signal {signal_name}" if signal_name else None)
+    )
     result = {
         "challenge_id": cid,
         "ts": now_iso(),
@@ -3051,6 +3183,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         "error_message": error_message,
         "rpc_failure": rpc_failure,
         "prompt_error": prompt_failure,
+        "start_error": start_error,
+        "signal": signal_name,
         "stall_reason": stall_reason,
         "wrapup": wrapup_info,
         "rpc": {
@@ -3085,6 +3219,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     pi_error = (
         timed_out
         or bool(prompt_failure)
+        or bool(start_error)
+        or bool(signal_name)
         or returncode not in (0, None)
         or parsed.get("stop_reason") in ("error", "aborted")
         or parsed.get("settled_aborted") is True
@@ -3289,6 +3425,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         elif sandbox_infra_reason and not has_candidate:
             s["status"] = "stuck"
             s["last_error"] = f"sandbox error: {sandbox_infra_reason[:280]}"
+        elif start_error:
+            s["status"] = "stuck"
+            s["last_error"] = f"pi start failed: {str(start_error)[:250]}"
+        elif signal_name:
+            s["status"] = "stuck"
+            s["last_error"] = f"worker interrupted by signal {signal_name}"
         elif pi_error:
             reason = parsed.get("error_message") or (
                 "timed out" if timed_out else f"pi exit={returncode} stop={parsed.get('stop_reason')}"
@@ -3344,6 +3486,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         exit_reason = (
             rpc_failure
             or prompt_failure
+            or start_error
+            or (f"signal {signal_name}" if signal_name else None)
             or stall_reason
             or budget_reason
             or (f"pi timeout after {timeout:g}s" if timed_out else None)
@@ -3384,6 +3528,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "rpc": bool(rpc_enabled),
                 "wrapup": wrapup_info,
             },
+        )
+        hist_now = s.get("attempt_history") if isinstance(s.get("attempt_history"), list) else []
+        s["infra_failures"] = sum(
+            1
+            for e in hist_now
+            if isinstance(e, dict) and str(e.get("failure_type") or "") in INFRA_FAILURE_TYPES
         )
 
     updated = update_status(cfg, cid, apply_result)

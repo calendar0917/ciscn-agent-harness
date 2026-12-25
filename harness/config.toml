@@ -230,6 +230,18 @@ min_free_mem_mb = 2048
 mem_check_interval_sec = 10
 # Optional override for tests/custom hosts (default /proc/meminfo).
 # meminfo_path = "/proc/meminfo"
+# Host disk protection: before spawning new workers check free disk on
+# disk_check_path (default state_dir) and pause spawns when below
+# min_free_disk_mb (0 disables). Fail-open if disk usage cannot be read.
+# Low-disk transitions log host_disk_low/host_disk_recovered; use
+# `ctl.py prune --dry-run` / `ctl.py prune` to clean terminal logs safely.
+min_free_disk_mb = 2048
+disk_check_interval_sec = 10
+# disk_check_path = "../state"
+# Coordinator singleton lock file (default state/locks/coordinator.lock).
+# OS flock is released automatically on crash/SIGKILL; `coordinator.py run --force`
+# stops a verified existing coordinator before taking over.
+# coordinator_lock_path = "../state/locks/coordinator.lock"
 # "wave_first" or "points_first".
 priority_fn = "wave_first"
 wave_weights = [0, 1000, 500, 100]

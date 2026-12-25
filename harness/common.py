@@ -66,6 +66,166 @@ def ensure_runtime_dirs(cfg: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Host resource / instance-lock helpers
+# ---------------------------------------------------------------------------
+
+
+def read_disk_free_mb(path: str | os.PathLike[str]) -> float | None:
+    """Return free disk space (MiB) for the filesystem holding ``path``.
+
+    Walks up to the nearest existing parent for paths not created yet. Returns
+    None on any error so callers fail open (never crash scheduling/preflight).
+    """
+    try:
+        p = Path(path).expanduser()
+        if not p.is_absolute():
+            p = (HARNESS_DIR / p).resolve()
+        probe = p
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if not probe.exists():
+            probe = Path("/")
+        usage = shutil.disk_usage(str(probe))
+        return float(usage.free) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+
+
+def dir_size_bytes(path: str | os.PathLike[str]) -> int:
+    """Best-effort recursive size of a directory (0 when missing/unreadable)."""
+    total = 0
+    try:
+        root = Path(path)
+        if not root.exists():
+            return 0
+        if root.is_file():
+            return root.stat().st_size
+        for entry in root.rglob("*"):
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    total += entry.stat().st_size
+            except Exception:
+                continue
+    except Exception:
+        return total
+    return total
+
+
+class InstanceLockError(RuntimeError):
+    """Raised when a singleton instance lock is already held by another process."""
+
+    def __init__(self, message: str, *, path: Path | None = None, holder: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.path = path
+        self.holder = holder or {}
+
+
+def instance_lock_path(cfg: dict[str, Any], name: str) -> Path:
+    """Path for a singleton process lock under state/locks/<name>.lock."""
+    sched = cfg.get("scheduling") if isinstance(cfg.get("scheduling"), dict) else {}
+    if name == "coordinator" and sched.get("coordinator_lock_path"):
+        return resolve_path(cfg, str(sched["coordinator_lock_path"]))
+    return path_cfg(cfg, "state_dir") / "locks" / f"{name}.lock"
+
+
+def read_instance_lock_info(path: Path) -> dict[str, Any]:
+    """Best-effort read of lock metadata (never raises)."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    # Legacy plain-pid lock file.
+    first = raw.splitlines()[0].strip()
+    try:
+        return {"pid": int(first)}
+    except Exception:
+        return {}
+
+
+class InstanceLock:
+    """OS-backed singleton lock (flock) with pid/config metadata in the file.
+
+    flock is automatically released by the kernel when the holder crashes or is
+    SIGKILLed, so a stale lock file never blocks a legitimate restart. The file
+    content is written in-place (never atomically replaced) so the flock stays
+    associated with the same inode.
+    """
+
+    def __init__(self, cfg: dict[str, Any], name: str, *, path: Path | None = None):
+        self.cfg = cfg
+        self.name = name
+        self.path = Path(path).resolve() if path else instance_lock_path(cfg, name)
+        self._fh: Any = None
+        self.info: dict[str, Any] = {}
+
+    def acquire(self) -> dict[str, Any]:
+        if self._fh is not None:
+            return self.info
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = self.path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            holder = read_instance_lock_info(self.path)
+            with contextlib.suppress(Exception):
+                fh.close()
+            pid = holder.get("pid")
+            detail = f"pid={pid}" if pid else "unknown holder"
+            if holder.get("started_at"):
+                detail += f", started_at={holder.get('started_at')}"
+            raise InstanceLockError(
+                f"another {self.name} instance is already running ({self.path}; {detail})",
+                path=self.path,
+                holder=holder,
+            ) from exc
+        except Exception:
+            with contextlib.suppress(Exception):
+                fh.close()
+            raise
+        info = {
+            "name": self.name,
+            "pid": os.getpid(),
+            "started_at": now_iso(),
+            "config": self.cfg.get("_config_path"),
+            "host": os.uname().nodename if hasattr(os, "uname") else "",
+        }
+        with contextlib.suppress(Exception):
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps(info, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._fh = fh
+        self.info = info
+        return info
+
+    def release(self) -> None:
+        fh = self._fh
+        self._fh = None
+        if fh is None:
+            return
+        with contextlib.suppress(Exception):
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(Exception):
+            fh.close()
+
+    def __enter__(self) -> "InstanceLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+# ---------------------------------------------------------------------------
 # Dynamic control-plane policy (state/policy.json overrides config defaults)
 # ---------------------------------------------------------------------------
 
@@ -277,6 +437,30 @@ def clear_wrapup_request(cfg: dict[str, Any], cid: str) -> bool:
         return False
     except Exception:
         return False
+
+
+def clear_steer_state(cfg: dict[str, Any], cid: str) -> dict[str, bool]:
+    """Remove queued/acked steer state for a challenge (operator requeue/abandon/stop).
+
+    Safe to call when no files exist. Pending steer entries are intentionally
+    cleared on explicit operator transitions (requeue/stop/abandon) so stale
+    instructions cannot leak into a later attempt.
+    """
+    qpath = steer_queue_path(cfg, cid)
+    apath = steer_ack_path(cfg, cid)
+    removed_queue = False
+    removed_ack = False
+    for path, flag in ((qpath, "q"), (apath, "a")):
+        if path.exists():
+            try:
+                path.unlink()
+                if flag == "q":
+                    removed_queue = True
+                else:
+                    removed_ack = True
+            except Exception:
+                pass
+    return {"queue_removed": removed_queue, "ack_removed": removed_ack}
 
 
 def kill_orphan_worker_rpc_children(
@@ -1848,6 +2032,16 @@ def classify_failure(
         return "stall"
     if timeout_stopped or "hard-timeout" in kr or "hard timeout" in kr or "timeout" in kr:
         return "wall_timeout"
+
+    if (
+        result.get("start_error")
+        or "pi start failed" in low_err
+        or "failed to start host" in low_err
+        or "failed to start sandbox" in low_err
+    ):
+        return "pi_error"
+    if result.get("signal") or "interrupted by signal" in low_err or "terminated by signal" in low_err:
+        return "pi_error"
 
     if rejected:
         return "flag_format_rejected"

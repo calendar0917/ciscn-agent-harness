@@ -144,6 +144,9 @@ def process_command(cmd):
                        "model": {"id": argval("--model")}, "thinkingLevel": argval("--thinking")}})
         return
     if typ == "prompt":
+        if mode == "prompt_hang":
+            time.sleep(30)
+            return
         text = str(cmd.get("message") or "")
         sess.setdefault("messages", []).append({"role": "user", "text": text})
         save_sess()
@@ -255,6 +258,48 @@ def run_turn(prompt_text):
                   "result": {"content": [{"type": "text", "text": "ok"}]}, "isError": False, "durationMs": 2})
         final = ctrl.get("final") or {"status": "solved", "flag": "flag{rpc_ok}", "summary": "rpc solved", "next_steps": ""}
         finish_with(final)
+        return
+    if mode == "accepted_no_events":
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            res = poll_input(0.05)
+            if res == "":
+                break
+        return
+    if mode in ("stream_hang",):
+        u = ctrl.get("usage", {"input": 40, "output": 10, "totalTokens": 50})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({"type": "message_update", "usage": u,
+              "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "partial stream"}})
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            res = poll_input(0.05)
+            if res == "":
+                break
+        return
+    if mode == "disconnect_midway":
+        u = ctrl.get("usage", {"input": 40, "output": 10, "totalTokens": 50})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({"type": "message_update", "usage": u,
+              "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "partial before disconnect"}})
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        os._exit(1)
+    if mode == "provider_error":
+        u = ctrl.get("usage", {"input": 40, "output": 10, "totalTokens": 50})
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({"type": "message_update", "usage": u,
+              "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "partial before error"}})
+        emit({"type": "message_end", "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "partial before error"}],
+            "stopReason": "error",
+            "errorMessage": ctrl.get("error_message", "provider error: upstream HTTP 500"),
+            "usage": u,
+        }})
+        emit({"type": "agent_settled", "aborted": True})
         return
     if mode == "multi_turn":
         u1 = ctrl.get("usage1", {"input": 100, "output": 20, "totalTokens": 120})

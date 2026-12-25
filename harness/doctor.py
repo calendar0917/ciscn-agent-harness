@@ -495,24 +495,44 @@ def run_doctor(cfg: dict[str, Any], *, check_local_targets: bool = True) -> dict
             )
         )
 
-    # 6. Disk free space.
+    # 6. Disk free space (doctor thresholds + scheduling min_free_disk_mb guard).
     doctor_cfg = cfg.get("doctor") or {}
-    warn_gb = float(doctor_cfg.get("disk_warn_free_gb", 5.0) or 5.0)
-    fail_gb = float(doctor_cfg.get("disk_fail_free_gb", 2.0) or 2.0)
+    try:
+        warn_gb = float(doctor_cfg.get("disk_warn_free_gb", 5.0) or 5.0)
+    except (TypeError, ValueError):
+        warn_gb = 5.0
+    try:
+        fail_gb = float(doctor_cfg.get("disk_fail_free_gb", 2.0) or 2.0)
+    except (TypeError, ValueError):
+        fail_gb = 2.0
+    try:
+        min_free_disk_mb = float((cfg.get("scheduling") or {}).get("min_free_disk_mb", 0) or 0)
+    except (TypeError, ValueError):
+        min_free_disk_mb = 0.0
     base_path = path_cfg(cfg, "state_dir")
     disk_target = base_path if base_path.exists() else (base_path.parent if base_path.parent.exists() else Path("/"))
     try:
         usage = shutil.disk_usage(str(disk_target))
         free_gb = usage.free / (1024 ** 3)
         total_gb = usage.total / (1024 ** 3)
-        if free_gb < fail_gb:
+        free_mb = usage.free / (1024 ** 2)
+        guard_triggered = min_free_disk_mb > 0 and free_mb < min_free_disk_mb
+        if free_gb < fail_gb or guard_triggered:
+            reason = (
+                f"disk free {free_gb:.1f}GB < {fail_gb:g}GB on {disk_target}"
+                if free_gb < fail_gb
+                else f"disk free {free_gb:.1f}GB < scheduling min_free_disk_mb={min_free_disk_mb:g}MB on {disk_target}"
+            )
             checks.append(
                 _check(
                     "disk",
                     "fail",
-                    f"disk free {free_gb:.1f}GB < {fail_gb:g}GB on {disk_target}",
-                    "free disk space (clean old logs/results/containers) before running workers",
+                    reason + "; coordinator will pause new spawns",
+                    "free disk space: run `ctl prune --dry-run` then `ctl prune` (terminal logs/old attempt results) or `ctl prune --sessions`; remove old containers",
                     free_gb=round(free_gb, 2),
+                    free_mb=round(free_mb, 1),
+                    min_free_disk_mb=min_free_disk_mb,
+                    disk_path=str(disk_target),
                 )
             )
         elif free_gb < warn_gb:
@@ -521,8 +541,10 @@ def run_doctor(cfg: dict[str, Any], *, check_local_targets: bool = True) -> dict
                     "disk",
                     "warn",
                     f"disk free {free_gb:.1f}GB is low (< {warn_gb:g}GB) on {disk_target}",
-                    "consider cleaning old logs/results before competition",
+                    "consider cleaning old logs/results before competition: `ctl prune --dry-run` then `ctl prune`",
                     free_gb=round(free_gb, 2),
+                    min_free_disk_mb=min_free_disk_mb,
+                    disk_path=str(disk_target),
                 )
             )
         else:
@@ -530,8 +552,15 @@ def run_doctor(cfg: dict[str, Any], *, check_local_targets: bool = True) -> dict
                 _check(
                     "disk",
                     "pass",
-                    f"disk free {free_gb:.1f}GB / {total_gb:.1f}GB on {disk_target}",
+                    f"disk free {free_gb:.1f}GB / {total_gb:.1f}GB on {disk_target}"
+                    + (
+                        f" (min_free_disk_mb={min_free_disk_mb:g}MB)"
+                        if min_free_disk_mb > 0
+                        else ""
+                    ),
                     free_gb=round(free_gb, 2),
+                    min_free_disk_mb=min_free_disk_mb,
+                    disk_path=str(disk_target),
                 )
             )
     except Exception as exc:

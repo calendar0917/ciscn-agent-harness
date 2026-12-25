@@ -31,6 +31,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -46,21 +47,26 @@ from common import (
     atomic_write_json,
     challenge_dir,
     control_dir,
+    dir_size_bytes,
     ensure_runtime_dirs,
     file_lock,
     get_effective_policy,
     get_interaction,
+    iter_challenge_status_paths,
     load_config,
     load_policy_overrides,
     load_steer_queue,
     steer_ack_path,
     log_event,
     now_iso,
+    path_cfg,
     policy_path,
     read_status,
+    read_status_path,
     slug_of,
     update_status,
     validate_policy_overrides,
+    worker_session_dir,
 )
 import doctor as doctor_mod
 import monitor as monitor_mod
@@ -577,6 +583,178 @@ def cmd_status(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str,
     )
 
 
+def cmd_prune(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Safely clean terminal-challenge logs / archived results / sessions.
+
+    Never touches challenges that are running or still in progress/retryable
+    (todo/queued/running/stuck/partial/needs_review/waiting_target) nor the
+    current latest result JSON. Only solved/abandoned challenges with no live
+    worker_pid are eligible. Default dry_run=False; use --dry-run to preview.
+    """
+    dry_run = bool(getattr(args, "dry_run", False))
+    include_sessions = bool(getattr(args, "sessions", False))
+    try:
+        older_hours = float(getattr(args, "older_than_hours", 0) or 0)
+    except (TypeError, ValueError):
+        return _error("prune", "--older-than-hours must be a number >= 0")
+    if older_hours < 0:
+        return _error("prune", "--older-than-hours must be >= 0")
+    cutoff = time.time() - older_hours * 3600.0 if older_hours > 0 else None
+
+    safe: list[tuple[str, dict[str, Any]]] = []
+    skipped_active: list[str] = []
+    for path in iter_challenge_status_paths(cfg):
+        st = read_status_path(path)
+        if not st:
+            continue
+        cid = str(st.get("id") or f"{path.parent.parent.name}/{path.parent.name}")
+        status = str(st.get("status") or "")
+        pid_raw = st.get("worker_pid")
+        alive = False
+        try:
+            if pid_raw is not None and _pid_alive(int(pid_raw)):
+                alive = True
+        except Exception:
+            alive = False
+        if status in ("solved", "abandoned") and not alive:
+            safe.append((cid, st))
+        else:
+            skipped_active.append(cid)
+
+    logs_dir = path_cfg(cfg, "logs_dir")
+    results_dir = path_cfg(cfg, "results_dir")
+    candidates: list[dict[str, Any]] = []
+    log_suffixes = (".events.jsonl", ".stderr.log", ".worker.log", ".prompt.md")
+    for cid, _st in safe:
+        slug = slug_of(cid)
+        try:
+            existing_logs = list(logs_dir.glob(f"{slug}.*")) if logs_dir.exists() else []
+        except Exception:
+            existing_logs = []
+        for path in existing_logs:
+            if not path.is_file():
+                continue
+            if not any(path.name == f"{slug}{suffix}" for suffix in log_suffixes):
+                continue
+            try:
+                size = path.stat().st_size
+                mtime = path.stat().st_mtime
+            except Exception:
+                continue
+            if cutoff is not None and mtime >= cutoff:
+                continue
+            candidates.append(
+                {
+                    "kind": "log",
+                    "challenge_id": cid,
+                    "path": str(path),
+                    "size_bytes": size,
+                    "mtime": mtime,
+                }
+            )
+        try:
+            archived = list(results_dir.glob(f"{slug}.attempt*.json")) if results_dir.exists() else []
+        except Exception:
+            archived = []
+        for path in archived:
+            if not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+                mtime = path.stat().st_mtime
+            except Exception:
+                continue
+            if cutoff is not None and mtime >= cutoff:
+                continue
+            candidates.append(
+                {
+                    "kind": "archived_result",
+                    "challenge_id": cid,
+                    "path": str(path),
+                    "size_bytes": size,
+                    "mtime": mtime,
+                }
+            )
+        if include_sessions:
+            sdir = worker_session_dir(cfg, cid)
+            if sdir.exists() and sdir.is_dir():
+                try:
+                    mtime = sdir.stat().st_mtime
+                except Exception:
+                    mtime = 0.0
+                if cutoff is None or mtime < cutoff:
+                    candidates.append(
+                        {
+                            "kind": "session",
+                            "challenge_id": cid,
+                            "path": str(sdir),
+                            "size_bytes": dir_size_bytes(sdir),
+                            "mtime": mtime,
+                        }
+                    )
+
+    candidates.sort(key=lambda c: c["path"])
+    before_bytes = dir_size_bytes(logs_dir) + dir_size_bytes(results_dir)
+    deleted: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    reclaimed = 0
+    if not dry_run:
+        for cand in candidates:
+            path = Path(cand["path"])
+            try:
+                if cand["kind"] == "session":
+                    if path.exists():
+                        shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+                deleted.append(cand)
+                reclaimed += int(cand.get("size_bytes") or 0)
+            except Exception as exc:
+                errors.append(
+                    {
+                        "path": str(path),
+                        "kind": cand.get("kind"),
+                        "error": str(exc),
+                    }
+                )
+    after_bytes = dir_size_bytes(logs_dir) + dir_size_bytes(results_dir) if not dry_run else before_bytes
+    payload = {
+        "ok": not errors,
+        "action": "prune",
+        "dry_run": dry_run,
+        "safe_challenges": [cid for cid, _ in safe],
+        "skipped_active": sorted(skipped_active),
+        "include_sessions": include_sessions,
+        "older_than_hours": older_hours,
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(int(c.get("size_bytes") or 0) for c in candidates),
+        "candidates": candidates,
+        "deleted_count": len(deleted),
+        "deleted": deleted,
+        "reclaimed_bytes": reclaimed,
+        "reclaimed_mb": round(reclaimed / (1024 * 1024), 3),
+        "errors": errors,
+        "logs_results_bytes_before": before_bytes,
+        "logs_results_bytes_after": after_bytes,
+        "note": (
+            "Only solved/abandoned challenges without a live worker are eligible; "
+            "running/non-terminal challenges and latest results/<slug>.json are never deleted. "
+            "Use --sessions to also remove persistent pi sessions for terminal challenges."
+        ),
+    }
+    if not dry_run:
+        log_event(
+            cfg,
+            "prune_completed",
+            candidate_count=len(candidates),
+            deleted_count=len(deleted),
+            reclaimed_bytes=reclaimed,
+            include_sessions=include_sessions,
+            errors=len(errors),
+        )
+    return payload, (0 if not errors else 1)
+
+
 def cmd_doctor(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
     result = doctor_mod.run_doctor(cfg)
     payload = {"ok": True, "action": "doctor"}
@@ -1040,6 +1218,14 @@ def schema_document() -> dict[str, Any]:
                 "benchmark_helper": True,
                 "behavior": "local offline benchmark simulation only; production remote targets use target-grant",
             },
+            "prune": {
+                "args": ["--dry-run", "--sessions", "--older-than-hours HOURS"],
+                "behavior": (
+                    "safe disk cleanup: removes logs and archived attempt results for terminal "
+                    "(solved/abandoned, no live worker) challenges only; --sessions also removes their "
+                    "persistent pi sessions; never deletes running/non-terminal data or latest results"
+                ),
+            },
             "intake": {
                 "args": ["--from-inbox", "--list", "--inbox PATH", "... forwarded intake.py args"],
                 "behavior": "forwards to intake.py with --from-inbox mapped to --scan-inbox",
@@ -1173,6 +1359,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="read-only compact status digest")
     sub.add_parser("doctor", help="environment preflight checks")
 
+    p_prune = sub.add_parser("prune", help="safe cleanup of terminal logs/archived results/sessions")
+    p_prune.add_argument("--dry-run", action="store_true", dest="dry_run")
+    p_prune.add_argument("--sessions", action="store_true", help="also remove persistent sessions for terminal challenges")
+    p_prune.add_argument("--older-than-hours", type=float, default=0.0, dest="older_than_hours")
+
     # consult
     p_cons = sub.add_parser("consult", help="sanitized strong-model consultant channel")
     sp_cons = p_cons.add_subparsers(dest="consult_cmd", required=True, parser_class=JsonArgumentParser)
@@ -1229,6 +1420,8 @@ def _is_mutating(args: argparse.Namespace) -> bool:
         return args.policy_cmd == "set"
     if cmd == "target":
         return args.target_cmd in ("start", "stop")
+    if cmd == "prune":
+        return not bool(getattr(args, "dry_run", False))
     if cmd == "consult":
         # request writes request/pending files + status consult_request; ask writes responses (or pending)
         return True
@@ -1305,6 +1498,8 @@ def main(argv: list[str] | None = None) -> int:
             payload, code = cmd_status(args, cfg)
         elif args.cmd == "doctor":
             payload, code = cmd_doctor(args, cfg)
+        elif args.cmd == "prune":
+            payload, code = cmd_prune(args, cfg)
         elif args.cmd == "consult":
             payload, code = cmd_consult(args, cfg, top_config)
         else:

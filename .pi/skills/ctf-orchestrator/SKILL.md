@@ -55,7 +55,7 @@ description: 接管并调度 CISCN CTF harness 全流水线：环境预检、收
      > state/orchestrator/dashboard.log 2>&1 &
    echo $! > state/orchestrator/dashboard.pid
    ```
-   也可用 `tmux`。coordinator 停止/重启前先记录；`kill` 只影响 coordinator，运行中 worker 会被下次启动收养（orphan adoption），不要手动杀 worker 进程。
+   也可用 `tmux`。coordinator 使用单实例锁 `state/locks/coordinator.lock`（OS flock + pid/启动信息）：误开第二个 `coordinator.py run` 会直接拒绝启动并记 `coordinator_lock_denied` 事件。需要替换旧 coordinator 时用 `coordinator.py run --force`（仅会停止 cmdline 校验为 coordinator.py 的持锁进程），或先记录 pid 正常 `kill`；不要绕过锁并发跑两个 coordinator。coordinator 停止/重启前先记录；`kill` 只影响 coordinator，运行中 worker 会被下次启动收养（orphan adoption；RPC worker 的 pi 子进程仍由原 worker 管理，coordinator 通过 status/wrapup/steer 文件监控和指挥），不要手动杀 worker 进程。
 4. **进入 monitor loop**（第 3 节）。人类消息从 dashboard chat / `state/supervisor/inbox.jsonl` / `state/supervisor/chat.jsonl` 进来时也要处理（supervisor 现在不是必需进程，聊天消息可能停在 inbox）。
 
 ## 3. Monitor loop 协议
@@ -96,6 +96,7 @@ python3 harness/monitor.py watch --once
   ```
 - **加并发**：`host_mem_low=false`、`host_mem_available_mb` 明显高于阈值（如 > 阈值 + 2×sandbox 内存）、无 OOM/`sandbox_infra`、有多个 `queued` 且槽位/磁盘充足；每次 +1~2 并观察。默认 `thinking=high` 保持不变（不要为了省 token 降 thinking/加批处理约束）。
 - **降并发/暂停**：出现 `host_memory_low`、OOM/容器 137、`sandbox_infra` 连续失败、目标容器把内存吃紧 → `ctl policy set --max-workers <更小>` 或 `--pause-all`；必要时 `ctl target stop --all`（仅本地 benchmark）或 `ctl stop` 某些题释放资源。**低内存时绝不硬加并发**。
+- **低磁盘保护**：`board.resources.disk_free_mb`/`min_free_disk_mb`/`disk_low` 与 `resource` 组 `host_disk_low` 告警；低于阈值时 coordinator 自动暂停新 spawn（已有 worker 继续），恢复后记 `host_disk_recovered`。磁盘紧张时先 `python3 harness/ctl.py prune --dry-run` 预览，再 `python3 harness/ctl.py prune` 清理已终态（solved/abandoned 且无存活 worker）题目的日志与旧 attempt 结果；需要时 `python3 harness/ctl.py prune --sessions` 清其旧 session。**不会**删除 running/未完成题数据或最新 `results/<slug>.json`。
 - target 槽位只有 2 个：remote 题 `waiting_target` 排队正常，不要为了“占位”乱 grant/编造；本地 benchmark 靶机不是平台槽位。
 
 ### 4.2 Worker 继续 vs 干预/重启/换策略
@@ -105,7 +106,7 @@ python3 harness/monitor.py watch --once
 - **让它继续**：最近有工具活动/notes 更新、正在推进明确 exploit 链、未触发 stall/budget、attempt 未耗尽。长时运行本身不是停的理由。
 - **注入指导而不打断**：
   - 给下一次尝试/worker 可读提示：`ctl note --challenge <id> --text "..."`
-  - 实时 steer 队列（当前占位，未消费）：`ctl steer --challenge <id> --text "..."` 会明确返回 `delivered=false`；要立刻生效请用 `note` 或 stop+retry。
+  - 实时 steer（已接入 RPC worker）：`ctl steer --challenge <id> --text "..."` 入队并返回 `delivered=false`（尚未送达，不假装已送达）；运行中的 RPC worker 会在 `steer_poll_sec` 内消费并以补充指导发送，ack 写入 `state/control/steer/<slug>.ack.json` 和 status `steer_delivered_count`，事件 `steer_delivered`。非 RPC/未运行/尚未启动时条目保留 pending 给下一次 RPC attempt；`requeue`/`stop`/`abandon` 会清理旧 steer/wrapup 状态，避免旧指令泄漏到新一轮。要立刻让下一次尝试看到提示优先 `note`。
 - **停止/重试**：
   - 长时间 quiet/工具挂起/循环重复失败、notes 显示死路、`stuck` 重试耗尽、`budget/wall_timeout` 且无有效进展 → `ctl stop --challenge <id> --reason "..."`（会标记 stuck）或直接 `ctl retry`。
   - 换 thinking：第一次失败后默认策略阶梯会到 `max`；手动可用 `ctl retry --challenge <id> --thinking max`。
@@ -168,7 +169,7 @@ python3 harness/monitor.py watch --once
 - 不把宿主凭证（models.json/auth.json 等）、完整题面/附件、flag、target 地址发给强模型或外部服务；consult 只用脱敏通道；不泄露 `~/.ssh`、docker.sock 等。
 - 不假设每次 attempt 有独立靶机；remote/local 并行共享同一靶机实例，必须提示风险并显式确认。
 - 不把本地 benchmark `ctl target start/stop` 当成生产流程；生产 remote 题靠平台下发地址 + `target-grant`。
-- 不手动额外启动 worker/pi 做题进程（由 coordinator 调度）；不要让多个 coordinator 同时跑；不要高频空转调用 monitor 烧 token。
+- 不手动额外启动 worker/pi 做题进程（由 coordinator 调度）；不要让多个 coordinator 同时跑（单实例锁会拒绝第二个，必要时用 `coordinator.py run --force` 替换）；不要高频空转调用 monitor 烧 token。
 
 ## 6. 常用命令速查
 
@@ -192,9 +193,11 @@ python3 harness/ctl.py resume --challenge <cat/name>
 python3 harness/ctl.py stop --challenge <cat/name> [--reason ...]
 python3 harness/ctl.py abandon --challenge <cat/name> [--reason ...]
 python3 harness/ctl.py note --challenge <cat/name> --text "..."
-python3 harness/ctl.py steer --challenge <cat/name> --text "..."   # 当前仅入队，delivered=false
+python3 harness/ctl.py steer --challenge <cat/name> --text "..."   # 入队；运行中 RPC worker 消费并 ack，未送达时 delivered=false
 python3 harness/ctl.py parallel --challenge <cat/name> --count 2 --angle "角度A" --angle "角度B" [--allow-shared-target]
 python3 harness/ctl.py flag-result --challenge <cat/name> --sub <sid> --flag '<flag>' --ok|--fail [--reason ...]
+python3 harness/ctl.py prune --dry-run          # 预览安全清理（仅终态题日志/旧 attempt 结果）
+python3 harness/ctl.py prune [--sessions]       # 执行清理；--sessions 额外清终态题旧 session
 
 # 态势 / 摘要 / 能力发现
 python3 harness/monitor.py --json watch --timeout 60
@@ -210,6 +213,7 @@ python3 harness/ctl.py consult ask --challenge <id> --question "技术片段..."
 
 # 启动/管理底层
 python3 harness/coordinator.py run
+python3 harness/coordinator.py run --force      # 替换持锁的旧 coordinator（校验 cmdline）
 python3 harness/coordinator.py board --json
 python3 harness/dashboard.py --port 8765 --host 0.0.0.0
 python3 harness/ops.py pending
@@ -228,7 +232,7 @@ python3 harness/ctl.py target stop <id>|--all
 
 - 配置：`harness/config.toml`；动态策略：`state/policy.json`（`ctl policy`）
 - 审计：`state/control/actions.jsonl`；steer 队列：`state/control/steer/<slug>.jsonl`；parallel 请求：`state/control/parallel/` + `parallel_requests.jsonl`
-- 监控游标：`state/orchestrator/cursor.json`；coordinator pid/log：`state/orchestrator/`
+- 监控游标：`state/orchestrator/cursor.json`；coordinator pid/log：`state/orchestrator/`；coordinator 单实例锁：`state/locks/coordinator.lock`
 - 事件：`state/events.jsonl`；flag 账本：`state/flags.jsonl`；平台回执：`state/submissions.jsonl`；consult：`state/consult/`
 - 每题目录：`challenges/<cat>/<name>/`（`status.json`、`notes.md`、`activity.jsonl`、`exp/`、`work/`、`dist/`）
 - 结果：`state/results/<slug>.json` 及 `.attempt<N>.json`；日志：`state/logs/<slug>.*`

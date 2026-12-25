@@ -45,6 +45,7 @@ from common import (
     parse_iso,
     path_cfg,
     policy_path,
+    read_disk_free_mb,
     read_jsonl,
     read_meminfo_available_mb,
     read_status_path,
@@ -87,6 +88,8 @@ EVENT_CATEGORIES: dict[str, str] = {
     "consult_error": "consult",
     "host_memory_low": "resource",
     "host_memory_recovered": "resource",
+    "host_disk_low": "resource",
+    "host_disk_recovered": "resource",
     "sandbox_failed": "sandbox",
     "sandbox_fallback": "sandbox",
     "sandbox_exit_diagnostics": "sandbox",
@@ -486,6 +489,24 @@ def _competition_elapsed(cfg: dict[str, Any], now: float) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return float(value)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _build_challenge_info(
     cfg: dict[str, Any], path: Path, st: dict[str, Any], now: float
 ) -> dict[str, Any]:
@@ -500,10 +521,7 @@ def _build_challenge_info(
     if status == "running" and started_ts is not None:
         elapsed = max(0.0, now - started_ts)
     else:
-        try:
-            elapsed = float(st.get("total_elapsed_sec") or st.get("elapsed_sec") or 0.0)
-        except (TypeError, ValueError):
-            elapsed = 0.0
+        elapsed = _safe_float(st.get("total_elapsed_sec") or st.get("elapsed_sec") or 0.0)
     recent_activity = _tail_jsonl(cdir / "activity.jsonl", max_lines=5)
     latest_activity = recent_activity[-1] if recent_activity else None
     notes_excerpt = _last_note_excerpt(cdir / "notes.md")
@@ -540,18 +558,18 @@ def _build_challenge_info(
         "last_event_at": st.get("last_event_at"),
         "last_token_at": st.get("last_token_at"),
         "last_tool": st.get("last_tool"),
-        "context_tokens": int(st.get("context_tokens") or 0) if st.get("context_tokens") is not None else None,
-        "cumulative_tokens": int(st.get("cumulative_tokens") or 0) if st.get("cumulative_tokens") is not None else None,
+        "context_tokens": _safe_int(st.get("context_tokens"), 0) if st.get("context_tokens") is not None else None,
+        "cumulative_tokens": _safe_int(st.get("cumulative_tokens"), 0) if st.get("cumulative_tokens") is not None else None,
         "wrapup_reason": st.get("wrapup_reason"),
         "worker_mode": st.get("worker_mode"),
         "pi_session_id": st.get("pi_session_id"),
         "wave": st.get("wave"),
         "difficulty": st.get("difficulty"),
         "interaction": interaction,
-        "attempts": int(st.get("attempts") or 0),
+        "attempts": _safe_int(st.get("attempts"), 0),
         "max_attempts": effective_max_attempts(cfg, st),
         "elapsed_sec": round(elapsed, 1),
-        "tokens_total": int(st.get("tokens_total") or 0),
+        "tokens_total": _safe_int(st.get("tokens_total"), 0),
         "paused": bool(st.get("paused")),
         "flags_progress": progress.get("progress"),
         "flag_progress": progress,
@@ -577,7 +595,7 @@ def _build_challenge_info(
         "notes_excerpt": notes_excerpt,
         "last_error": str(last_error)[:240] if last_error else None,
         "last_failure_type": st.get("last_failure_type"),
-        "infra_failures": int(st.get("infra_failures") or 0),
+        "infra_failures": _safe_int(st.get("infra_failures"), 0),
         "auto_retry_scheduled": bool(st.get("auto_retry_scheduled")),
         "auto_retry_exhausted": bool(st.get("auto_retry_exhausted")),
         "last_retry_blocked_reason": st.get("last_retry_blocked_reason"),
@@ -627,6 +645,9 @@ def _build_alerts(
     policy_info: dict[str, Any],
     new_records: dict[str, list[dict[str, Any]]],
     now: float,
+    disk_free_mb: float | None = None,
+    min_free_disk_mb: float = 0.0,
+    disk_path: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     th = _thresholds(cfg)
     alerts: dict[str, list[dict[str, Any]]] = {k: [] for k in _ALERT_GROUPS}
@@ -641,6 +662,16 @@ def _build_alerts(
                 "available_mb": round(mem_available_mb, 1),
                 "threshold_mb": min_free_mem_mb,
                 "suggestion": "coordinator pauses new spawns while memory is low; do not add concurrency; wait or reduce running containers/max_workers",
+            }
+        )
+    if disk_free_mb is not None and min_free_disk_mb > 0 and disk_free_mb < min_free_disk_mb:
+        alerts["resource"].append(
+            {
+                "type": "host_disk_low",
+                "free_mb": round(disk_free_mb, 1),
+                "threshold_mb": min_free_disk_mb,
+                "path": disk_path,
+                "suggestion": "coordinator pauses new spawns while disk is low; run `ctl prune --dry-run` then `ctl prune` (terminal logs/old attempt results) or `ctl prune --sessions`; free disk before adding workers",
             }
         )
     if policy_info.get("error"):
@@ -1044,6 +1075,12 @@ def _build_board(
         min_free = float(eff.get("min_free_mem_mb", sched.get("min_free_mem_mb", 2048)) or 0)
     except (TypeError, ValueError):
         min_free = 2048.0
+    disk_path = Path(str(sched.get("disk_check_path") or path_cfg(cfg, "state_dir"))).expanduser()
+    disk_free_mb = read_disk_free_mb(disk_path)
+    try:
+        min_free_disk_mb = float(sched.get("min_free_disk_mb", 2048) or 0)
+    except (TypeError, ValueError):
+        min_free_disk_mb = 2048.0
     sandbox = _sandbox_containers(cfg)
     local_targets = _local_targets(cfg)
     comp_elapsed = _competition_elapsed(cfg, now)
@@ -1076,6 +1113,12 @@ def _build_board(
             "min_free_mem_mb": min_free,
             "host_mem_low": bool(
                 mem_avail is not None and min_free > 0 and mem_avail < min_free
+            ),
+            "disk_path": str(disk_path),
+            "disk_free_mb": round(disk_free_mb, 1) if disk_free_mb is not None else None,
+            "min_free_disk_mb": min_free_disk_mb,
+            "disk_low": bool(
+                disk_free_mb is not None and min_free_disk_mb > 0 and disk_free_mb < min_free_disk_mb
             ),
             "sandbox_containers": sandbox,
             "local_targets": local_targets,
@@ -1213,6 +1256,11 @@ def compute_digest(
         min_free = float(board["resources"]["min_free_mem_mb"])
     except (TypeError, ValueError):
         min_free = 0.0
+    disk_free_mb = board["resources"].get("disk_free_mb")
+    try:
+        min_free_disk = float(board["resources"].get("min_free_disk_mb") or 0)
+    except (TypeError, ValueError):
+        min_free_disk = 0.0
     alerts = _build_alerts(
         cfg,
         infos,
@@ -1221,6 +1269,9 @@ def compute_digest(
         policy_info=policy_info,
         new_records=new_records,
         now=now,
+        disk_free_mb=disk_free_mb,
+        min_free_disk_mb=min_free_disk,
+        disk_path=board["resources"].get("disk_path"),
     )
     alerts_flat: list[dict[str, Any]] = []
     for group in _ALERT_GROUPS:
@@ -1354,7 +1405,9 @@ def render_text(digest: dict[str, Any]) -> str:
     lt = res.get("local_targets") or {}
     lines.append(
         f"资源: MemAvailable={res.get('host_mem_available_mb')}MB (阈值 {res.get('min_free_mem_mb')}MB, "
-        f"low={res.get('host_mem_low')}) | target槽位={slots.get('active')}/{slots.get('limit')} | "
+        f"low={res.get('host_mem_low')}) | 磁盘free={res.get('disk_free_mb')}MB "
+        f"(阈值 {res.get('min_free_disk_mb')}MB, low={res.get('disk_low')}) | "
+        f"target槽位={slots.get('active')}/{slots.get('limit')} | "
         f"sandbox容器={sandbox.get('count')} | 本地benchmark靶机={lt.get('running', 0)}/{lt.get('expected', 0)}"
     )
     policy = board.get("policy") or {}

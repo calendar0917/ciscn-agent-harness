@@ -62,6 +62,7 @@ from common import (
     now_ts,
     parse_iso,
     path_cfg,
+    read_disk_free_mb,
     read_jsonl,
     read_meminfo_available_mb,
     resolve_attempt_limits,
@@ -76,6 +77,9 @@ from common import (
     usage_total,
     verify_flag_format,
     default_sub_id,
+    InstanceLock,
+    InstanceLockError,
+    read_instance_lock_info,
 )
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -165,6 +169,10 @@ class Coordinator:
         self._mem_available_mb_cache: float | None = None
         self._mem_low_state = False
         self._mem_blocked_last_schedule = False
+        self._last_disk_check = 0.0
+        self._disk_free_mb_cache: float | None = None
+        self._disk_low_state = False
+        self._disk_blocked_last_schedule = False
         self._init_db()
 
     # ---------- retry / strategy / consult helpers ----------
@@ -1150,6 +1158,78 @@ class Coordinator:
         self._mem_blocked_last_schedule = False
         return True
 
+    # ---------- host disk guard ----------
+    def _disk_check_path(self) -> Path:
+        sched = self._sched_cfg()
+        raw = sched.get("disk_check_path")
+        if raw:
+            return Path(str(raw)).expanduser()
+        return path_cfg(self.cfg, "state_dir")
+
+    def _disk_available_mb(self) -> float | None:
+        return read_disk_free_mb(self._disk_check_path())
+
+    def _disk_allows_spawn(self) -> bool:
+        """Return False when free disk is below [scheduling].min_free_disk_mb.
+
+        Fail-open when disk usage cannot be read. Checks are throttled by
+        disk_check_interval_sec (falls back to mem_check_interval_sec).
+        Existing workers are never interrupted; spawns pause until recovery.
+        """
+        sched = self._sched_cfg()
+        try:
+            threshold = float(sched.get("min_free_disk_mb", 2048) or 0)
+        except (TypeError, ValueError):
+            threshold = 2048.0
+        if threshold <= 0:
+            self._disk_blocked_last_schedule = False
+            self._disk_low_state = False
+            return True
+        try:
+            raw_interval = sched.get("disk_check_interval_sec")
+            if raw_interval is None:
+                raw_interval = sched.get("mem_check_interval_sec", 5)
+            interval = float(raw_interval or 0)
+        except (TypeError, ValueError):
+            interval = 5.0
+        now_mono = time.monotonic()
+        if (
+            self._disk_free_mb_cache is None
+            or interval <= 0
+            or now_mono - self._last_disk_check >= interval
+        ):
+            self._last_disk_check = now_mono
+            self._disk_free_mb_cache = self._disk_available_mb()
+        free_mb = self._disk_free_mb_cache
+        if free_mb is None:
+            self._disk_blocked_last_schedule = False
+            return True
+        if free_mb < threshold:
+            if not self._disk_low_state:
+                self._disk_low_state = True
+                log_event(
+                    self.cfg,
+                    "host_disk_low",
+                    free_mb=round(free_mb, 1),
+                    threshold_mb=threshold,
+                    path=str(self._disk_check_path()),
+                    running_workers=len(self.children),
+                    action="pause_spawn",
+                )
+            self._disk_blocked_last_schedule = True
+            return False
+        if self._disk_low_state:
+            self._disk_low_state = False
+            log_event(
+                self.cfg,
+                "host_disk_recovered",
+                free_mb=round(free_mb, 1),
+                threshold_mb=threshold,
+                path=str(self._disk_check_path()),
+            )
+        self._disk_blocked_last_schedule = False
+        return True
+
     def _pid_matches_worker(self, pid: int, cid: str) -> bool:
         cmdline = _proc_cmdline(pid)
         if not cmdline:
@@ -2037,8 +2117,11 @@ class Coordinator:
         if self._policy_paused_logged:
             self._policy_paused_logged = False
             log_event(self.cfg, "policy_resumed", queued=len(queued), running_workers=len(self.children))
-        if queued and free > 0 and not self._memory_allows_spawn():
-            return 0
+        if queued and free > 0:
+            if not self._memory_allows_spawn():
+                return 0
+            if not self._disk_allows_spawn():
+                return 0
         for st in queued:
             if free <= 0:
                 break
@@ -2541,12 +2624,24 @@ class Coordinator:
                 time.sleep(0.2)
                 continue
             if spawned == 0:
-                if self._mem_blocked_last_schedule:
+                if self._mem_blocked_last_schedule or self._disk_blocked_last_schedule:
+                    wait_candidates = []
                     try:
-                        interval = float((self._sched_cfg().get("mem_check_interval_sec", 5) or 0))
+                        wait_candidates.append(
+                            float((self._sched_cfg().get("mem_check_interval_sec", 5) or 0))
+                        )
                     except (TypeError, ValueError):
-                        interval = 5.0
-                    time.sleep(max(0.05, min(interval if interval > 0 else 0.2, 1.0)))
+                        wait_candidates.append(5.0)
+                    try:
+                        raw_disc = self._sched_cfg().get("disk_check_interval_sec")
+                        if raw_disc is None:
+                            raw_disc = self._sched_cfg().get("mem_check_interval_sec", 5)
+                        wait_candidates.append(float(raw_disc or 0))
+                    except (TypeError, ValueError):
+                        wait_candidates.append(5.0)
+                    positives = [v for v in wait_candidates if v > 0]
+                    interval = max(positives) if positives else 0.2
+                    time.sleep(max(0.05, min(interval, 1.0)))
                     continue
                 delay = self.next_retry_delay()
                 if delay is not None:
@@ -2647,6 +2742,52 @@ def _iso_from_ts(ts: float) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _force_stop_lock_holder(lock: InstanceLock, holder: dict[str, Any]) -> tuple[bool, str]:
+    """Stop a verified-running coordinator holding the instance lock (--force).
+
+    Never kills an unrelated process: the holder pid's cmdline must reference
+    ``coordinator.py``. Sends SIGTERM (workers are in separate sessions and are
+    left for adoption), escalates to SIGKILL after a grace period.
+    """
+    try:
+        pid = int(holder.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if not pid:
+        return False, f"refusing --force: cannot determine lock holder pid ({lock.path})"
+    if not _pid_alive(pid):
+        return True, "lock holder already gone"
+    cmdline = _proc_cmdline(pid)
+    joined = " ".join(cmdline)
+    if "coordinator.py" not in joined:
+        return False, (
+            f"refusing --force: pid {pid} holds {lock.path} but cmdline does not look like "
+            f"coordinator.py ({joined[:160] or 'unreadable'})"
+        )
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True, "lock holder already gone"
+    except Exception as exc:
+        return False, f"failed to signal lock holder pid {pid}: {exc}"
+    deadline = time.monotonic() + 5.0
+    while _pid_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception as exc:
+            return False, f"failed to SIGKILL lock holder pid {pid}: {exc}"
+        deadline = time.monotonic() + 2.0
+        while _pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    if _pid_alive(pid):
+        return False, f"lock holder pid {pid} did not exit after SIGTERM/SIGKILL"
+    return True, f"stopped previous coordinator pid {pid}"
 
 
 def cmd_ctr_acquire(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
@@ -2783,6 +2924,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="run coordinator event loop")
     p_run.add_argument("--once", action="store_true", help="drain currently eligible work and exit")
+    p_run.add_argument(
+        "--force",
+        action="store_true",
+        help="if another coordinator holds the instance lock, stop that coordinator (verified cmdline) first",
+    )
     p_run.add_argument("--config", default=None)
 
     p_board = sub.add_parser("board", help="print status board")
@@ -2829,8 +2975,44 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(top_config or getattr(args, "config", None))
 
     if args.cmd == "run":
-        coord = Coordinator(cfg, config_path=top_config or args.config)
-        return coord.run_once() if args.once else coord.run_forever()
+        lock = InstanceLock(cfg, "coordinator")
+        try:
+            lock.acquire()
+        except InstanceLockError as exc:
+            holder = exc.holder or read_instance_lock_info(lock.path)
+            if getattr(args, "force", False):
+                ok, msg = _force_stop_lock_holder(lock, holder)
+                if not ok:
+                    print(f"error: {msg}", file=sys.stderr)
+                    return 3
+                try:
+                    lock.acquire()
+                except InstanceLockError as exc2:
+                    print(f"error: {exc2}", file=sys.stderr)
+                    return 3
+            else:
+                try:
+                    log_event(
+                        cfg,
+                        "coordinator_lock_denied",
+                        lock_path=str(lock.path),
+                        holder=holder,
+                        reason="another coordinator instance is already running",
+                    )
+                except Exception:
+                    pass
+                print(
+                    f"error: {exc}; refusing to start a second coordinator. "
+                    "Use `--force` to stop the existing coordinator first (or use board/ctl/monitor read-only commands).",
+                    file=sys.stderr,
+                )
+                return 3
+        try:
+            coord = Coordinator(cfg, config_path=top_config or args.config)
+            lock.info = {**lock.info, "challenge_mode": "once" if args.once else "run"}
+            return coord.run_once() if args.once else coord.run_forever()
+        finally:
+            lock.release()
     if args.cmd == "board":
         coord = Coordinator(cfg)
         if args.json:

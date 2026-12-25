@@ -263,6 +263,9 @@ class HarnessTestBase(unittest.TestCase):
             "min_free_mem_mb": 0,
             "mem_check_interval_sec": 5,
             "meminfo_path": "/proc/meminfo",
+            "min_free_disk_mb": 0,
+            "disk_check_interval_sec": 5,
+            "disk_check_path": str(self.state),
         }
         sched_cfg.update(scheduling_overrides or {})
         pi_cfg = {
@@ -409,6 +412,9 @@ poll_interval_sec = {sched_cfg["poll_interval_sec"]}
 min_free_mem_mb = {sched_cfg.get("min_free_mem_mb", 0)}
 mem_check_interval_sec = {sched_cfg.get("mem_check_interval_sec", 5)}
 meminfo_path = {_toml_value(sched_cfg.get("meminfo_path", "/proc/meminfo"))}
+min_free_disk_mb = {sched_cfg.get("min_free_disk_mb", 0)}
+disk_check_interval_sec = {sched_cfg.get("disk_check_interval_sec", 5)}
+disk_check_path = {_toml_value(sched_cfg.get("disk_check_path", str(self.state)))}
 priority_fn = {_toml_value(sched_cfg["priority_fn"])}
 wave_weights = {_toml_value(sched_cfg["wave_weights"])}
 points_weight = {sched_cfg["points_weight"]}

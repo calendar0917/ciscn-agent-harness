@@ -96,6 +96,7 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 ```
 
 `state/` layout (runtime):
+- `locks/coordinator.lock` — coordinator singleton lock (flock + pid/started_at/config JSON; second `run` is refused; `run --force` stops a verified existing coordinator)
 - `policy.json` — dynamic control-plane policy overrides (`ctl policy`; see contract below)
 - `control/actions.jsonl` — audit log of all mutating `ctl.py` actions
 - `control/steer/<slug>.jsonl` + `<slug>.ack.json` — queued steer instructions + worker delivery/applied ack sidecar
@@ -220,6 +221,11 @@ python3 harness/ctl.py parallel --challenge cat/name --count 2 --angle "A" --ang
 python3 harness/ctl.py flag-result --challenge cat/name --sub <sid> --flag '<flag>' --ok|--fail [--reason ...]
 python3 harness/ctl.py target-grant --challenge cat/name --host H --port P
 python3 harness/ctl.py target-release --challenge cat/name
+python3 harness/ctl.py prune --dry-run [--sessions] [--older-than-hours H]   # 预览安全清理
+python3 harness/ctl.py prune [--sessions]                                     # 执行清理（仅终态题）
+
+# coordinator 单实例锁：误开第二个会被拒绝；--force 停止校验过的旧 coordinator 后接管
+python3 harness/coordinator.py run --force
 
 # 收题 / 脱敏咨询
 python3 harness/ctl.py intake --from-inbox     # 转发到 intake.py，--from-inbox -> --scan-inbox
@@ -231,7 +237,7 @@ python3 harness/ctl.py consult ask --request state/consult/requests/<...>.json
 python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 ```
 
-- 所有命令输出 JSON；参数/未知 key 错误也返回 `{ok:false,error}`。写操作（policy set、retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant/target-release/consult/intake/target start/stop）追加审计记录到 `state/control/actions.jsonl`：`{ts, command, args, result}`。
+- 所有命令输出 JSON；参数/未知 key 错误也返回 `{ok:false,error}`。写操作（policy set、retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant/target-release/consult/intake/target start/stop/prune）追加审计记录到 `state/control/actions.jsonl`：`{ts, command, args, result}`（`prune --dry-run` 只读不审计）。
 - 状态写入全部复用 `ops.py` / `common.update_status`（文件锁 + 原子替换）。`retry` 扩展了 `--model/--max-attempts/--max-wall-sec/--max-tokens/--wave`，分别写入 status override / metadata。
 
 #### 动态策略契约（`state/policy.json`）
@@ -252,7 +258,7 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 
 #### 控制面接口行为（steer 已接入 RPC worker，parallel 仍为占位）
 
-- **`steer`（实时指导，已接入 RPC worker）**：`ctl.py steer` 写入 `state/control/steer/<slug>.jsonl`（记录含 `id`、`ts`、`challenge_id`、`text`、`status:"pending_worker_rpc"`、`delivered:false`、`applied:false`），返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"`、`ack_file`、`fallback_command`（不假装已送达）。运行中的 RPC worker 每 `[worker].steer_poll_sec` 轮询该队列，把未 ack 记录通过 RPC `steer` 作为**补充指导**发送（消息带 `[LIVE STEER ...]` 前缀，明确不是新任务/不覆盖原 prompt）；命令成功后写 ack 侧车 `state/control/steer/<slug>.ack.json` 的 `entries.<id>`：`{delivered:true, applied:true, status:"applied", delivered_at, applied_at, disposition}`，并在 status 更新 `steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`、追加 activity `kind=steer` 与事件 `steer_delivered`。`ctl steer` 读取 ack 统计 `pending_count`/`delivered_count`；已 ack 条目不重复发送。若当前 worker 是 legacy `rpc_enabled=false` 或未消费（尚未启动/已结束），条目保留 pending 不丢失，下一次 RPC attempt 继续消费；同时保留 `ctl note` 退化路径。
+- **`steer`（实时指导，已接入 RPC worker）**：`ctl.py steer` 写入 `state/control/steer/<slug>.jsonl`（记录含 `id`、`ts`、`challenge_id`、`text`、`status:"pending_worker_rpc"`、`delivered:false`、`applied:false`），返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"`、`ack_file`、`fallback_command`（不假装已送达）。运行中的 RPC worker 每 `[worker].steer_poll_sec` 轮询该队列，把未 ack 记录通过 RPC `steer` 作为**补充指导**发送（消息带 `[LIVE STEER ...]` 前缀，明确不是新任务/不覆盖原 prompt）；命令成功后写 ack 侧车 `state/control/steer/<slug>.ack.json` 的 `entries.<id>`：`{delivered:true, applied:true, status:"applied", delivered_at, applied_at, disposition}`，并在 status 更新 `steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`、追加 activity `kind=steer` 与事件 `steer_delivered`。`ctl steer` 读取 ack 统计 `pending_count`/`delivered_count`；已 ack 条目不重复发送。若当前 worker 是 legacy `rpc_enabled=false` 或未消费（尚未启动/已结束），条目保留 pending 不丢失，下一次 RPC attempt 继续消费；同时保留 `ctl note` 退化路径。显式 `requeue`/`stop`/`abandon` 会清理该题旧 steer 队列/ack 与 wrapup 状态，避免旧指令泄漏到新一轮。
 - **`parallel`（同题多路）**：当前 scheduler/worker 不支持并发同题 attempt，命令只保存请求到 `state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`，返回 `supported=false, applied=false, scheduled=false`。**共享单靶机策略**：生产 `remote` 题每个 challenge 只有一个平台靶机实例，所有 attempt 共享同一 target，可能互相干扰/打崩/改状态；`remote`/`local` 默认拒绝（`ok=false, requires_shared_target_ack=true`），必须显式 `--allow-shared-target` 才记录请求并带强烈提示；`static` 无靶机但共享 challenge `work/exp/notes` 工作区。下一阶段 scheduler/worker 需支持同题多 attempt/隔离工作目录/共享 target 协调（互斥或只读探测）并消费该请求；当前不假设每 attempt 有独立靶机。
 - **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
 
@@ -263,7 +269,13 @@ python3 harness/doctor.py [--config PATH] [--json]
 python3 harness/ctl.py doctor
 ```
 
-检查项（每项 `pass`/`warn`/`fail` + 修复建议）：`policy` 合法性、`docker_daemon`、`sandbox_images`（ciscn 镜像）、`target_images`（本地 benchmark 镜像，可选）、`memory`（MemAvailable 对比 policy 阈值）、`disk`（`[doctor].disk_warn_free_gb/disk_fail_free_gb`）、`pi_cli`、`worker_model`/`consult_model`（执行 `pi --list-models` 解析，不调用模型生成）、`harness_tests`（`run_tests.sh`）、`state_dirs` 可写、`local_targets`（本地 benchmark 容器状态/health，可选；生产 remote 不依赖）。
+检查项（每项 `pass`/`warn`/`fail` + 修复建议）：`policy` 合法性、`docker_daemon`、`sandbox_images`（ciscn 镜像）、`target_images`（本地 benchmark 镜像，可选）、`memory`（MemAvailable 对比 policy 阈值；缺失/异常 fail-open）、`disk`（`[doctor].disk_warn_free_gb/disk_fail_free_gb` 及 `[scheduling].min_free_disk_mb` 磁盘保护阈值；建议用 `ctl prune` 清理）、`pi_cli`、`worker_model`/`consult_model`（执行 `pi --list-models` 解析，不调用模型生成）、`harness_tests`（`run_tests.sh`）、`state_dirs` 可写、`local_targets`（本地 benchmark 容器状态/health，可选；生产 remote 不依赖）。
+
+#### 磁盘/日志增长保护与 `ctl prune`
+
+- `[scheduling].min_free_disk_mb`（默认 2048，0 禁用）：coordinator 每轮 spawn 前检查 `disk_check_path`（默认 `state_dir`）剩余空间；低于阈值时暂停新 spawn（已有 worker 继续），记 `host_disk_low` / 恢复 `host_disk_recovered`；无法读取磁盘信息时 fail-open。`run --once` 在有可调度队列时会等待恢复。
+- `monitor` digest `board.resources` 暴露 `disk_free_mb`/`min_free_disk_mb`/`disk_low`/`disk_path`，并在 `alerts.resource` 产生 `host_disk_low` 告警；`doctor` 的 `disk` 检查同样覆盖该阈值。
+- `ctl.py prune [--dry-run] [--sessions] [--older-than-hours H]`：只清理终态 `solved`/`abandoned` 且无存活 `worker_pid` 的题目的日志（`events.jsonl`/`stderr.log`/`worker.log`/`prompt.md`）与旧归档 `results/<slug>.attempt*.json`；保留最新 `results/<slug>.json`。`--sessions` 额外删除这些终态题的 `state/sessions/<slug>/`。**绝不删除** running/todo/queued/stuck/partial/needs_review/waiting_target 等未完成题数据；默认跳过近文件，`--older-than-hours` 可进一步限制。返回 `candidates/deleted/reclaimed_bytes/errors`，写操作记审计并产生 `prune_completed` 事件。
 
 ### 测试
 
@@ -273,7 +285,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -498,10 +510,18 @@ usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
   stdin, and streams responses/events into `events.jsonl`, `activity.jsonl`
   and `status.json`. `rpc_enabled=false` preserves the legacy one-shot
   `pi --mode json ... -- <prompt>` path unchanged (no steer/wrapup in legacy
-  mode; useful for fallback/tests). If RPC startup/handshake fails, worker logs
+  mode; useful for fallback/tests). If RPC startup/handshake/prompt-transport fails (missing executable, timeout,
+  closed pipe, process exit before accepting prompt), worker logs
   `rpc_failed`, writes a clear `status.last_error`/`result.rpc_failure`, and
   classifies `rpc_infra` (counts toward `max_infra_retries`, not normal
-  `max_attempts`; never silently falls back).
+  `max_attempts`; never silently falls back). A provider error event or
+  explicit prompt rejection classifies `pi_error`; stdout EOF/connection close
+  is detected immediately (does not wait for wall timeout), partial usage is
+  persisted from events, and missing host `pi` executable produces a clear
+  `pi start failed: ...` stuck result (`pi_error`, retryable). Worker catches
+  SIGINT/SIGTERM in both sandbox and host modes: it aborts the RPC session,
+  removes the sandbox container and temp pi-config dir, and writes result JSON
+  with `signal`/`error_message` plus `attempt_history` before exiting.
 - **Persistent session across attempts**: each challenge uses a fixed
   `--session-dir <state>/sessions/<slug>` + `--session-id ciscn-<slug>`
   (`[worker].session_dir` configurable) with `cwd = challenges/<cat>/<name>`.
@@ -1012,7 +1032,9 @@ new confidence/evidence fields are optional for old records).
   heartbeat_activity_sec (default 30.0), status_update_interval_sec (default 0.25)
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
 - `[scheduling]` max_workers, min_free_mem_mb (default 2048; 0 disables),
-  mem_check_interval_sec, optional meminfo_path, max_containers, container TTLs, priority_fn
+  mem_check_interval_sec, optional meminfo_path, min_free_disk_mb (default 2048;
+  0 disables), disk_check_interval_sec, optional disk_check_path,
+  optional coordinator_lock_path, max_containers, container TTLs, priority_fn
   (`wave_first`/`points_first`), wave weights, difficulty bonus, points weight,
   retry penalty, auto_retry (default true), max_attempts (default 4),
   retry_backoff_sec (default 30), retry_backoff_mode (`linear`/`exponential`),
@@ -1072,6 +1094,8 @@ heartbeat_activity_sec = 30.0
 max_workers = 4              # 27G host: 7x4g sandboxes + Java targets caused OOM
 min_free_mem_mb = 2048
 mem_check_interval_sec = 10
+min_free_disk_mb = 2048
+disk_check_interval_sec = 10
 auto_retry = true
 max_attempts = 4
 max_infra_retries = 2
@@ -1188,8 +1212,12 @@ RPC tests):
 - Flag format verification is regex/prefix plus worker confidence/evidence and
   heuristic wrapper detection (previously rejected plaintext wrapped into a
   flag); novel formatting tricks still need human review via `needs_review`.
-- Single coordinator assumption (orphan workers can now be adopted, but two
-  coordinators running simultaneously are not coordinated).
+- Coordinator singleton protection is an OS flock + `state/locks/coordinator.lock`
+  (`run` refuses a second instance, `run --force` stops a cmdline-verified
+  existing coordinator). Direct programmatic use of `Coordinator.run_once()` in
+  custom scripts bypasses the CLI lock; always launch via `coordinator.py run`.
+  Adopted live RPC workers are monitored through status/wrapup/steer files
+  (new coordinator does not take over the old worker's stdin directly).
 - Notes compaction is deterministic/extractive; no LLM-generated summary yet.
 - `smoke_test.py` wipes gitignored `state/` and `challenges/test/smoke` for a
   clean run (never run it against live competition state).

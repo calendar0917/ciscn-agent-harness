@@ -32,6 +32,7 @@ from common import (
     get_interaction,
     get_subquestions,
     clear_wrapup_request,
+    clear_steer_state,
     kill_orphan_worker_rpc_children,
     iter_challenge_status_paths,
     load_config,
@@ -377,6 +378,7 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     coord.cleanup_agent_dir_for_status(cid, st)
     kill_orphan_worker_rpc_children(cfg, cid)
     clear_wrapup_request(cfg, cid)
+    steer_cleaned = clear_steer_state(cfg, cid)
     attempt_no = int(st.get("attempts") or 0)
     result_path, _result_data = coord.write_kill_result(
         cid,
@@ -398,6 +400,10 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["auto_retry_scheduled"] = False
         s["next_retry_at"] = None
         s["last_result_file"] = str(result_path)
+        s["wrapup"] = None
+        s["wrapup_reason"] = None
+        s["steer_delivered_count"] = 0
+        s["steer_last_delivered_at"] = None
 
     updated = update_status(cfg, cid, mut)
     coord._record_kill_attempt(cid, reason, result_path)
@@ -420,6 +426,7 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "status": updated.get("status"),
             "last_error": updated.get("last_error"),
             "kill": kill_info,
+            "steer_state_cleaned": steer_cleaned,
         }
     )
 
@@ -454,6 +461,10 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         st["auto_retry_exhausted"] = False
         st["consult_retry"] = False
         st["last_attempt_source"] = "manual_requeue"
+        st["wrapup"] = None
+        st["wrapup_reason"] = None
+        st["steer_delivered_count"] = 0
+        st["steer_last_delivered_at"] = None
         st.pop("paused", None)
         st.pop("paused_at", None)
         if args.thinking:
@@ -489,6 +500,7 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     except FileNotFoundError:
         return _error("requeue", f"unknown challenge: {cid}")
     clear_wrapup_request(cfg, cid)
+    steer_cleaned = clear_steer_state(cfg, cid)
     append_activity(
         cfg,
         cid,
@@ -524,6 +536,7 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 "max_wall_sec": outcome.get("max_wall_sec"),
                 "max_tokens_per_attempt": outcome.get("max_tokens_per_attempt"),
             },
+            "steer_state_cleaned": steer_cleaned,
         }
     )
 
@@ -563,6 +576,7 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     coord.cleanup_agent_dir_for_status(cid, st)
     kill_orphan_worker_rpc_children(cfg, cid)
     clear_wrapup_request(cfg, cid)
+    steer_cleaned = clear_steer_state(cfg, cid)
     result_path, _result_data = coord.write_kill_result(cid, reason, returncode=None)
 
     def mut(s: dict[str, Any]) -> None:
@@ -579,6 +593,10 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["next_retry_at"] = None
         s["retry_source"] = None
         s["last_result_file"] = str(result_path)
+        s["wrapup"] = None
+        s["wrapup_reason"] = None
+        s["steer_delivered_count"] = 0
+        s["steer_last_delivered_at"] = None
 
     updated = update_status(cfg, cid, mut)
     coord.release_container(cid)
@@ -592,6 +610,7 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "status": updated.get("status"),
             "last_error": updated.get("last_error"),
             "kill": kill_info,
+            "steer_state_cleaned": steer_cleaned,
         }
     )
 
