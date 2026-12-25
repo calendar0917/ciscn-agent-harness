@@ -255,6 +255,9 @@ def cmd_flag_result(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             item["platform_verified"] = True
             item["platform_status"] = "ok"
             item["platform_checked_at"] = ts
+            item.pop("needs_review", None)
+            item.pop("review_reason", None)
+            item["review_status"] = "confirmed"
         else:
             item["verified"] = False
             item["verified_at"] = None
@@ -262,6 +265,9 @@ def cmd_flag_result(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             item["platform_verified"] = False
             item["platform_status"] = "fail"
             item["platform_checked_at"] = ts
+            item.pop("needs_review", None)
+            item.pop("review_reason", None)
+            item["review_status"] = "rejected"
         st["flags"] = flags
         sync_legacy_from_flags(st)
         if ok:
@@ -367,7 +373,13 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     previous = st.get("status")
     cleanup_sandbox(cfg, cid, force=True)
     coord.cleanup_agent_dir_for_status(cid, st)
-    result_path, _result_data = coord.write_kill_result(cid, reason, returncode=None)
+    attempt_no = int(st.get("attempts") or 0)
+    result_path, _result_data = coord.write_kill_result(
+        cid,
+        reason,
+        returncode=None,
+        extra={"attempt": attempt_no} if attempt_no > 0 else None,
+    )
 
     def mut(s: dict[str, Any]) -> None:
         s = normalize_status(s)
@@ -609,6 +621,8 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         for item in flags:
             if not item.get("flag"):
                 continue
+            if status == "needs_review" and item.get("needs_review") and item.get("platform_verified") is not True:
+                continue
             if item.get("verified") and item.get("platform_verified") is not True:
                 items.append(
                     {
@@ -622,6 +636,29 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                         "verified_at": item.get("verified_at"),
                         "source": item.get("source"),
                         "status": status,
+                    }
+                )
+        if status == "needs_review":
+            review_items = [
+                item
+                for item in flags
+                if item.get("flag") and item.get("needs_review")
+            ] or [item for item in flags if item.get("flag")]
+            for item in review_items:
+                items.append(
+                    {
+                        "type": "needs_review",
+                        "challenge_id": cid,
+                        "title": st.get("title"),
+                        "sub_id": item.get("id"),
+                        "name": item.get("name"),
+                        "flag": item.get("flag"),
+                        "confidence": item.get("flag_confidence") or item.get("confidence"),
+                        "evidence": item.get("evidence"),
+                        "reason": item.get("review_reason") or st.get("last_error"),
+                        "last_error": st.get("last_error"),
+                        "status": status,
+                        "needs_human": True,
                     }
                 )
         if status == "stuck":

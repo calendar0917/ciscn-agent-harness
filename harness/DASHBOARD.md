@@ -38,7 +38,7 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 ### 1. 顶部总览条（粘性置顶）
 
 - 系统时间、比赛已进行 elapsed（配置了 `[competition].start_time` 时按比赛开始计算；未配置时退回“最早题目开始/创建时间以来的会话时长”，并标注“会话已进行”；未开始显示“未开始”）、active wave（无 `start_time` 时显示“全部开放”）。
-- 状态计数：todo / queued / running / solved / partial / stuck / waiting_target / abandoned；点击状态 chip 可直接筛选题目列表。
+- 状态计数：todo / queued / running / solved / partial / stuck / needs_review / waiting_target / abandoned；点击状态 chip 可直接筛选题目列表。
 - 已验证 flag 数 / 平台已确认数（来自 `state/flags.jsonl` 与 `state/submissions.jsonl`，分别按 `(challenge, sub/flag)` 去重）。
 - 靶机槽位可视化（2 槽，来自 `state/harness.db` 活跃 lease；无 DB lease 时回退到 status 的 `target` 字段）：显示 challenge id / 题名 / host:port / 剩余 TTL 与进度条，点击槽位打开对应题目详情。
 - Active workers 数（status=running）、累计 token、平均 token 速率（tokens/min，按 elapsed 计算）。
@@ -50,8 +50,8 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 来源优先使用 `python3 harness/ops.py pending`；失败/缺失时自动从 status 文件推导（页面显示“本地推导”及原因）。三类卡片：
 
 1. **待申请靶机**（waiting_target 且无 target）：题名、id/category/wave/状态、worker hypothesis；按钮“已申请，填入地址”→ Modal 填 host/port → POST `target-grant`。“查看详情”打开抽屉。
-2. **待提交 Flag**：sub id/子题名、flag 字符串（等宽）、一键复制、本地已验证/候选徽章、置信度、来源、说明；按钮“平台提交成功 / 失败”→ POST `flag-result`（失败有确认弹窗，避免误点）。
-3. **需要决策**：stuck 或 running 停滞超时（`[dashboard].decision_stale_sec`，默认 900s）；展示 last_error/last_summary/last_next_steps、attempts、停滞时长；操作：重试（可填 thinking 级别）、注入提示（Modal textarea → `note`）、停止（`stop`）、放弃（`abandon`）。
+2. **待提交 Flag**：sub id/子题名、flag 字符串（等宽）、一键复制、本地已验证/候选徽章、置信度、来源、证据（evidence）、说明；`needs_review` 候选会显示“待复核”原因/证据；按钮“平台提交成功 / 失败”→ POST `flag-result`（失败有确认弹窗，避免误点）。
+3. **需要决策**：stuck / needs_review 或 running 停滞超时（`[dashboard].decision_stale_sec`，默认 900s）；展示 last_error/last_summary/last_next_steps、attempts、停滞时长；操作：重试（可填 thinking 级别）、注入提示（Modal textarea → `note`）、停止（`stop`）、放弃（`abandon`）。
 
 空待办时显示“暂无人工待办”；若 `ops.py` 缺失/失败会显示提示条（仍是可用的本地推导视图，但写入操作会返回清晰错误）。
 
@@ -90,7 +90,7 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 
 ### 7. 状态与视觉
 
-- 深色主题（8 小时盯屏），状态颜色统一：solved 绿、partial 青、running 蓝（脉冲）、stuck 红、waiting_target 橙、abandoned 灰、queued 紫、todo 灰。
+- 深色主题（8 小时盯屏），状态颜色统一：solved 绿、partial 青、running 蓝（脉冲）、stuck 红、needs_review 黄、waiting_target 橙、abandoned 灰、queued 紫、todo 灰。
 - flag/命令/时间用等宽字体；圆角卡片、清晰的 panel/卡片层级；1440 与 1920 宽屏自适应多列（待办卡 auto-fit 2~4 列），窄屏（<=1180）侧栏下移、表格隐藏次要列、抽屉全屏宽。
 - 加载态（骨架/占位）、空状态（无题目/无待办/无事件/无 notes/无 activity/results）、错误态（顶部错误条+重试、抽屉加载失败重试、Modal 内错误、Toast）均有覆盖。
 
@@ -229,6 +229,11 @@ tmux attach -t ciscn
   `next_retry_at`、`retry_source`、`infra_failures`、`consult_request`/`consult_advice`、
   `consult_extra_attempts_left` 等字段；dashboard 对缺失/老状态保持容错（读取时使用 `.get` 默认值）。
 - `ops.py pending` 对将要自动重试的 stuck 标记 `auto_retry_scheduled=true`、
-  `needs_human=false`、`next_retry_at`、`last_failure_type`。
+  `needs_human=false`、`next_retry_at`、`last_failure_type`；对低置信/疑似包装
+  flag 输出 `type="needs_review"`（含 confidence/evidence/reason），等待人工用
+  `flag-result --ok/--fail` 或 requeue/abandon 处理。
+- `flags[]` 新增 `flag_confidence`/`confidence`、`evidence`、
+  `needs_review`/`review_status`/`review_reason`；旧 status 缺失这些字段时
+  dashboard 按原有候选/已验证逻辑容错显示。
 - 历次 attempt 的 result JSON 归档在 `state/results/<slug>.attempt<N>.json`，`exp/attempt-<N>/`
   保存该轮 exp 快照；dashboard 当前仍展示最新 `last_result_file`/`results/<slug>.json`。

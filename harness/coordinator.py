@@ -37,7 +37,9 @@ from common import (
     cleanup_orphan_sandboxes,
     cleanup_sandbox,
     compute_flag_progress,
+    detect_flag_wrapping,
     effective_budget,
+    effective_max_attempts,
     ensure_runtime_dirs,
     extract_rejected_flags,
     get_interaction,
@@ -47,6 +49,8 @@ from common import (
     load_config,
     log_event,
     match_subquestion_id,
+    normalize_evidence,
+    normalize_flag_confidence,
     normalize_flags,
     normalize_status,
     now_iso,
@@ -54,6 +58,8 @@ from common import (
     parse_iso,
     path_cfg,
     read_jsonl,
+    read_meminfo_available_mb,
+    resolve_attempt_limits,
     read_status_path,
     select_attempt_model,
     select_attempt_thinking,
@@ -62,6 +68,7 @@ from common import (
     target_present,
     update_status,
     upsert_attempt_history,
+    usage_total,
     verify_flag_format,
     default_sub_id,
 )
@@ -145,6 +152,10 @@ class Coordinator:
         self.db_path = self.state_dir / "harness.db"
         self.children: dict[str, dict[str, Any]] = {}
         self._stop_requested = False
+        self._last_mem_check = 0.0
+        self._mem_available_mb_cache: float | None = None
+        self._mem_low_state = False
+        self._mem_blocked_last_schedule = False
         self._init_db()
 
     # ---------- retry / strategy / consult helpers ----------
@@ -379,8 +390,36 @@ class Coordinator:
                 prev_attempt = None
             if prev_attempt is not None and prev_attempt != incoming_attempt:
                 data = {}
+        # Preserve any streamed partial usage from the current attempt's events
+        # file when the worker was killed before writing its result JSON.
+        try:
+            events_file = path_cfg(self.cfg, "logs_dir") / f"{slug_of(cid)}.events.jsonl"
+            if events_file.exists():
+                from worker import parse_events  # lazy import to avoid module cycles
+
+                parsed = parse_events(events_file)
+                ev_usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
+                if usage_total(ev_usage) > 0 and usage_total(data.get("usage")) <= 0:
+                    data["usage"] = ev_usage
+                    data["partial_usage"] = True
+                if parsed.get("tool_counts") and not data.get("tool_counts"):
+                    data["tool_counts"] = parsed.get("tool_counts")
+                if data.get("attempt") in (None, incoming_attempt):
+                    data.setdefault("events_file", str(events_file))
+        except Exception:
+            pass
+        if incoming_attempt is not None:
+            data["attempt"] = incoming_attempt
         reason_low = str(reason or "").lower()
-        kind = "stall" if "stall" in reason_low else ("timeout" if "timeout" in reason_low else "killed")
+        kind = (
+            "stall"
+            if "stall" in reason_low
+            else (
+                "timeout"
+                if "timeout" in reason_low
+                else ("host_crash" if "host crash" in reason_low or "stale running" in reason_low else "killed")
+            )
+        )
         data.update(
             {
                 "challenge_id": cid,
@@ -449,6 +488,37 @@ class Coordinator:
             pass
         return removed
 
+    def _attempt_tokens_for_status(
+        self, st: dict[str, Any], usage: dict[str, Any] | None, attempt_no: int
+    ) -> tuple[int, int]:
+        """Compute (attempt_tokens, cumulative_tokens_total) consistently.
+
+        Uses result/events usage when available, otherwise the delta of
+        status.tokens_total over previous attempts (covers partial streamed
+        usage when a worker was killed before writing result JSON).
+        """
+        prev_total = 0
+        for e in self._history_entries(st):
+            try:
+                att = int(e.get("attempt") or 0)
+            except (TypeError, ValueError):
+                att = 0
+            if att >= attempt_no:
+                continue
+            if e.get("tokens_total") is not None:
+                try:
+                    prev_total = max(prev_total, int(e.get("tokens_total") or 0))
+                except (TypeError, ValueError):
+                    pass
+        status_total = max(0, int(st.get("tokens_total") or 0))
+        delta = max(0, status_total - prev_total)
+        usage_tokens = usage_total(usage)
+        if usage_tokens <= 0 and isinstance(st.get("last_usage"), dict):
+            usage_tokens = usage_total(st.get("last_usage"))
+        tokens = usage_tokens if usage_tokens > 0 else delta
+        new_total = max(status_total, prev_total + tokens) if tokens > 0 else status_total
+        return tokens, new_total
+
     def _record_kill_attempt(self, cid: str, reason: str, result_path: Path) -> None:
         result_data: dict[str, Any] = {}
         try:
@@ -468,10 +538,13 @@ class Coordinator:
             attempt_no = max(1, int(st.get("attempts") or 1))
             prev = next((e for e in st.get("attempt_history") or [] if isinstance(e, dict) and int(e.get("attempt") or 0) == attempt_no), {})
             usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
-            tokens = int(usage.get("totalTokens") or 0) or int((st.get("last_usage") or {}).get("totalTokens") or 0)
+            tokens, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
+            st["tokens_total"] = new_total
+            if usage_total(usage) > 0:
+                st["last_usage"] = usage
             entry = {
                 "attempt": attempt_no,
-                "started_at": st.get("started_at"),
+                "started_at": prev.get("started_at") or st.get("started_at"),
                 "finished_at": now_iso(),
                 "status": st.get("status"),
                 "failure_type": failure_type,
@@ -967,9 +1040,68 @@ class Coordinator:
         return score
 
     def effective_max_attempts(self, st: dict[str, Any]) -> int:
-        if st.get("max_attempts"):
-            return int(st["max_attempts"])
-        return int((self.cfg.get("scheduling") or {}).get("max_attempts", 4))
+        return effective_max_attempts(self.cfg, st)
+
+    # ---------- host memory guard ----------
+    def _mem_available_mb(self) -> float | None:
+        sched = self._sched_cfg()
+        path = str(sched.get("meminfo_path") or "/proc/meminfo")
+        return read_meminfo_available_mb(path)
+
+    def _memory_allows_spawn(self) -> bool:
+        """Return False when host MemAvailable is below min_free_mem_mb.
+
+        Checks are throttled by mem_check_interval_sec. Refuses to spawn new
+        workers while memory is low (existing workers are left running).
+        """
+        sched = self._sched_cfg()
+        try:
+            threshold = float(sched.get("min_free_mem_mb", 2048) or 0)
+        except (TypeError, ValueError):
+            threshold = 2048.0
+        if threshold <= 0:
+            self._mem_blocked_last_schedule = False
+            self._mem_low_state = False
+            return True
+        try:
+            interval = float(sched.get("mem_check_interval_sec", 5) or 0)
+        except (TypeError, ValueError):
+            interval = 5.0
+        now_mono = time.monotonic()
+        if (
+            self._mem_available_mb_cache is None
+            or interval <= 0
+            or now_mono - self._last_mem_check >= interval
+        ):
+            self._last_mem_check = now_mono
+            self._mem_available_mb_cache = self._mem_available_mb()
+        avail = self._mem_available_mb_cache
+        if avail is None:
+            self._mem_blocked_last_schedule = False
+            return True
+        if avail < threshold:
+            if not self._mem_low_state:
+                self._mem_low_state = True
+                log_event(
+                    self.cfg,
+                    "host_memory_low",
+                    available_mb=round(avail, 1),
+                    threshold_mb=threshold,
+                    running_workers=len(self.children),
+                    action="pause_spawn",
+                )
+            self._mem_blocked_last_schedule = True
+            return False
+        if self._mem_low_state:
+            self._mem_low_state = False
+            log_event(
+                self.cfg,
+                "host_memory_recovered",
+                available_mb=round(avail, 1),
+                threshold_mb=threshold,
+            )
+        self._mem_blocked_last_schedule = False
+        return True
 
     def _pid_matches_worker(self, pid: int, cid: str) -> bool:
         cmdline = _proc_cmdline(pid)
@@ -997,7 +1129,14 @@ class Coordinator:
         return False
 
     def recover_stale_running(self) -> None:
-        """Adopt live orphan workers; mark dead/mismatched running challenges stuck."""
+        """Adopt live orphan workers; recover dead/mismatched running challenges.
+
+        A host restart can leave status=running with a dead worker_pid and an
+        unclosed attempt_history entry plus stale last_error from the previous
+        attempt. Such attempts are closed as failure_type=host_crash (attempt
+        quota already consumed), status becomes stuck and auto_retry can then
+        schedule a retry when attempts < effective max_attempts.
+        """
         for st in self.all_statuses():
             cid = st.get("id")
             if not cid or st.get("status") != "running":
@@ -1019,21 +1158,168 @@ class Coordinator:
                     log_event(self.cfg, "worker_adopted", challenge_id=cid, pid=int(pid))
                     continue
                 reason = (
-                    f"stale running worker recovered (pid {pid} command line does not match worker/pi)"
+                    f"host crash: stale running worker recovered "
+                    f"(pid {pid} command line does not match worker/pi)"
                 )
-                self._mark_stuck(cid, reason)
-                self.release_container(cid)
-                log_event(self.cfg, "worker_recovered_stale", challenge_id=cid, pid=pid, reason=reason)
+                self._recover_stale_cid(cid, reason, pid=pid)
                 continue
-            reason = "stale running worker recovered (process gone)"
-            self._mark_stuck(cid, reason)
-            self.release_container(cid)
-            log_event(self.cfg, "worker_recovered_stale", challenge_id=cid, reason=reason)
+            reason = "host crash: stale running worker recovered (process gone)"
+            self._recover_stale_cid(cid, reason, pid=pid)
         # Clean sandbox containers left behind by crashes/restarts while keeping
         # containers belonging to adopted (still live) workers.
         removed = cleanup_orphan_sandboxes(self.cfg, list(self.children.keys()))
         if removed:
             log_event(self.cfg, "sandbox_orphans_cleaned", containers=removed)
+
+    def _recover_stale_cid(self, cid: str, reason: str, *, pid: Any = None) -> None:
+        cleanup_sandbox(self.cfg, cid)
+        self.cleanup_agent_dir_for_status(cid)
+        self._cleanup_proc_agent_dirs(cid)
+        self.release_container(cid)
+        st_before = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        attempt_no = max(1, int(st_before.get("attempts") or 1))
+        started_ts = parse_iso(st_before.get("started_at"))
+        duration = round(max(0.0, now_ts() - started_ts), 2) if started_ts else 0.0
+        result_path, result_data = self.write_kill_result(
+            cid,
+            reason,
+            returncode=None,
+            extra={
+                "attempt": attempt_no,
+                "recovered": True,
+                "host_crash": True,
+                "duration_sec": duration,
+            },
+        )
+        archive_result, exp_snapshot = self._snapshot_attempt_artifacts(cid, attempt_no, result_path)
+        usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
+        now = now_iso()
+        outcome: dict[str, Any] = {}
+
+        def mut(st: dict[str, Any]) -> None:
+            st = normalize_status(st)
+            if st.get("status") in ("abandoned", "waiting_target"):
+                st["last_error"] = reason
+                outcome["status"] = st.get("status")
+                return
+            now_ts_epoch = now_ts()
+            st["status"] = "stuck"
+            st["last_error"] = reason
+            st["last_failure_type"] = "host_crash"
+            st["failure_type"] = "host_crash"
+            st["worker_pid"] = None
+            st["container"] = None
+            st["finished_at"] = now
+            st["last_activity_at"] = now
+            st["last_result_file"] = str(result_path)
+            st.pop("sandbox_agent_dir", None)
+            if archive_result and archive_result.exists():
+                st["last_attempt_result_file"] = str(archive_result)
+            if exp_snapshot and exp_snapshot.exists():
+                st["last_exp_snapshot"] = str(exp_snapshot)
+            if started_ts:
+                st["elapsed_sec"] = duration
+                st["total_elapsed_sec"] = round(
+                    float(st.get("total_elapsed_sec") or 0) + duration, 2
+                )
+            tokens, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
+            st["tokens_total"] = new_total
+            if usage_total(usage) > 0:
+                st["last_usage"] = usage
+            prev = next(
+                (
+                    e for e in st.get("attempt_history") or []
+                    if isinstance(e, dict) and int(e.get("attempt") or 0) == attempt_no
+                ),
+                {},
+            )
+            entry = {
+                "attempt": attempt_no,
+                "started_at": prev.get("started_at") or st.get("started_at") or now,
+                "finished_at": now,
+                "status": "stuck",
+                "failure_type": "host_crash",
+                "last_error": reason,
+                "summary": prev.get("summary") or st.get("last_summary"),
+                "next_steps": prev.get("next_steps") or st.get("last_next_steps"),
+                "flag_candidate": prev.get("flag_candidate"),
+                "rejected_flags": prev.get("rejected_flags") or self._collect_rejected(cid, st),
+                "tokens": tokens,
+                "tokens_total": int(st.get("tokens_total") or 0),
+                "duration_sec": duration,
+                "result_file": str(archive_result) if archive_result and archive_result.exists() else str(result_path),
+                "result_file_latest": str(result_path),
+                "exit_reason": reason,
+                "thinking": prev.get("thinking") or select_attempt_thinking(self.cfg, st, attempt_no),
+                "model": prev.get("model") or select_attempt_model(self.cfg, st, attempt_no),
+                "source": prev.get("source") or st.get("last_attempt_source"),
+                "host_crash": True,
+            }
+            upsert_attempt_history(st, entry)
+            hist = self._history_entries(st)
+            st["infra_failures"] = sum(
+                1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra"
+            )
+            st["auto_retry_scheduled"] = False
+            st["next_retry_at"] = None
+            st["next_strategy"] = self._next_strategy_text(st)
+            outcome["status"] = "stuck"
+            outcome["tokens"] = tokens
+            outcome["tokens_total"] = new_total
+
+        try:
+            updated = update_status(self.cfg, cid, mut)
+        except FileNotFoundError:
+            return
+        if updated.get("status") in ("stuck", "partial") and self.auto_retry_enabled():
+            can, retry_reason = self._can_retry_status(cid, updated)
+            def mut_retry(s: dict[str, Any]) -> None:
+                if can:
+                    delay = self._retry_backoff_seconds(s, attempt_no)
+                    s["auto_retry_scheduled"] = True
+                    s["next_retry_at"] = _iso_from_ts(now_ts() + delay)
+                    s["retry_source"] = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                    s["auto_retry_exhausted"] = False
+                    s["last_retry_reason"] = retry_reason
+                else:
+                    s["auto_retry_scheduled"] = False
+                    s["next_retry_at"] = None
+                    s["retry_source"] = None
+                    s["auto_retry_exhausted"] = retry_reason in (
+                        "max_attempts",
+                        "max_infra_retries",
+                        "global_budget",
+                    )
+                    s["last_retry_blocked_reason"] = retry_reason
+            try:
+                updated = update_status(self.cfg, cid, mut_retry)
+            except FileNotFoundError:
+                pass
+        elif updated.get("status") == "stuck":
+            try:
+                updated = update_status(
+                    self.cfg,
+                    cid,
+                    lambda s: (
+                        s.__setitem__("auto_retry_scheduled", False),
+                        s.__setitem__("next_retry_at", None),
+                    ),
+                )
+            except FileNotFoundError:
+                pass
+        log_event(
+            self.cfg,
+            "worker_recovered_stale",
+            challenge_id=cid,
+            pid=pid,
+            reason=reason,
+            failure_type="host_crash",
+            attempts=attempt_no,
+            tokens=outcome.get("tokens"),
+            tokens_total=outcome.get("tokens_total"),
+            status=updated.get("status"),
+            auto_retry_scheduled=updated.get("auto_retry_scheduled"),
+        )
 
     def _mark_stuck(self, cid: str, reason: str) -> None:
         cleanup_sandbox(self.cfg, cid)
@@ -1101,6 +1387,8 @@ class Coordinator:
         sub_id: str = "main",
         flag: str | None = None,
         name: str | None = None,
+        confidence: str | None = None,
+        evidence: str | None = None,
     ) -> tuple[bool, str]:
         if flag is None:
             flag = (st.get("flag") or st.get("candidate_flag") or "").strip()
@@ -1114,6 +1402,7 @@ class Coordinator:
         valid, reason = verify_flag_format(self.cfg, flag, st)
         ledger = path_cfg(self.cfg, "flags_ledger")
         if not self._ledger_has_record(cid, sub_id, flag, valid):
+            conf = normalize_flag_confidence(confidence) if confidence is not None else None
             rec = {
                 "ts": now_iso(),
                 "challenge_id": cid,
@@ -1126,6 +1415,11 @@ class Coordinator:
                 "reason": reason,
                 "source": source,
             }
+            if conf is not None:
+                rec["confidence"] = conf
+                rec["flag_confidence"] = conf
+            if evidence is not None:
+                rec["evidence"] = normalize_evidence(evidence)
             append_jsonl(ledger, rec)
         return valid, reason
 
@@ -1156,6 +1450,7 @@ class Coordinator:
             st = normalize_status(st)
             prev_status = st.get("status")
             flags = normalize_flags(st)
+            previous_rejected = self._collect_rejected(cid, st)
 
             for item in flags:
                 flag = str(item.get("flag") or "").strip()
@@ -1165,22 +1460,42 @@ class Coordinator:
                     continue
                 sub_id = str(item.get("id") or "main")
                 sub_name = item.get("name") or sub_id
+                confidence = normalize_flag_confidence(
+                    item.get("flag_confidence", item.get("confidence"))
+                )
+                evidence = normalize_evidence(item.get("evidence"))
+                item["flag_confidence"] = confidence
+                item["confidence"] = confidence
+                if evidence:
+                    item["evidence"] = evidence
                 platform_status = self._platform_flag_status(cid, sub_id, flag)
                 if platform_status == "ok":
                     valid, reason = True, "platform_confirmed"
                     item["platform_verified"] = True
                     item["platform_status"] = "ok"
+                    item.pop("needs_review", None)
+                    item.pop("review_reason", None)
+                    item["review_status"] = "confirmed"
                 elif platform_status == "fail":
                     valid, reason = False, "platform rejected"
                     item["platform_verified"] = False
                     item["platform_status"] = "fail"
+                    item.pop("needs_review", None)
+                    item["review_status"] = "rejected"
                 else:
                     already = self._already_logged_valid(cid, flag, sub_id=sub_id)
                     if already:
                         valid, reason = True, "already verified"
                     else:
                         valid, reason = self.verify_and_record(
-                            cid, st, source="worker", sub_id=sub_id, flag=flag, name=sub_name
+                            cid,
+                            st,
+                            source="worker",
+                            sub_id=sub_id,
+                            flag=flag,
+                            name=sub_name,
+                            confidence=confidence,
+                            evidence=evidence,
                         )
                     if valid:
                         if not already:
@@ -1190,6 +1505,8 @@ class Coordinator:
                                 challenge_id=cid,
                                 sub_id=sub_id,
                                 flag=flag,
+                                confidence=confidence,
+                                evidence=evidence,
                             )
                     else:
                         log_event(
@@ -1204,10 +1521,27 @@ class Coordinator:
                     if not item.get("verified_at"):
                         item["verified_at"] = now_iso()
                     item["reason"] = reason if reason in ("platform_confirmed", "ok", "already verified") else "ok"
+                    review_reasons: list[str] = []
+                    if platform_status != "ok":
+                        wrapped = detect_flag_wrapping(flag, previous_rejected)
+                        if wrapped:
+                            review_reasons.append(wrapped)
+                        if confidence == "low":
+                            review_reasons.append("low flag confidence")
+                    if review_reasons and not item.get("platform_verified"):
+                        item["needs_review"] = True
+                        item["review_status"] = "pending"
+                        item["review_reason"] = "; ".join(review_reasons)
+                    elif platform_status == "ok":
+                        item.pop("needs_review", None)
+                        item.pop("review_reason", None)
+                        item["review_status"] = "confirmed"
                 else:
                     item["verified"] = False
                     item["verified_at"] = None
                     item["reason"] = f"flag rejected: {reason}"
+                    item.pop("needs_review", None)
+                    item.pop("review_reason", None)
 
             st["flags"] = [it for it in flags if str(it.get("flag") or "").strip()]
             sync_legacy_from_flags(st)
@@ -1243,12 +1577,40 @@ class Coordinator:
 
             candidates = st["flags"]
             invalid_items = [it for it in candidates if not it.get("verified")]
+            review_items = [
+                it
+                for it in candidates
+                if it.get("flag")
+                and it.get("verified")
+                and it.get("needs_review")
+                and not it.get("platform_verified")
+            ]
             if progress["complete"]:
-                st["status"] = "solved"
-                st["last_error"] = None
+                if review_items:
+                    st["status"] = "needs_review"
+                    reasons = "; ".join(
+                        str(it.get("review_reason") or "needs review") for it in review_items
+                    )
+                    st["last_error"] = (
+                        "flag candidate needs manual review (" + reasons[:260] + "); "
+                        "confirm with ops.py flag-result --ok/--fail"
+                    )
+                else:
+                    st["status"] = "solved"
+                    st["last_error"] = None
             elif progress["partial"]:
-                st["status"] = "partial"
-                st["last_error"] = f"partial: {progress['progress']} subquestions verified"
+                if review_items:
+                    st["status"] = "needs_review"
+                    reasons = "; ".join(
+                        str(it.get("review_reason") or "needs review") for it in review_items
+                    )
+                    st["last_error"] = (
+                        "flag candidate needs manual review (" + reasons[:260] + "); "
+                        "confirm with ops.py flag-result --ok/--fail"
+                    )
+                else:
+                    st["status"] = "partial"
+                    st["last_error"] = f"partial: {progress['progress']} subquestions verified"
             else:
                 reason_msg: str | None = None
                 if candidates and invalid_items:
@@ -1304,9 +1666,10 @@ class Coordinator:
                 {},
             )
             usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
-            tokens_attempt = int(usage.get("totalTokens") or 0)
-            if tokens_attempt <= 0 and isinstance(st.get("last_usage"), dict):
-                tokens_attempt = int((st.get("last_usage") or {}).get("totalTokens") or 0)
+            tokens_attempt, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
+            st["tokens_total"] = new_total
+            if usage_total(usage) > 0:
+                st["last_usage"] = usage
             flag_candidate = None
             for it in st.get("flags") or []:
                 if it.get("verified") and it.get("flag"):
@@ -1330,6 +1693,14 @@ class Coordinator:
                 if archive_result and archive_result.exists()
                 else str(result_file)
             )
+            candidate_conf = None
+            candidate_evidence = None
+            for it in st.get("flags") or []:
+                if it.get("flag"):
+                    candidate_conf = it.get("flag_confidence") or it.get("confidence")
+                    candidate_evidence = it.get("evidence")
+                    if it.get("flag") == flag_candidate:
+                        break
             entry = {
                 "attempt": attempt_no,
                 "started_at": st.get("started_at"),
@@ -1340,6 +1711,8 @@ class Coordinator:
                 "summary": st.get("last_summary"),
                 "next_steps": st.get("last_next_steps"),
                 "flag_candidate": flag_candidate,
+                "flag_confidence": candidate_conf,
+                "evidence": candidate_evidence,
                 "rejected_flags": rejected,
                 "tokens": tokens_attempt,
                 "tokens_total": int(st.get("tokens_total") or 0),
@@ -1594,6 +1967,9 @@ class Coordinator:
         max_workers = int((self.cfg.get("scheduling") or {}).get("max_workers", 6))
         free = max_workers - len(self.children)
         spawned = 0
+        self._mem_blocked_last_schedule = False
+        if queued and free > 0 and not self._memory_allows_spawn():
+            return 0
         for st in queued:
             if free <= 0:
                 break
@@ -1637,7 +2013,19 @@ class Coordinator:
             st["container"] = None
             st["auto_retry_scheduled"] = False
             st["next_retry_at"] = None
+            # Clear previous-attempt outcome fields so a running challenge never
+            # shows stale errors/results; attempt_history preserves history.
             st["failure_type"] = None
+            st["last_failure_type"] = None
+            st["last_error"] = None
+            st["last_summary"] = None
+            st["last_next_steps"] = None
+            st["last_usage"] = None
+            st["last_duration_sec"] = None
+            st["last_stop_reason"] = None
+            st["last_result_file"] = None
+            st["last_attempt_result_file"] = None
+            st["last_exp_snapshot"] = None
             retry_source = st.get("retry_source")
             if retry_source == "consult":
                 st["consult_extra_attempts_left"] = max(0, int(st.get("consult_extra_attempts_left") or 0) - 1)
@@ -1806,24 +2194,30 @@ class Coordinator:
         return None
 
     def monitor_children(self) -> None:
-        worker_timeout = int((self.cfg.get("worker") or {}).get("timeout_sec", 1800))
-        grace = int((self.cfg.get("worker") or {}).get("coordinator_grace_sec", 45))
-        hard_limit = worker_timeout + grace
+        worker_cfg = self.cfg.get("worker") or {}
+        try:
+            grace = float(worker_cfg.get("coordinator_grace_sec", 45) or 0)
+        except (TypeError, ValueError):
+            grace = 45.0
         kill_on_stall = bool((self.cfg.get("scheduling") or {}).get("kill_on_stall", True))
         for cid, child in list(self.children.items()):
             proc = child["proc"]
             rc = proc.poll()
             if rc is None:
                 now_mono = time.monotonic()
+                st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
                 elapsed = now_mono - float(child.get("started") or now_mono)
                 started_epoch = child.get("started_epoch")
                 if started_epoch:
                     elapsed = max(elapsed, now_ts() - float(started_epoch))
-                if elapsed > hard_limit:
+                attempt_no = max(1, int((st or {}).get("attempts") or 1))
+                limits = resolve_attempt_limits(self.cfg, st or {}, attempt_no)
+                timeout = float(limits["timeout_sec"])
+                hard_limit = timeout + grace if timeout > 0 else 0.0
+                if hard_limit > 0 and elapsed > hard_limit:
                     self._kill_worker(cid, f"worker hard timeout after {int(elapsed)}s")
                     rc = proc.poll()
                 else:
-                    st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
                     if st and st.get("status") not in ("abandoned", "waiting_target"):
                         stall_reason = self._check_stall(cid, st, child, now_ts())
                         if stall_reason:
@@ -1886,6 +2280,13 @@ class Coordinator:
                 time.sleep(0.2)
                 continue
             if spawned == 0:
+                if self._mem_blocked_last_schedule:
+                    try:
+                        interval = float((self._sched_cfg().get("mem_check_interval_sec", 5) or 0))
+                    except (TypeError, ValueError):
+                        interval = 5.0
+                    time.sleep(max(0.05, min(interval if interval > 0 else 0.2, 1.0)))
+                    continue
                 delay = self.next_retry_delay()
                 if delay is not None:
                     time.sleep(max(0.02, min(delay, 1.0)))

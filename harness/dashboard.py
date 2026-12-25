@@ -61,6 +61,7 @@ STATUS_KEYS = [
     "solved",
     "partial",
     "stuck",
+    "needs_review",
     "waiting_target",
     "abandoned",
 ]
@@ -72,6 +73,7 @@ STATUS_LABELS_CN = {
     "solved": "已解",
     "partial": "部分",
     "stuck": "卡住",
+    "needs_review": "待复核",
     "waiting_target": "等靶机",
     "abandoned": "放弃",
 }
@@ -628,7 +630,10 @@ class DashboardState:
                         "verified_at": item.get("verified_at"),
                         "reason": item.get("reason"),
                         "source": item.get("source"),
-                        "confidence": item.get("confidence"),
+                        "confidence": item.get("confidence") or item.get("flag_confidence"),
+                        "evidence": item.get("evidence"),
+                        "needs_review": bool(item.get("needs_review")),
+                        "review_reason": item.get("review_reason"),
                         "platform_verified_field": bool(item.get("platform_verified")),
                         "platform_status_field": item.get("platform_status"),
                         "platform_checked_at": item.get("platform_checked_at"),
@@ -1415,6 +1420,8 @@ class DashboardState:
                     if raw.get("confidence") is not None
                     else raw.get("score"),
                     "source": raw.get("source"),
+                    "evidence": raw.get("evidence"),
+                    "needs_review": bool(raw.get("needs_review")),
                     "reason": raw.get("reason") or raw.get("note"),
                     "platform_status": platform_status,
                     "ts": raw.get("ts") or raw.get("created_at") or raw.get("updated_at"),
@@ -1583,6 +1590,8 @@ class DashboardState:
                         "verified": bool(entry.get("verified")),
                         "verified_at": entry.get("verified_at"),
                         "confidence": entry.get("confidence"),
+                        "evidence": entry.get("evidence"),
+                        "needs_review": entry.get("needs_review"),
                         "source": entry.get("source"),
                         "reason": entry.get("reason"),
                         "platform_status": (entry.get("platform") or {}).get("status")
@@ -1615,14 +1624,22 @@ class DashboardState:
                     stalled_sec = max(0.0, now - max(markers))
                     if stalled_sec < self.decision_stale_sec:
                         stalled_sec = None
-            if status == "stuck" or stalled_sec is not None:
+            if status in ("stuck", "needs_review") or stalled_sec is not None:
                 reason_text = (
                     st.get("last_error")
                     or st.get("last_summary")
                     or summary.get("reason_summary")
-                    or ("运行停滞，超过阈值未更新" if stalled_sec is not None else "题目卡住")
+                    or (
+                        "需要人工复核 flag 候选"
+                        if status == "needs_review"
+                        else ("运行停滞，超过阈值未更新" if stalled_sec is not None else "题目卡住")
+                    )
                 )
-                reason_code = "stuck" if status == "stuck" else "running_stalled"
+                reason_code = (
+                    "stuck"
+                    if status == "stuck"
+                    else ("needs_review" if status == "needs_review" else "running_stalled")
+                )
                 items.append(
                     {
                         "kind": "decision",

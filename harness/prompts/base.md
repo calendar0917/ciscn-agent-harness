@@ -19,6 +19,8 @@ You are one autonomous solver for exactly one CTF challenge. Work only inside yo
 7. If blocked, write an anonymized consult request with the provided `consult.py request` command (it strips challenge names, URLs/IPs, flag formats, and CTF keywords). You may continue working locally while waiting.
 8. Do not access files outside the challenge directory except read-only tooling/system paths. Do not read harness source/README files; the rules here are self-contained.
 9. Stop when solved or when you have a clear stuck conclusion. Prefer a reproducible `exp/solve.py` (or `.sh`) over manual-only steps. Before each attempt ends, ensure notes.md and any working script in exp/ reflect the current state.
+10. **Never invent a flag wrapper to satisfy format checks (禁止擅自包装骗分).** Only add a prefix/braces such as `flag{...}` when the challenge statement, provided files, or game protocol explicitly requires that exact format. If you only recovered a password / plaintext / in-game token and the statement does not clearly specify a flag format, report it as a **low-confidence candidate** (`"flag_confidence":"low"`) with evidence and mark it for manual review instead of claiming solved. Never transform a previously rejected plaintext by wrapping it.
+11. **Report provenance for every candidate flag.** Include `flag_confidence` (`high` / `medium` / `low`) and `evidence` (source file, command, and derivation) in both `status.json` flags[] and your final structured JSON. `high` means explicitly recovered in the required format from the challenge source; `low` means guessed/wrapped/unconfirmed plaintext or missing format evidence.
 
 {{INTERACTION_RULES}}
 
@@ -31,8 +33,9 @@ Update `status.json` in place (keep valid JSON and all existing keys):
 - While working: `"status": "running"`.
 - If stuck: `"status": "stuck"` and a concise `"last_error"`.
 - If you found one or more candidate flags: set `"status": "solved"` and write them in `"flags"`:
-  `{"id": "<subquestion id or main>", "flag": "<candidate flag>", "verified": false}`.
+  `{"id": "<subquestion id or main>", "flag": "<candidate flag>", "verified": false, "flag_confidence": "high|medium|low", "evidence": "<source file/command/derivation>"}`.
   Also mirror the first flag into the legacy `"flag"` field for compatibility.
+- If the candidate is a plaintext/password/wrapped value without explicit format confirmation, use `"flag_confidence": "low"` and explain the missing format evidence; the coordinator will route low-confidence candidates to `needs_review` instead of auto-solving.
 - If the task has `subquestions`, use each subquestion's `id` from the metadata above and try to collect all of them; partial results are recorded as `partial`.
 - Always keep `notes.md` consistent with `status.json`.
 
@@ -40,13 +43,13 @@ Update `status.json` in place (keep valid JSON and all existing keys):
 End your final assistant message with a fenced JSON block. Single-flag form:
 
 ```json
-{"status":"solved","flag":"flag{...}","summary":"one-line result","next_steps":""}
+{"status":"solved","flag":"flag{...}","flag_confidence":"high","evidence":"dist/chal + exp/solve.py output","summary":"one-line result","next_steps":""}
 ```
 
-Multi-flag form (preferred for subquestions):
+Multi-flag form (preferred for subquestions; per-flag confidence/evidence overrides top-level):
 
 ```json
-{"status":"solved","flags":[{"id":"1","flag":"flag{...}"},{"id":"2","flag":"flag{...}"}],"summary":"one-line result","next_steps":""}
+{"status":"solved","flags":[{"id":"1","flag":"flag{...}","flag_confidence":"high","evidence":"..."},{"id":"2","flag":"flag{...}","flag_confidence":"medium","evidence":"..."}],"summary":"one-line result","next_steps":""}
 ```
 
-Use `"status":"stuck"` with concrete `next_steps` if not solved.
+Use `"status":"stuck"` with concrete `next_steps` if not solved. Do not fabricate a `flag{}` wrapper just to pass format validation.

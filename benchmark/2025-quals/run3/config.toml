@@ -55,8 +55,10 @@ network = "bridge"
 # rewritten to host.docker.internal) is reachable from a bridge container.
 add_host_gateway = true
 # Hard resource limits (docker run --cpus / --memory / --pids-limit).
+# Default memory is 2g: on a ~27G host, 7 concurrent workers x 4g sandbox
+# memory plus unbounded Java challenge targets caused host OOM in RUN3.
 cpu = "2"
-memory = "4g"
+memory = "2g"
 pids_limit = 512
 # Hard size cap for container /tmp (also HOME/TMPDIR) to protect the host disk.
 tmpfs_size = "1g"
@@ -126,8 +128,14 @@ wake_events = []
 ignore_events = []
 
 [worker]
-# Hard timeout enforced by worker.py for the pi child.
-timeout_sec = 1800
+# Hard timeout enforced by worker.py for the pi child. 0 = auto:
+# effective hard timeout = effective max_wall_sec + hard_timeout_grace_sec
+# (so soft wall budget always fires before the hard timeout even after the
+# per-attempt multiplier; legacy positive values are still honored as-is).
+timeout_sec = 0
+# Grace added over soft wall budget when timeout_sec=0 (also used as fallback
+# hard timeout grace if coordinator_grace_sec is unset).
+hard_timeout_grace_sec = 45
 # Used when coordinator enforces a hard kill on the worker wrapper.
 coordinator_grace_sec = 45
 # Notes context budget (long notes are compacted: head + key/summary lines + tail).
@@ -138,7 +146,10 @@ force_minimal_prompt = false
 # kills the pi child and marks the challenge stuck with the budget reason.
 # Token budget is a runaway guardrail, not a context-window limit.
 max_tokens_per_attempt = 1000000
-max_wall_sec = 1500
+# Soft per-attempt wall budget (base; multiplied per attempt). Hard pwn tasks
+# are recommended at max_wall_sec=2400 with timeout_sec=0 (auto) or explicit
+# timeout 3000-3600 so the soft budget stops first.
+max_wall_sec = 2400
 # Per-attempt budget multiplier: effective = base * multiplier^(attempt-1).
 budget_multiplier_per_attempt = 1.25
 # Coordinator stall detection window (seconds). A worker is active if EITHER
@@ -156,11 +167,17 @@ start_time = ""
 wave_start_minutes = [0, 45, 180]
 
 [scheduling]
-max_workers = 8
+# RUN3 exposed that 7-8 concurrent 4g sandboxes plus unbounded Java targets
+# OOM a ~27G host. Resume with 4 workers, 2g sandboxes and the host memory guard.
+max_workers = 4
 max_containers = 2
 container_ttl_sec = 900
 max_container_ttl_sec = 1800
 poll_interval_sec = 2.0
+# Pause new spawns (existing workers keep running) when host MemAvailable is
+# below min_free_mem_mb; resumes automatically when memory recovers.
+min_free_mem_mb = 2048
+mem_check_interval_sec = 10
 # "wave_first" or "points_first".
 priority_fn = "wave_first"
 wave_weights = [0, 1000, 500, 100]

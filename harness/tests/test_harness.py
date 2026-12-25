@@ -104,6 +104,25 @@ if mode in ("sleep", "budget_wall"):
     time.sleep(60)
     sys.exit(0)
 
+if mode == "usage_then_sleep":
+    usage_partial = ctrl.get("usage", {"input": 100, "output": 50, "cacheRead": 0, "totalTokens": 150})
+    emit({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": ""}],
+            "stopReason": "toolUse",
+            "usage": usage_partial,
+        },
+    })
+    # A later zero-usage stream event must not erase the partial usage.
+    emit({
+        "type": "message_update",
+        "usage": {"input": 0, "output": 0, "cacheRead": 0, "write": 0, "totalTokens": 0},
+    })
+    time.sleep(60)
+    sys.exit(0)
+
 usage = ctrl.get("usage", {"input": 10, "output": 20, "cacheRead": 0, "totalTokens": 30})
 
 if mode == "budget_tokens":
@@ -226,6 +245,9 @@ class HarnessTestBase(unittest.TestCase):
             "global_max_tokens": 0,
             "global_max_wall_sec": 0,
             "kill_on_stall": True,
+            "min_free_mem_mb": 0,
+            "mem_check_interval_sec": 5,
+            "meminfo_path": "/proc/meminfo",
         }
         sched_cfg.update(scheduling_overrides or {})
         pi_cfg = {
@@ -337,6 +359,9 @@ max_containers = {sched_cfg["max_containers"]}
 container_ttl_sec = {sched_cfg["container_ttl_sec"]}
 max_container_ttl_sec = {sched_cfg["max_container_ttl_sec"]}
 poll_interval_sec = {sched_cfg["poll_interval_sec"]}
+min_free_mem_mb = {sched_cfg.get("min_free_mem_mb", 0)}
+mem_check_interval_sec = {sched_cfg.get("mem_check_interval_sec", 5)}
+meminfo_path = {_toml_value(sched_cfg.get("meminfo_path", "/proc/meminfo"))}
 priority_fn = {_toml_value(sched_cfg["priority_fn"])}
 wave_weights = {_toml_value(sched_cfg["wave_weights"])}
 points_weight = {sched_cfg["points_weight"]}

@@ -59,7 +59,7 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
    │
    ▼
  coordinator.py (deterministic event loop; SQLite state/harness.db + JSONL)
-   ├── scheduler: wave gating, priority, max worker concurrency, remote target gating
+   ├── scheduler: wave gating, priority, max worker concurrency, host memory guard, remote target gating
    ├── spawn worker.py per challenge ──► sandbox container: pi --mode json (headless, cwd=challenge dir)
    │      └── host fallback only when [sandbox].enabled=false or on_failure=fallback_host
    │      ├── built-in tools: read, bash, edit, write, grep, find, ls
@@ -274,7 +274,12 @@ are migrated (trailing number becomes id, else 1-based index). Example:
   "verified": true,
   "verified_at": "2026-12-25T16:44:59+08:00",
   "reason": "ok",
-  "source": "worker"
+  "source": "worker",
+  "flag_confidence": "high",
+  "confidence": "high",
+  "evidence": "exp/solve.py output from dist/challenge",
+  "needs_review": false,
+  "review_status": "confirmed"
 }
 ```
 
@@ -282,8 +287,19 @@ are migrated (trailing number becomes id, else 1-based index). Example:
   read (id `main`, or first subquestion id when subquestions exist) and written
   back as the first flag for backward compatibility.
 - Worker final structured JSON accepts both:
-  `{"status":"solved","flag":"flag{...}"}` and
-  `{"status":"solved","flags":[{"id":"1","flag":"flag{...}"},...]}`.
+  `{"status":"solved","flag":"flag{...}","flag_confidence":"high","evidence":"..."}` and
+  `{"status":"solved","flags":[{"id":"1","flag":"flag{...}","flag_confidence":"high","evidence":"..."},...]}`.
+  Missing confidence defaults to `high` for legacy compatibility; per-flag
+  confidence overrides the top-level value. Confidence is `high|medium|low`.
+- **No fabricated wrappers / manual review:** prompts require workers to add a
+  `flag{}`-style wrapper only when the statement/attachments/game protocol
+  explicitly specify that format. If a candidate has `flag_confidence=low`, or
+  coordinator detects that a new candidate merely wraps a previously rejected
+  plaintext (e.g. `wOW~youAregrEaT!` -> `flag{wOW~youAregrEaT!}`), the item is
+  marked `needs_review` and challenge status becomes `needs_review` instead of
+  `solved`. `state/flags.jsonl` still records format validation plus
+  `confidence`/`evidence`; `ops.py pending` emits `needs_review` items. A human
+  confirms with `ops.py flag-result --ok` (-> `solved`) or `--fail` (-> `stuck`).
 - Worker-side `verified` is always reset to `false`/ignored; only coordinator
   validation (and platform records from `ops.py`) can verify a flag.
 - Coordinator validates every candidate with the flag regex/prefix (dedup by
@@ -344,7 +360,38 @@ usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
   values are stored in `result.effective_budget` and `status.last_budget`; the
   over-limit reason (including base/multiplier/attempt) goes into
   `last_error`/`attempt_history`.
-- Coordinator hard limit `timeout_sec + coordinator_grace_sec` is the backstop.
+- Per-challenge metadata overrides (higher priority than config, honored by
+  both worker and coordinator): `metadata.timeout_sec`, `metadata.max_wall_sec`,
+  `metadata.max_tokens_per_attempt`, `metadata.max_attempts`,
+  `metadata.budget_multiplier_per_attempt`. Example:
+  `{"timeout_sec": 3600, "max_wall_sec": 2400, "max_attempts": 3}`.
+- **Hard timeout vs soft wall budget:** `[worker].timeout_sec = 0` enables auto
+  mode: effective hard timeout = effective per-attempt `max_wall_sec` +
+  `[worker].hard_timeout_grace_sec` (defaults to `coordinator_grace_sec` when
+  unset), so the soft wall budget always fires before the hard timeout even
+  after `budget_multiplier_per_attempt` (e.g. 1500*1.25=1875 -> hard 1875+45).
+  Positive legacy `timeout_sec` values are still honored as-is. Coordinator
+  hard limit is effective timeout + `coordinator_grace_sec`.
+  Recommended hard pwn baseline: `max_wall_sec = 2400` with `timeout_sec = 0`
+  (auto), or explicit `timeout_sec = 3000–3600` (must exceed the multiplied
+  soft wall budget).
+- **Partial usage on timeout/kill:** `StreamParser` records non-zero usage from
+  `message_start`/`message_update`/`message_end`/`turn_end` (including nested
+  `message.usage`) and never lets a later zero-usage event erase it. Hard
+  timeout / token-wall budget / stall / coordinator kills therefore write the
+  last partial usage into result JSON, `attempt_history[].tokens`, and
+  `status.tokens_total`/`last_usage` (coordinator parses the events log when a
+  killed worker did not write result JSON). Budget decisions use the same
+  `usage.totalTokens` (including `cacheRead`) accounting as reporting.
+- **Host memory protection (`[scheduling].min_free_mem_mb`,
+  `mem_check_interval_sec`):** before spawning new workers coordinator reads
+  `MemAvailable` from `/proc/meminfo` (fallback `MemFree+Buffers+Cached`;
+  `meminfo_path` is overridable for tests). If below `min_free_mem_mb`
+  (default 2048; 0 disables), no new workers are spawned and a single
+  `host_memory_low` event with `available_mb`/`threshold_mb` is logged (no
+  per-loop spam); existing workers keep running. Once memory recovers,
+  `host_memory_recovered` is logged and scheduling resumes. `run --once` waits
+  for recovery while schedulable work is queued.
 - Every kill path (worker timeout/budget, coordinator stall/hard-timeout,
   `ops.py stop`, sandbox abnormal exit) writes/keeps a result JSON and runs
   sandbox + temporary pi-config cleanup.
@@ -427,6 +474,8 @@ solved / abandoned / waiting_target / global budget -> no auto retry
 | `pi_error` | pi nonzero/error/aborted stop reason | yes |
 | `no_result` | worker ended without structured JSON result | yes |
 | `partial_incomplete` | some subquestions verified, others missing | yes |
+| `host_crash` | coordinator/host restarted while status=running; dead pid/orphan sandbox recovered | yes (attempts already incremented) |
+| `needs_review` | low-confidence or suspected wrapped flag awaiting human confirmation | no (manual review, no auto retry) |
 | `solved` / `waiting_target` / `abandoned` | normal terminal | no |
 
 `attempt_history` data contract (list in `status.json`, one entry per attempt):
@@ -460,9 +509,18 @@ advice`).
 
 Orphan workers / shutdown: on startup `recover_stale_running` checks
 `status.worker_pid`: if alive and its `/proc/<pid>/cmdline` matches worker.py/pi
-for that challenge it is adopted back into coordinator monitoring; otherwise it
-is marked stuck. SIGINT/SIGTERM shutdown leaves running workers alive and records
-`coordinator_shutdown`; a later coordinator run adopts them.
+for that challenge it is adopted back into coordinator monitoring. Dead pid or
+mismatched process, plus orphan sandbox containers/agent-dir artifacts/locks,
+are cleaned; the unclosed `attempt_history` entry for the running attempt is
+closed with `failure_type="host_crash"`, `finished_at`/reason (including any
+partial usage from the events log), stale `last_error` is replaced, status
+becomes `stuck`, and auto-retry takes over when `attempts < max_attempts`
+(otherwise it stays exhausted with `auto_retry_exhausted=true`). Every new
+attempt start (coordinator spawn and worker `mark_running`) clears previous
+`last_error`/`failure_type`/`last_failure_type`/`last_summary`/
+`last_next_steps`/`last_usage`/`last_result_file` fields while preserving
+`attempt_history`. SIGINT/SIGTERM shutdown leaves running workers alive and
+records `coordinator_shutdown`; a later coordinator run adopts them.
 
 ## `status.json` new fields (dashboard contract)
 
@@ -477,6 +535,8 @@ In addition to legacy fields, status now maintains:
 - `last_summary`, `last_next_steps`, `total_elapsed_sec`, `priority`, `thinking`
 - `attempt_history`: list of attempt records (see contract above)
 - `last_failure_type`: classification of the latest non-solved outcome
+- `flags[].flag_confidence`/`confidence`, `flags[].evidence`,
+  `flags[].needs_review`/`review_status`/`review_reason` (manual review)
 - `auto_retry_scheduled`, `next_retry_at`, `retry_source`,
   `auto_retry_exhausted`, `last_retry_reason`/`last_retry_blocked_reason`
 - `infra_failures`: count of sandbox_infra failures (separate from normal quota)
@@ -489,8 +549,8 @@ In addition to legacy fields, status now maintains:
 
 ## State machine
 
-`todo` → `queued` → `running` → `solved` | `partial` | `stuck` | `waiting_target`
-| `abandoned`.
+`todo` → `queued` → `running` → `solved` | `partial` | `stuck` | `needs_review`
+| `waiting_target` | `abandoned`.
 
 - Intake creates `todo`.
 - Scheduler promotes eligible `todo` to `queued` (wave gate) and spawns workers
@@ -503,9 +563,10 @@ In addition to legacy fields, status now maintains:
   `max_infra_retries` quota. Partial retries focus on missing subquestions.
 - On exhausted attempts, optional `consult` escalation creates a sanitized
   request, and if answered grants prioritized extra retry(ies).
-- `solved`, `abandoned` and `waiting_target` are never auto-retried. Manual
-  `ops.py requeue` also works and clears pending retry/consult schedule fields
-  while preserving `attempt_history`.
+- `solved`, `abandoned`, `waiting_target` and `needs_review` are never
+  auto-retried. `needs_review` waits for a human `ops.py flag-result --ok/--fail`
+  (or manual requeue/abandon). Manual `ops.py requeue` also works and clears
+  pending retry/consult schedule fields while preserving `attempt_history`.
 
 Worker isolation: each worker process gets its own challenge directory, `dist/`
 untouched, `work/`/`exp/` for artifacts (plus per-attempt snapshots
@@ -578,7 +639,9 @@ python3 smoke_test.py
 `ops.py` contracts:
 - All commands output a JSON object `{ok, action, ...}`; `pending` outputs a JSON
   list of items with `type`: `waiting_target` (includes `hypothesis`),
-  `pending_flag_submission` (locally verified but not platform-confirmed), or
+  `pending_flag_submission` (locally verified but not platform-confirmed),
+  `needs_review` (low-confidence/suspected-wrapped flag with `confidence`/
+  `evidence`/`reason`, `needs_human=true`), or
   `stuck` (includes `last_error`/`last_summary`/`last_next_steps`,
   `last_failure_type`, `auto_retry_scheduled`, `next_retry_at`, `needs_human`).
   A `stuck` item scheduled for auto retry has `auto_retry_scheduled=true` and
@@ -669,8 +732,9 @@ python3 harness/supervisor.py --once
 ## Ticket/submission JSONL formats
 
 `state/flags.jsonl` (coordinator local verification ledger):
-`{ts, challenge_id, category, name, sub_id, sub_name, flag, valid, reason, source}`
-(`sub_id` defaults to `"main"`; old records without it are treated as `"main"`).
+`{ts, challenge_id, category, name, sub_id, sub_name, flag, valid, reason, source, confidence, flag_confidence, evidence}`
+(`sub_id` defaults to `"main"`; old records without it are treated as `"main"`;
+new confidence/evidence fields are optional for old records).
 
 `state/submissions.jsonl` (ops platform receipts):
 `{ts, challenge_id, category, name, sub_id, flag, ok, result, reason, source}`.
@@ -680,15 +744,17 @@ python3 harness/supervisor.py --once
 - `[pi]` executable/provider/model/thinking/extra_args
 - `[sandbox]` enabled (default true in shipped config), on_failure
   (`stuck`|`fallback_host`), image_by_category/default_image, network,
-  add_host_gateway, cpu/memory/pids_limit/tmpfs_size/disk_limit_mb,
+  add_host_gateway, cpu/memory (default `2g`)/pids_limit/tmpfs_size/disk_limit_mb,
   container_prefix, start_timeout_sec/stop_timeout_sec, remove_on_exit, user,
   pi_executable, host_pi_config_dir, extra_args
-- `[worker]` timeout_sec, coordinator_grace_sec, notes_tail_chars,
+- `[worker]` timeout_sec (0=auto = effective max_wall + hard_timeout_grace_sec),
+  hard_timeout_grace_sec, coordinator_grace_sec, notes_tail_chars,
   force_minimal_prompt, max_tokens_per_attempt (default 1000000; 0/None unlimited),
   max_wall_sec, budget_multiplier_per_attempt (default 1.25),
   stall_sec, inflight_tool_max_sec (default 300)
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
-- `[scheduling]` max_workers, max_containers, container TTLs, priority_fn
+- `[scheduling]` max_workers, min_free_mem_mb (default 2048; 0 disables),
+  mem_check_interval_sec, optional meminfo_path, max_containers, container TTLs, priority_fn
   (`wave_first`/`points_first`), wave weights, difficulty bonus, points weight,
   retry penalty, auto_retry (default true), max_attempts (default 4),
   retry_backoff_sec (default 30), retry_backoff_mode (`linear`/`exponential`),
@@ -716,14 +782,23 @@ python3 harness/supervisor.py --once
 [pi]
 thinking = "high"
 
+[sandbox]
+memory = "2g"
+cpu = "2"
+
 [worker]
 max_tokens_per_attempt = 1000000
-max_wall_sec = 1500
+max_wall_sec = 2400          # hard pwn recommended; 1500-1800 for lighter loads
+timeout_sec = 0              # auto: effective max_wall + hard_timeout_grace_sec
+hard_timeout_grace_sec = 45
 budget_multiplier_per_attempt = 1.25
 stall_sec = 600
 inflight_tool_max_sec = 300
 
 [scheduling]
+max_workers = 4              # 27G host: 7x4g sandboxes + Java targets caused OOM
+min_free_mem_mb = 2048
+mem_check_interval_sec = 10
 auto_retry = true
 max_attempts = 4
 max_infra_retries = 2
@@ -741,6 +816,12 @@ auto_on_exhausted = true
 consult_extra_attempts = 1
 thinking = "high"
 ```
+
+For a specific hard pwn challenge that needs more time, prefer metadata overrides
+in `status.json` / intake metadata rather than raising global concurrency:
+`{"max_wall_sec": 2400, "timeout_sec": 3600, "max_attempts": 4}` (or
+`"timeout_sec": 0` for auto hard timeout). For explicit positive `timeout_sec`,
+ensure it is clearly larger than `max_wall_sec * multiplier^(attempt-1)`.
 
 Local benchmark dummy flags: `benchmark/2025-quals/import_2025.py` writes only
 non-sensitive local target info (start command / URL / port / flag location) to
@@ -796,7 +877,9 @@ Key conclusions:
   `models.json`; TODO use ephemeral per-run keys.
 - No platform API integration: intake is inbox/manual; `ops.py flag-result` is
   the manual scoreboard receipt entry point.
-- Flag format verification is regex/prefix only (plus platform receipts).
+- Flag format verification is regex/prefix plus worker confidence/evidence and
+  heuristic wrapper detection (previously rejected plaintext wrapped into a
+  flag); novel formatting tricks still need human review via `needs_review`.
 - Single coordinator assumption (orphan workers can now be adopted, but two
   coordinators running simultaneously are not coordinated).
 - Notes compaction is deterministic/extractive; no LLM-generated summary yet.

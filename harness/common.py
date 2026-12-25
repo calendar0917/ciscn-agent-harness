@@ -33,7 +33,7 @@ CATEGORIES = ("pwn", "web", "crypto", "rev", "forensics", "ml", "misc", "test")
 DIFFICULTIES = ("triage", "easy", "medium", "hard")
 INTERACTIONS = ("static", "local", "remote")
 
-TERMINAL_STATUSES = ("solved", "partial", "stuck", "abandoned")
+TERMINAL_STATUSES = ("solved", "partial", "stuck", "abandoned", "needs_review")
 
 
 def load_config(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -174,7 +174,7 @@ def get_sandbox_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "network": str(raw.get("network") or "bridge"),
         "add_host_gateway": bool(raw.get("add_host_gateway", True)),
         "cpu": str(raw.get("cpu", "2")),
-        "memory": str(raw.get("memory", "4g")),
+        "memory": str(raw.get("memory", "2g")),
         "pids_limit": pids_limit,
         "tmpfs_size": str(raw.get("tmpfs_size", "1g")),
         "disk_limit_mb": disk_limit_mb,
@@ -580,6 +580,222 @@ def default_sub_id(st: dict[str, Any]) -> str:
     return subs[0]["id"]
 
 
+def normalize_flag_confidence(value: Any, default: str = "high") -> str:
+    """Normalize worker-reported flag confidence to high/medium/low."""
+    if value is None or str(value).strip() == "":
+        return default
+    v = str(value).strip().lower()
+    if v in ("high", "medium", "med", "low"):
+        return "medium" if v == "med" else v
+    return default
+
+
+def normalize_evidence(value: Any, limit: int = 2000) -> str:
+    """Normalize structured flag evidence into a bounded string."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        text = "; ".join(str(x) for x in value if x is not None)
+    elif isinstance(value, dict):
+        try:
+            text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            text = str(value)
+    else:
+        text = str(value)
+    return text.replace("\n", " ").strip()[:limit]
+
+
+def extract_flag_inner(flag: str) -> str | None:
+    """Return the inner payload of a wrapped flag like prefix{inner}, else None."""
+    m = re.fullmatch(r"[A-Za-z0-9_]{2,32}\{(.*)\}", str(flag or "").strip(), re.DOTALL)
+    if m:
+        return m.group(1)
+    return None
+
+
+def detect_flag_wrapping(flag: str, rejected_flags: list[dict[str, Any]] | list[str] | None) -> str | None:
+    """Detect a candidate that merely wraps a previously rejected plaintext."""
+    candidate = str(flag or "").strip()
+    inner = extract_flag_inner(candidate)
+    if not inner:
+        return None
+    for raw in rejected_flags or []:
+        if isinstance(raw, dict):
+            rej = str(raw.get("flag") or "").strip()
+        else:
+            rej = str(raw or "").strip()
+        if not rej or rej == candidate:
+            continue
+        if rej == inner:
+            return f"candidate wraps previously rejected value {rej!r}"
+        rej_inner = extract_flag_inner(rej)
+        if rej_inner and rej_inner == inner:
+            return f"candidate wraps previously rejected flag {rej!r}"
+    return None
+
+
+def read_meminfo_available_mb(path: str | os.PathLike[str] = "/proc/meminfo") -> float | None:
+    """Read MemAvailable (MiB) from a Linux /proc/meminfo-like file.
+
+    Falls back to MemFree+Buffers+Cached if MemAvailable is absent. Returns
+    None when the file cannot be read/parsed (callers should fail open).
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    fields: dict[str, float] = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            kb = float(parts[0])
+        except (TypeError, ValueError):
+            continue
+        fields[key.strip()] = kb
+    avail_kb = fields.get("MemAvailable")
+    if avail_kb is None:
+        if not fields:
+            return None
+        avail_kb = (
+            fields.get("MemFree", 0.0)
+            + fields.get("Buffers", 0.0)
+            + fields.get("Cached", 0.0)
+            + fields.get("SReclaimable", 0.0)
+        )
+    return avail_kb / 1024.0
+
+
+def effective_max_attempts(cfg: dict[str, Any], st: dict[str, Any]) -> int:
+    """Per-challenge max attempts: metadata.max_attempts > status.max_attempts > config."""
+    meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+    raw = None
+    if meta.get("max_attempts") is not None:
+        raw = meta.get("max_attempts")
+    elif st.get("max_attempts") is not None:
+        raw = st.get("max_attempts")
+    if raw is None:
+        raw = (cfg.get("scheduling") or {}).get("max_attempts", 4)
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        try:
+            return max(1, int((cfg.get("scheduling") or {}).get("max_attempts", 4)))
+        except (TypeError, ValueError):
+            return 4
+
+
+def _meta_has(meta: dict[str, Any], key: str) -> bool:
+    return key in meta and meta.get(key) is not None
+
+
+def resolve_attempt_limits(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> dict[str, Any]:
+    """Resolve per-attempt budgets/timeouts with challenge metadata overrides.
+
+    Precedence: challenge metadata > config. timeout_sec=0 (or negative) means
+    auto: effective hard timeout = effective max_wall_sec + hard timeout grace.
+    Legacy positive timeout_sec values are honored as-is.
+    """
+    worker_cfg = cfg.get("worker") or {}
+    sched_cfg = cfg.get("scheduling") or {}
+    meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
+    try:
+        att = max(1, int(attempt if attempt is not None else (st.get("attempts") or 1)))
+    except (TypeError, ValueError):
+        att = 1
+
+    def _float(v: Any, default: float) -> float:
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return default
+
+    def _int(v: Any, default: int) -> int:
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return default
+
+    if _meta_has(meta, "budget_multiplier_per_attempt"):
+        multiplier_raw = meta.get("budget_multiplier_per_attempt")
+    elif "budget_multiplier_per_attempt" in worker_cfg:
+        multiplier_raw = worker_cfg.get("budget_multiplier_per_attempt")
+    else:
+        multiplier_raw = sched_cfg.get("budget_multiplier_per_attempt", 1.0)
+    multiplier = _float(multiplier_raw, 1.0)
+    if multiplier <= 0:
+        multiplier = 1.0
+
+    if _meta_has(meta, "max_wall_sec"):
+        max_wall_base = _float(meta.get("max_wall_sec"), 0.0)
+        wall_source = "metadata"
+    else:
+        max_wall_base = _float(worker_cfg.get("max_wall_sec") or 0.0, 0.0)
+        wall_source = "config"
+    max_wall = effective_budget(max_wall_base, multiplier, att)
+
+    if _meta_has(meta, "max_tokens_per_attempt"):
+        max_tokens_base = max(0, _int(meta.get("max_tokens_per_attempt"), 0))
+        tokens_source = "metadata"
+    else:
+        raw_tok = worker_cfg.get("max_tokens_per_attempt", 1000000)
+        max_tokens_base = max(0, _int(raw_tok if raw_tok is not None else 1000000, 1000000))
+        tokens_source = "config"
+    max_tokens = int(effective_budget(max_tokens_base, multiplier, att))
+
+    if _meta_has(meta, "timeout_sec"):
+        timeout_base = _float(meta.get("timeout_sec"), 0.0)
+        timeout_source = "metadata"
+    else:
+        timeout_base = _float(worker_cfg.get("timeout_sec", 1800), 1800.0)
+        timeout_source = "config"
+    if "hard_timeout_grace_sec" in worker_cfg:
+        grace = _float(worker_cfg.get("hard_timeout_grace_sec"), 45.0)
+    else:
+        grace = _float(worker_cfg.get("coordinator_grace_sec", 45.0), 45.0)
+    if grace < 0:
+        grace = 0.0
+    timeout_auto = timeout_base <= 0
+    if timeout_auto:
+        timeout = (max_wall + grace) if max_wall > 0 else 1800.0
+    else:
+        timeout = timeout_base
+    return {
+        "attempt": att,
+        "timeout_sec": timeout,
+        "timeout_base_sec": timeout_base,
+        "timeout_auto": timeout_auto,
+        "timeout_source": timeout_source,
+        "hard_timeout_grace_sec": grace,
+        "max_wall_sec": max_wall,
+        "max_wall_base_sec": max_wall_base,
+        "wall_source": wall_source,
+        "max_tokens_per_attempt": max_tokens,
+        "max_tokens_base": max_tokens_base,
+        "tokens_source": tokens_source,
+        "budget_multiplier_per_attempt": multiplier,
+    }
+
+
+def usage_total(usage: dict[str, Any] | None) -> int:
+    """Total tokens from a pi usage object (totalTokens incl. cacheRead)."""
+    if not isinstance(usage, dict):
+        return 0
+    total = usage.get("totalTokens")
+    if isinstance(total, (int, float)) and total > 0:
+        return int(total)
+    return (
+        int(usage.get("input") or 0)
+        + int(usage.get("output") or 0)
+        + int(usage.get("cacheRead") or 0)
+    )
+
+
 def normalize_flag_item(item: Any, st: dict[str, Any] | None = None, *, source_default: str = "worker") -> dict[str, Any]:
     if not isinstance(item, dict):
         item = {"flag": item}
@@ -609,6 +825,15 @@ def normalize_flag_item(item: Any, st: dict[str, Any] | None = None, *, source_d
             "source": source,
         }
     )
+    # Confidence/evidence/review fields (worker structured result contract).
+    conf = item.get("flag_confidence", item.get("confidence"))
+    if conf is not None and str(conf).strip():
+        conf_s = normalize_flag_confidence(conf)
+        out["flag_confidence"] = conf_s
+        out["confidence"] = conf_s
+    ev = item.get("evidence")
+    if ev is not None:
+        out["evidence"] = normalize_evidence(ev)
     # Keep optional platform confirmation metadata if present.
     if not verified:
         out.pop("platform_verified", None) if item.get("platform_verified") is not True else None
@@ -1151,10 +1376,14 @@ def classify_failure(
         return "waiting_target"
     if status == "partial":
         return "partial_incomplete"
+    if status == "needs_review":
+        return "needs_review"
 
     last_error = str(st.get("last_error") or "")
     low_err = last_error.lower()
     kr = str(kill_reason or "").lower()
+    if "host_crash" in kr or "host crash" in kr or "stale running worker" in kr or "stale running worker" in low_err or "host crash" in low_err:
+        return "host_crash"
     diag = result.get("sandbox_exit_diagnostics") or st.get("sandbox_exit_diagnostics") or {}
     sandbox = result.get("sandbox") if isinstance(result.get("sandbox"), dict) else {}
     structured = result.get("structured_result") if isinstance(result.get("structured_result"), dict) else {}

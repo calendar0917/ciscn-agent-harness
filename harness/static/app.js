@@ -31,13 +31,13 @@ const ICONS = {
   arrowRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
 };
 
-const STATUS_ORDER = ['todo', 'queued', 'running', 'solved', 'partial', 'stuck', 'waiting_target', 'abandoned'];
+const STATUS_ORDER = ['todo', 'queued', 'running', 'solved', 'partial', 'stuck', 'needs_review', 'waiting_target', 'abandoned'];
 const STATUS_LABELS = {
   todo: '待办', queued: '排队', running: '运行中', solved: '已解',
-  partial: '部分', stuck: '卡住', waiting_target: '等靶机', abandoned: '放弃',
+  partial: '部分', stuck: '卡住', needs_review: '待复核', waiting_target: '等靶机', abandoned: '放弃',
 };
 const STATUS_RANK = {
-  running: 0, waiting_target: 1, stuck: 2, queued: 3, partial: 4, todo: 5, solved: 6, abandoned: 7,
+  running: 0, waiting_target: 1, stuck: 2, needs_review: 3, queued: 4, partial: 5, todo: 6, solved: 7, abandoned: 8,
 };
 const KIND_LABELS = { target: '待申请靶机', flag: '待提交 Flag', decision: '需要决策', other: '待处理' };
 const EVENT_LABELS = {
@@ -942,6 +942,7 @@ function renderPendingCard(item, idx) {
       h('code', { class: 'flag-code', text: item.flag || '(空)', title: item.flag || '' }),
       h('button', { class: 'icon-btn', type: 'button', title: '复制 flag', onclick: () => copyText(item.flag || '') }, icon('copy'))
     ));
+    if (item.evidence) card.appendChild(h('div', { class: 'reason-meta', text: `证据：${item.evidence}` }));
     if (item.reason && String(item.reason).toLowerCase() !== 'ok') card.appendChild(h('div', { class: 'reason-meta', text: `说明：${item.reason}` }));
     card.appendChild(h('div', { class: 'pc-actions' },
       h('button', {
@@ -1110,7 +1111,7 @@ function notesAgeInfo(ch, now) {
   const thresholds = state.snapshot?.thresholds || {};
   const warn = Number(thresholds.notes_warn_sec || 300);
   const stale = Number(thresholds.notes_stale_sec || 900);
-  const active = ['todo', 'queued', 'running', 'stuck', 'waiting_target', 'partial'].includes(ch.status);
+  const active = ['todo', 'queued', 'running', 'stuck', 'needs_review', 'waiting_target', 'partial'].includes(ch.status);
   let cls = 'notes-age';
   if (active && age >= stale) cls += ' stale';
   else if (active && age >= warn) cls += ' warn';
@@ -1166,7 +1167,7 @@ function renderChallenges(data) {
     let reasonClass = 'reason-cell';
     if (reasonText) reasonClass += ' has-reason';
     if (c.status === 'stuck') reasonClass += ' tone-danger';
-    else if (c.status === 'waiting_target' || c.status === 'partial' || c.status === 'abandoned') reasonClass += ' tone-warn';
+    else if (c.status === 'needs_review' || c.status === 'waiting_target' || c.status === 'partial' || c.status === 'abandoned') reasonClass += ' tone-warn';
 
     const elapsedCell = h('td', { class: 'col-elapsed' });
     if (c.status === 'running' && c.started_epoch) {
@@ -2016,6 +2017,8 @@ function renderFlagItem(ch, f) {
   const meta = [];
   if (f.verified_at) meta.push(`验证于 ${f.verified_at}`);
   if (f.source) meta.push(`来源 ${f.source}`);
+  if (f.evidence) meta.push(`证据：${f.evidence}`);
+  if (f.needs_review) meta.push(`待人工复核：${f.review_reason || f.reason || '低置信/疑似包装'}`);
   if (platform && platform.ts) meta.push(`平台回执 ${platform.ts}`);
   if (platform && platform.reason) meta.push(`回执：${platform.reason}`);
   if (meta.length) item.appendChild(h('div', { class: 'flag-item-meta' }, meta.map((m) => h('span', { text: m }))));

@@ -43,6 +43,8 @@ from common import (
     load_prompt,
     log_event,
     match_subquestion_id,
+    normalize_evidence,
+    normalize_flag_confidence,
     normalize_flags,
     normalize_status,
     now_iso,
@@ -50,6 +52,7 @@ from common import (
     path_cfg,
     prepare_pi_agent_dir,
     read_status_path,
+    resolve_attempt_limits,
     sandbox_container_name,
     sandbox_env_vars,
     sandbox_image_for_category,
@@ -266,9 +269,13 @@ def build_minimal_prompt(
         "2. Append a short progress/finding bullet to notes.md.\n"
         "3. Edit status.json in place (keep valid JSON and all existing keys): "
         'set "status" to "solved" and write candidate flags in "flags" '
-        '(and mirror the first into "flag"). If truly stuck, set "status" to "stuck" and a short "last_error".\n'
+        '(and mirror the first into "flag"), including "flag_confidence" (high/medium/low) and "evidence" '
+        '(source file/command/derivation). Only add a flag{} wrapper if the statement/protocol explicitly '
+        'requires that format; otherwise report plaintext/passwords as low confidence for manual review. '
+        'If truly stuck, set "status" to "stuck" and a short "last_error".\n'
         "4. End your final reply with exactly one fenced JSON block:\n"
-        '```json\n{"status":"solved","flag":"<candidate>","summary":"one line","next_steps":""}\n```\n'
+        '```json\n{"status":"solved","flag":"<candidate>","flag_confidence":"high|medium|low",'
+        '"evidence":"source file/command/derivation","summary":"one line","next_steps":""}\n```\n'
     )
 
 
@@ -759,6 +766,22 @@ class StreamParser:
         self.settled_aborted: bool | None = None
         self.retry_errors: list[str] = []
         self.attempt_tokens = 0
+        self.usage_updates = 0
+
+    def _consider_usage(self, usage: Any) -> bool:
+        """Keep the latest/highest non-zero usage so zero events cannot erase partial usage."""
+        if not isinstance(usage, dict):
+            return False
+        total = _usage_total(usage)
+        if total <= 0:
+            return False
+        if not self.usage or total > self.attempt_tokens or total >= self.attempt_tokens:
+            if total > self.attempt_tokens or not self.usage:
+                self.usage = usage
+            self.attempt_tokens = max(self.attempt_tokens, total)
+            self.usage_updates += 1
+            return True
+        return False
 
     def feed_record(self, rec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         """Update parser state; return lightweight activity events to emit."""
@@ -767,6 +790,15 @@ class StreamParser:
             return events
         self.event_count += 1
         rtype = rec.get("type")
+        # pi reports usage on message_start/message_update/message_end/turn_end
+        # (usually under message.usage). Record non-zero usage throughout the
+        # stream so a hard timeout/kill still has the last partial usage.
+        usage_candidate = rec.get("usage")
+        if not isinstance(usage_candidate, dict):
+            msg_obj = rec.get("message")
+            if isinstance(msg_obj, dict):
+                usage_candidate = msg_obj.get("usage")
+        self._consider_usage(usage_candidate)
         if rtype == "message_end":
             msg = rec.get("message") or {}
             if msg.get("role") == "assistant":
@@ -782,22 +814,24 @@ class StreamParser:
                 self.stop_reason = msg.get("stopReason") or msg.get("stop_reason") or self.stop_reason
                 if msg.get("errorMessage"):
                     self.error_message = str(msg.get("errorMessage"))
-                if msg.get("usage"):
-                    self.usage = msg.get("usage") or self.usage
-                    self.attempt_tokens = max(self.attempt_tokens, _usage_total(self.usage))
-                    events.append(
-                        (
-                            "worker",
-                            {
-                                "summary": f"assistant turn stop={self.stop_reason} tokens_total={self.attempt_tokens}",
-                                "tokens": _compact_usage(self.usage),
-                            },
+                if msg.get("usage") is not None:
+                    self._consider_usage(msg.get("usage"))
+                    if self.attempt_tokens > 0:
+                        events.append(
+                            (
+                                "worker",
+                                {
+                                    "summary": f"assistant turn stop={self.stop_reason} tokens_total={self.attempt_tokens}",
+                                    "tokens": _compact_usage(self.usage),
+                                },
+                            )
                         )
-                    )
         elif rtype == "message_update":
-            if rec.get("usage"):
-                self.usage = rec.get("usage") or self.usage
-                self.attempt_tokens = max(self.attempt_tokens, _usage_total(self.usage))
+            if rec.get("usage") is not None:
+                self._consider_usage(rec.get("usage"))
+            msg_obj = rec.get("message")
+            if isinstance(msg_obj, dict) and msg_obj.get("usage") is not None:
+                self._consider_usage(msg_obj.get("usage"))
         elif rtype == "tool_execution_start":
             name = str(rec.get("toolName") or "?")
             self.tool_counts[name] = self.tool_counts.get(name, 0) + 1
@@ -848,6 +882,7 @@ class StreamParser:
             "event_count": self.event_count,
             "settled_aborted": self.settled_aborted,
             "retry_errors": self.retry_errors,
+            "attempt_tokens": self.attempt_tokens,
         }
 
 
@@ -964,14 +999,26 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     notes_sig = _file_signature(notes_path)
 
     def mark_running(s: dict[str, Any]) -> None:
+        now_run = now_iso()
         s["status"] = "running"
         s["worker_pid"] = os.getpid()
-        if not s.get("started_at"):
-            s["started_at"] = now_iso()
+        s["started_at"] = now_run
+        s["finished_at"] = None
+        s.pop("last_error", None)
+        s["failure_type"] = None
+        s["last_failure_type"] = None
+        s["last_summary"] = None
+        s["last_next_steps"] = None
+        s["last_usage"] = None
+        s["last_duration_sec"] = None
+        s["last_stop_reason"] = None
+        s["last_result_file"] = None
+        s["last_attempt_result_file"] = None
+        s["last_exp_snapshot"] = None
         s["prompt_file"] = str(prompt_path)
         s["prompt_profile"] = profile
-        s["notes_updated_at"] = now_iso()
-        s["last_activity_at"] = s.get("last_activity_at") or now_iso()
+        s["notes_updated_at"] = now_run
+        s["last_activity_at"] = now_run
 
     update_status(cfg, cid, mark_running)
     append_activity(
@@ -995,23 +1042,16 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     attempt_num = max(1, int(st.get("attempts") or 1))
     thinking = select_thinking(cfg, st, attempt=attempt_num)
     model = select_model(cfg, st, attempt=attempt_num)
-    timeout = int(worker_cfg.get("timeout_sec", 1800))
-    sched_cfg = cfg.get("scheduling") or {}
-    budget_multiplier = worker_cfg.get(
-        "budget_multiplier_per_attempt",
-        sched_cfg.get("budget_multiplier_per_attempt", 1.0),
-    )
-    try:
-        budget_multiplier = float(budget_multiplier or 1.0)
-    except (TypeError, ValueError):
-        budget_multiplier = 1.0
-    if budget_multiplier <= 0:
-        budget_multiplier = 1.0
-    max_wall_base = float(worker_cfg.get("max_wall_sec") or 0)
-    # 0/None disables token budget; default is a 1M-token runaway guardrail.
-    max_tokens_base = int(worker_cfg.get("max_tokens_per_attempt", 1000000) or 0)
-    max_wall = effective_budget(max_wall_base, budget_multiplier, attempt_num)
-    max_tokens = int(effective_budget(max_tokens_base, budget_multiplier, attempt_num))
+    limits = resolve_attempt_limits(cfg, st, attempt_num)
+    timeout = float(limits["timeout_sec"])
+    max_wall = float(limits["max_wall_sec"])
+    max_wall_base = float(limits["max_wall_base_sec"])
+    max_tokens = int(limits["max_tokens_per_attempt"])
+    max_tokens_base = int(limits["max_tokens_base"])
+    budget_multiplier = float(limits["budget_multiplier_per_attempt"])
+    timeout_base = float(limits["timeout_base_sec"])
+    timeout_auto = bool(limits["timeout_auto"])
+    hard_timeout_grace = float(limits["hard_timeout_grace_sec"])
     start_timeout = float(sb_cfg.get("start_timeout_sec", 30))
     stop_timeout = float(sb_cfg.get("stop_timeout_sec", 10))
 
@@ -1248,7 +1288,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         if rc is not None:
                             returncode_local = rc
                             break
-                        if elapsed > timeout:
+                        if timeout > 0 and elapsed > timeout:
                             timed_out_local = True
                             append_activity(cfg, cid, "worker", f"hard timeout after {int(elapsed)}s")
                             stop_pi()
@@ -1585,7 +1625,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "base_max_tokens": max_tokens_base,
             "base_max_wall_sec": max_wall_base,
             "budget_multiplier_per_attempt": budget_multiplier,
+            "timeout_sec": timeout,
+            "base_timeout_sec": timeout_base,
+            "timeout_auto": timeout_auto,
+            "hard_timeout_grace_sec": hard_timeout_grace,
         },
+        "usage_partial": bool(parser.attempt_tokens > 0 and (timed_out or budget_reason or killed_by_worker)),
         "waiting_target_interrupted": waiting_target_interrupted,
         "returncode": returncode,
         "killed_by_worker": killed_by_worker,
@@ -1686,18 +1731,49 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     entry["name"] = sq.get("name") or sid
             flags.append(entry)
 
+        top_confidence = normalize_flag_confidence(
+            structured.get("flag_confidence", structured.get("confidence"))
+            if isinstance(structured, dict)
+            else None
+        )
+        top_evidence = (
+            normalize_evidence(structured.get("evidence"))
+            if isinstance(structured, dict)
+            else ""
+        )
         if isinstance(structured, dict):
             items = structured.get("flags")
             if isinstance(items, list):
                 for item in items:
                     if isinstance(item, dict):
-                        add_candidate(item.get("id", item.get("sub_id")), item.get("flag"))
+                        conf = normalize_flag_confidence(
+                            item.get("flag_confidence", item.get("confidence")), default=top_confidence
+                        )
+                        ev = normalize_evidence(item.get("evidence")) or top_evidence
+                        add_candidate(
+                            item.get("id", item.get("sub_id")),
+                            item.get("flag"),
+                            {"flag_confidence": conf, "confidence": conf, "evidence": ev},
+                        )
                     elif isinstance(item, str):
-                        add_candidate(None, item)
+                        add_candidate(
+                            None,
+                            item,
+                            {
+                                "flag_confidence": top_confidence,
+                                "confidence": top_confidence,
+                                "evidence": top_evidence,
+                            },
+                        )
             if structured.get("flag") or structured.get("candidate_flag"):
                 add_candidate(
                     structured.get("id", structured.get("sub_id")),
                     structured.get("flag") or structured.get("candidate_flag"),
+                    {
+                        "flag_confidence": top_confidence,
+                        "confidence": top_confidence,
+                        "evidence": top_evidence,
+                    },
                 )
         s["flags"] = flags
         sync_legacy_from_flags(s)
@@ -1739,7 +1815,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             s["last_error"] = budget_reason
         elif timed_out:
             s["status"] = "stuck"
-            s["last_error"] = f"pi timeout after {timeout}s"
+            s["last_error"] = f"pi timeout after {timeout:g}s"
         elif current in ("solved", "solved_candidate") and has_candidate:
             s["status"] = "solved"
             s.pop("last_error", None)
@@ -1771,7 +1847,23 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         else:
             s["status"] = "stuck"
             s["last_error"] = "worker ended without solved status"
-        if s.get("status") in ("solved", "partial", "stuck", "waiting_target"):
+        if s.get("status") == "solved":
+            low_only = any(
+                str(it.get("flag_confidence") or it.get("confidence") or "").lower() == "low"
+                for it in normalize_flags(s)
+                if str(it.get("flag") or "").strip()
+            ) and not any(
+                str(it.get("flag_confidence") or it.get("confidence") or "").lower() in ("high", "medium")
+                for it in normalize_flags(s)
+                if str(it.get("flag") or "").strip()
+            )
+            if low_only:
+                s["status"] = "needs_review"
+                s["last_error"] = (
+                    "flag candidate needs manual review (low confidence); "
+                    "confirm with ops.py flag-result --ok/--fail"
+                )
+        if s.get("status") in ("solved", "partial", "stuck", "waiting_target", "needs_review"):
             s["finished_at"] = now_iso()
         s.pop("sandbox_agent_dir", None)
         failure_type = classify_failure(
@@ -1794,7 +1886,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     break
         exit_reason = (
             budget_reason
-            or (f"pi timeout after {timeout}s" if timed_out else None)
+            or (f"pi timeout after {timeout:g}s" if timed_out else None)
             or (sandbox_infra_reason if sandbox_infra_reason else None)
             or result.get("error_message")
             or f"exit_code={returncode} stop={parsed.get('stop_reason')}"
@@ -1811,6 +1903,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "summary": s.get("last_summary"),
                 "next_steps": s.get("last_next_steps"),
                 "flag_candidate": flag_candidate,
+                "flag_confidence": (
+                    (next((it.get("flag_confidence") or it.get("confidence") for it in flags_now if it.get("flag")), None))
+                ),
+                "evidence": (
+                    (next((it.get("evidence") for it in flags_now if it.get("flag")), None))
+                ),
                 "rejected_flags": extract_rejected_flags(s),
                 "tokens": attempt_tokens or _usage_total(parsed.get("usage")),
                 "tokens_total": int(s.get("tokens_total") or 0),
