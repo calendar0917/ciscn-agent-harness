@@ -300,6 +300,27 @@ class MonitorTests(ControlPlaneBase):
         )
         return ids
 
+    def test_documented_json_flag_before_and_after_subcommand(self) -> None:
+        # README/SKILL document `monitor.py --json watch ...` and `ctl.py --json doctor/status`.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = monitor.main(["--json", "watch", "--once", "--config", str(self.config_path)])
+        self.assertEqual(code, 0)
+        digest = json.loads(buf.getvalue())
+        self.assertIn("board", digest)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = ctl.main(["--config", str(self.config_path), "--json", "status"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload.get("ok"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = ctl.main(["--json", "policy", "get", "--config", str(self.config_path)])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload.get("ok"))
+
     def test_monitor_digest_alerts_and_cursor(self) -> None:
         ids = self._prepare_alert_world()
         code, digest, raw = self.run_monitor_json("watch", "--json", "--once")

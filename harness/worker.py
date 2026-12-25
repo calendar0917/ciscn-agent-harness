@@ -2242,7 +2242,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 from datetime import datetime, timezone
 
                 wrap_state["deadline_iso"] = (
-                    datetime.fromtimestamp(now_m + wrapup_grace_sec, timezone.utc)
+                    datetime.fromtimestamp(time.time() + wrapup_grace_sec, timezone.utc)
                     .astimezone()
                     .isoformat(timespec="seconds")
                 )

@@ -1382,6 +1382,36 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+_CTL_VALUE_OPTIONS = {
+    "--config", "--challenge", "--text", "--thinking", "--model",
+    "--max-attempts", "--max-wall-sec", "--max-tokens", "--priority", "--wave",
+    "--reason", "--sub", "--flag", "--host", "--port", "--question",
+    "--question-file", "--notes-tail", "--term", "--inbox", "--category",
+    "--name", "--title", "--description", "--description-file", "--difficulty",
+    "--dist", "--tags", "--flag-regex", "--flag-prefix", "--meta", "--meta-file",
+    "--interaction", "--subquestions", "--python-env", "--older-than-hours",
+    "--unset", "--angle", "--max-workers", "--max-parallel-attempts",
+    "--default-thinking", "--min-free-mem-mb", "--count", "--request",
+}
+
+
+def _strip_json_flag(argv: list[str]) -> list[str]:
+    """Drop the documented `--json` flag (ctl stdout is always JSON)."""
+    cleaned: list[str] = []
+    expect_value = False
+    for tok in argv:
+        if expect_value:
+            cleaned.append(tok)
+            expect_value = False
+            continue
+        if tok == "--json":
+            continue
+        cleaned.append(tok)
+        if tok in _CTL_VALUE_OPTIONS:
+            expect_value = True
+    return cleaned
+
+
 def _extract_config(argv: list[str]) -> tuple[list[str], str | None]:
     cleaned: list[str] = []
     cfg_path: str | None = None
@@ -1438,7 +1468,7 @@ def _args_to_audit(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    raw = list(sys.argv[1:] if argv is None else argv)
+    raw = _strip_json_flag(list(sys.argv[1:] if argv is None else argv))
     cleaned, top_config = _extract_config(raw)
     cfg = load_config(top_config)
     ensure_runtime_dirs(cfg)

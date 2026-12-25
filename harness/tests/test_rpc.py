@@ -710,6 +710,9 @@ class RpcWorkerTests(RpcTestBase):
         self.assertTrue(result["wrapup"]["triggered"])
         self.assertTrue(result["wrapup"]["timed_out"])
         self.assertFalse(result["wrapup"]["completed"])
+        # deadline must be a wall-clock ISO timestamp, not derived from time.monotonic().
+        self.assertFalse(str(result["wrapup"]["deadline"]).startswith("1970"))
+        self.assertTrue(str(result["wrapup"]["deadline"]).startswith("20"))
         self.assertTrue(result["killed_by_worker"])
         self.assertTrue(result["usage_partial"])
         self.assertEqual(result["usage"]["totalTokens"], 100)

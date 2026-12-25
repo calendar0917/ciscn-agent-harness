@@ -1496,6 +1496,9 @@ def _extract_config(argv: list[str]) -> tuple[list[str], str | None]:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="CTF harness read-only monitor / alert digest")
     ap.add_argument("--config", default=None, help="config.toml path")
+    # Accept `monitor.py --json watch ...` as documented in SKILL.md/README.md
+    # (in addition to the subcommand form `monitor.py watch --json ...`).
+    ap.add_argument("--json", action="store_true", dest="top_json", help="emit structured JSON digest")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("watch", help="watch for state changes and emit a digest")
     p.add_argument("--json", action="store_true", help="emit structured JSON digest")
@@ -1511,12 +1514,15 @@ def main(argv: list[str] | None = None) -> int:
     cleaned, top_config = _extract_config(raw)
     ap = build_parser()
     args = ap.parse_args(cleaned)
+    top_json = bool(getattr(args, "top_json", False))
     if not getattr(args, "cmd", None):
         args.cmd = "watch"
-        args.json = False
+        args.json = top_json
         args.once = False
         args.timeout = None
         args.follow = False
+    elif top_json:
+        args.json = True
     cfg = load_config(top_config or getattr(args, "config", None))
     th = _thresholds(cfg)
     cpath = cursor_path(cfg)
