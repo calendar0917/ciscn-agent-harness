@@ -951,8 +951,14 @@ def append_human_note(cfg: dict[str, Any], cid: str, text: str, *, marker: str =
     return line
 
 
-def inspect_activity(cdir: Path) -> dict[str, Any]:
-    """Return the latest activity timestamp and whether a tool is still in flight."""
+def inspect_activity(cdir: Path, since: float | None = None) -> dict[str, Any]:
+    """Return the latest activity timestamp and whether a tool is still in flight.
+
+    If `since` (epoch seconds) is given, records older than that are ignored.
+    This scopes in-flight tool tracking to the current worker attempt so an
+    open tool call left in activity.jsonl by a killed previous attempt does not
+    immediately stall/kill its retry.
+    """
     path = cdir / "activity.jsonl"
     last_ts: float | None = None
     open_tools: dict[str, float | None] = {}
@@ -970,6 +976,8 @@ def inspect_activity(cdir: Path) -> dict[str, Any]:
                     if not isinstance(rec, dict):
                         continue
                     ts = parse_iso(rec.get("ts"))
+                    if since is not None and ts is not None and ts < since:
+                        continue
                     if ts is not None:
                         last_ts = ts if last_ts is None else max(last_ts, ts)
                     phase = rec.get("phase")

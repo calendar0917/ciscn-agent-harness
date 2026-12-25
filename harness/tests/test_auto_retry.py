@@ -36,6 +36,7 @@ from common import (  # noqa: E402
     cleanup_agent_dir_path,
     effective_budget,
     extract_rejected_flags,
+    inspect_activity,
     load_config,
     now_iso,
     read_jsonl,
@@ -622,6 +623,72 @@ keywords = ["flag", "ctf"]
         self.assertIn("## Attempt history", prompt)
         self.assertEqual(worker.select_thinking(cfg, {"attempts": 1}), "high")
         self.assertEqual(worker.select_thinking(cfg, {"attempts": 2}), "max")
+
+    def test_legacy_stuck_attempt_quota_not_undercounted_by_missing_history(self) -> None:
+        self.write_config(
+            scheduling_overrides={
+                "auto_retry": True,
+                "max_attempts": 4,
+                "retry_backoff_sec": 0,
+            },
+            consult_overrides={"auto_on_exhausted": False},
+        )
+        cid, cdir, _ = self.make_challenge(name="legacyquota", interaction="static")
+        legacy_status = {
+            "id": cid,
+            "category": "crypto",
+            "name": "legacyquota",
+            "title": "legacyquota",
+            "description": "old",
+            "difficulty": "easy",
+            "wave": 1,
+            "status": "stuck",
+            "attempts": 1,
+            "last_error": "old failure",
+            "metadata": {"interaction": "static"},
+        }
+        atomic_write_json(cdir / "status.json", legacy_status)
+        self.write_fake_control(
+            cdir,
+            final={"status": "stuck", "summary": "still stuck", "next_steps": "none"},
+        )
+        coord = Coordinator(load_config(self.config_path))
+        coord.run_once()
+        st = read_status_path(cdir / "status.json")
+        assert st is not None
+        self.assertEqual(st["status"], "stuck")
+        self.assertEqual(st["attempts"], 4)
+        self.assertTrue(st["auto_retry_exhausted"])
+        self.assertEqual(st.get("last_retry_blocked_reason"), "max_attempts")
+        slug = cid.replace("/", "__")
+        self.assertFalse((self.state / "results" / f"{slug}.attempt5.json").exists())
+
+    def test_coordinator_resolves_relative_config_path_for_workers(self) -> None:
+        rel = os.path.relpath(self.config_path, Path.cwd())
+        self.assertFalse(Path(rel).is_absolute())
+        coord = Coordinator(load_config(self.config_path), config_path=rel)
+        self.assertTrue(Path(coord.config_path).is_absolute())
+        self.assertEqual(Path(coord.config_path).resolve(), Path(self.config_path).resolve())
+        self.assertTrue(Path(coord.config_path).exists())
+
+    def test_inspect_activity_since_ignores_prior_attempt_open_tool(self) -> None:
+        cid, cdir, _ = self.make_challenge(name="staleactivity", interaction="static")
+        old_ts = _old_iso(1200)
+        now_iso_s = now_iso()
+        with (cdir / "activity.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": old_ts, "kind": "tool", "phase": "start", "tool": "bash", "tool_call_id": "old1"}) + "\n")
+            f.write(json.dumps({"ts": now_iso_s, "kind": "worker", "summary": "worker started attempt=2"}) + "\n")
+        cutoff = time.time() - 60
+        info = inspect_activity(cdir, since=cutoff)
+        self.assertFalse(info["in_flight"])
+        self.assertIsNone(info["oldest_inflight_age"])
+        self.assertGreater(info["last_ts"], cutoff)
+        # An open tool started in the current attempt is still detected.
+        with (cdir / "activity.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_iso(), "kind": "tool", "phase": "start", "tool": "bash", "tool_call_id": "new1"}) + "\n")
+        info2 = inspect_activity(cdir, since=cutoff)
+        self.assertTrue(info2["in_flight"])
+        self.assertEqual(info2["open_tools"], 1)
 
     def test_consult_auto_pending_when_model_unconfigured(self) -> None:
         self.write_config(

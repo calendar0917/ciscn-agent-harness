@@ -132,7 +132,14 @@ class AdoptedProc:
 class Coordinator:
     def __init__(self, cfg: dict[str, Any], *, config_path: str | None = None):
         self.cfg = cfg
-        self.config_path = config_path or cfg.get("_config_path")
+        # Always hand workers/consult an absolute config path: workers are
+        # spawned with cwd=harness/, so a relative path passed on the CLI
+        # (e.g. --config benchmark/.../config.toml) would otherwise resolve
+        # relative to harness/ and fail to load in the worker process.
+        if config_path:
+            self.config_path = str(Path(config_path).resolve())
+        else:
+            self.config_path = cfg.get("_config_path")
         ensure_runtime_dirs(cfg)
         self.state_dir = path_cfg(cfg, "state_dir")
         self.db_path = self.state_dir / "harness.db"
@@ -180,21 +187,32 @@ class Coordinator:
             if str(e.get("status") or "") != "running"
             and not (not e.get("finished_at") and not e.get("failure_type"))
         ]
-        if entries:
-            return sum(1 for e in entries if str(e.get("failure_type") or "") != "sandbox_infra")
-        return max(0, int(st.get("attempts") or 0) - int(st.get("infra_failures") or 0))
+        # Legacy statuses (pre-attempt_history) can have attempts=N without
+        # matching history entries. Never undercount the quota from an
+        # incomplete history; attempts/infra_failures is the floor.
+        try:
+            infra = max(0, int(st.get("infra_failures") or 0))
+        except (TypeError, ValueError):
+            infra = 0
+        from_attempts = max(0, int(st.get("attempts") or 0) - infra)
+        from_history = sum(
+            1 for e in entries if str(e.get("failure_type") or "") != "sandbox_infra"
+        )
+        return max(from_history, from_attempts)
 
     def _infra_failure_count(self, st: dict[str, Any]) -> int:
         entries = [
             e for e in self._history_entries(st)
             if str(e.get("status") or "") != "running"
         ]
-        if entries:
-            return sum(1 for e in entries if str(e.get("failure_type") or "") == "sandbox_infra")
         try:
-            return int(st.get("infra_failures") or 0)
+            counted = max(0, int(st.get("infra_failures") or 0))
         except (TypeError, ValueError):
-            return 0
+            counted = 0
+        from_history = sum(
+            1 for e in entries if str(e.get("failure_type") or "") == "sandbox_infra"
+        )
+        return max(from_history, counted)
 
     def _last_attempt_failure_type(self, st: dict[str, Any]) -> str | None:
         entries = [
@@ -1749,7 +1767,16 @@ class Coordinator:
         except (TypeError, ValueError):
             inflight_max = 300.0
         cdir = challenge_dir(self.cfg, cid)
-        info = inspect_activity(cdir)
+        raw_started = child.get("started_epoch") or parse_iso(st.get("started_at")) or now
+        try:
+            # Activity timestamps are second-resolution ISO strings; truncate the
+            # wall-clock cutoff so same-second tool starts are not skipped.
+            started_epoch = float(int(float(raw_started)))
+        except (TypeError, ValueError):
+            started_epoch = float(now)
+        # Only records from the current attempt count: previous attempts' open
+        # tool starts may remain in activity.jsonl after a stall/kill/timeout.
+        info = inspect_activity(cdir, since=started_epoch)
         if info.get("in_flight"):
             starts = info.get("open_tool_starts") or []
             oldest_age = max(0.0, now - min(starts)) if starts else info.get("oldest_inflight_age")
@@ -1760,7 +1787,6 @@ class Coordinator:
                 )
             # Under the per-tool limit an active tool call counts as activity.
             return None
-        started_epoch = parse_iso(st.get("started_at")) or child.get("started_epoch") or now
         activity_epoch = max(float(info.get("last_ts") or 0), float(started_epoch))
         notes_epoch = float(parse_iso(st.get("notes_updated_at")) or 0)
         try:
