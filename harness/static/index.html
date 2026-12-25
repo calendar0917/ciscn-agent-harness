@@ -153,6 +153,29 @@
     </section>
 
     <aside class="side-col">
+      <section id="chat-section" class="panel chat-panel">
+        <div class="panel-head">
+          <div class="panel-title-row">
+            <span class="section-icon" id="chat-icon"></span>
+            <h2>总管</h2>
+            <span id="chat-status" class="badge chat-status">检查中…</span>
+          </div>
+          <div class="panel-sub">supervisor · 判断 / 人机交互（不在关键路径）</div>
+        </div>
+        <div id="chat-notice" class="chat-notice hidden"></div>
+        <div id="chat-needs-human" class="chat-needs-human hidden"></div>
+        <div id="chat-messages" class="chat-messages"></div>
+        <div id="chat-quick" class="chat-quick">
+          <button class="btn btn-ghost btn-sm chat-quick-btn" type="button" data-text="请给我当前全局看板总结和需要人工处理的事项。">看板总结</button>
+          <button class="btn btn-ghost btn-sm chat-quick-btn" type="button" data-text="现在有哪些异常、卡住的题或需要关注的题？">异常/卡点</button>
+          <button class="btn btn-ghost btn-sm chat-quick-btn" type="button" data-text="现在有哪些需要人工处理的事项？">需要人工</button>
+        </div>
+        <form id="chat-form" class="chat-form">
+          <textarea id="chat-input" rows="1" maxlength="4000" placeholder="给总管发消息（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button id="chat-send" class="btn btn-primary btn-sm" type="submit">发送</button>
+        </form>
+      </section>
+
       <section class="panel events-panel">
         <div class="panel-head">
           <div class="panel-title-row">

@@ -52,6 +52,18 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
    ├── target-grant / target-release / flag-result
    ├── stop / requeue / note / abandon / set / pending
    └── writes state/submissions.jsonl and updates status.json under file locks
+
+ dashboard.py (local web console + SSE, separate process, read-only + ops.py actions)
+   ├── /api/snapshot, /api/stream, /api/pending, /api/challenge/...
+   ├── /api/chat, /api/chat/send  ──► state/supervisor/chat.jsonl + inbox.jsonl
+   └── renders chat panel, pending queue, challenge list/drawer, events feed
+
+ supervisor.py (总管: advisory judgement + human interaction, NOT on critical path)
+   ├── persistent `pi --mode rpc` session (session-dir/session-id resume)
+   ├── wakes on events.jsonl + supervision/inbox.jsonl + periodic patrol
+   ├── tools: read,bash,grep,find,ls; cwd=repo root
+   ├── allowed mutations only via ops.py (requeue/note/set/abandon/stop/pending)
+   └── writes state/supervisor/{chat,decisions,inbox,status,cursor}.jsonl/json
 ```
 
 `state/` layout (runtime):
@@ -63,6 +75,14 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
 - `logs/<cat>__<name>.events.jsonl` / `.stderr.log` / `.worker.log`
 - `results/<cat>__<name>.json` — parsed pi result (usage, stop reason, tool counts, structured output)
 - `consult/requests/*.json|*.prompt.txt`, `consult/pending.jsonl`, `consult/responses/`
+- `supervisor/inbox.jsonl` — human messages queued for the supervisor (cleared on consume)
+- `supervisor/chat.jsonl` — `{ts, role: human|supervisor|system, text, kind}` transcript
+- `supervisor/decisions.jsonl` — audit log of each wake/judgement/action (incl. tool calls)
+- `supervisor/status.json` — heartbeat/RPC/session status for the dashboard
+- `supervisor/cursor.json` — `events.jsonl` byte cursor (no duplicate wakes)
+- `supervisor/pi-sessions/` — persisted pi RPC session (resumed across restarts)
+- `supervisor/system_prompt.md` — rendered `prompts/supervisor.md` with concrete paths
+- `supervisor/pi-stderr.log` — pi RPC diagnostics (never parsed as protocol)
 
 ## Modules and files
 
@@ -74,6 +94,9 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
 | `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI. |
 | `worker.py` | Builds interaction-trimmed prompt, runs one `pi` process while streaming JSONL events into `activity.jsonl`, enforces soft budgets/notes tracking, parses structured single/multi flag results, updates `status.json`. |
 | `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop`, `requeue`, `note`, `abandon`, `set`, `pending`). JSON-friendly stdout. |
+| `supervisor.py` | Long-lived supervisor (总管) over a persistent pi RPC session: event/inbox/patrol wakes, merged summaries, RPC timeout/crash restart with session resume, chat/decisions/status files. Not started by coordinator. |
+| `dashboard.py` + `static/` | Zero-dependency web console + SSE, pending queue, challenge drawer, events, and supervisor chat panel (`/api/chat`, `/api/chat/send`). |
+| `prompts/supervisor.md` | Supervisor system prompt: capability boundaries, allowed ops.py commands, forbidden actions, Chinese output format. |
 | `consult.py` | Sanitizer + request builder for the anonymized consultant channel; `ask` requires `[consult].model`. |
 | `prompts/base.md` + category playbooks | Rules/checklists. Live-target sections are marked `<!-- live:start -->...<!-- live:end -->` and stripped for `static`/`local`. |
 | `tests/` + `run_tests.sh` | Offline unit/integration tests using a fake `pi` executable (no tokens). |
@@ -259,12 +282,17 @@ python3 ops.py abandon --challenge cat/name
 python3 ops.py set --challenge cat/name --wave 2 --difficulty medium --priority 10
 python3 ops.py pending            # JSON list of manual-attention items
 
-# 7. Consult channel
+# 7. Dashboard + supervisor (optional; run as separate processes)
+python3 dashboard.py --port 8765 --host 0.0.0.0
+python3 supervisor.py              # long-lived pi RPC session, wakes on events/inbox/patrol
+python3 supervisor.py --once       # one immediate patrol cycle then exit (smoke)
+
+# 8. Consult channel
 python3 consult.py sanitize --text '...' --challenge cat/name --stats
 python3 consult.py request --challenge cat/name --question "neutral technical question"
 python3 consult.py pending
 
-# 8. Tests (offline, fake pi; no tokens)
+# 9. Tests (offline, fake pi; no tokens)
 ./run_tests.sh
 # Optional real end-to-end smoke test (one short pi call; resets state/)
 python3 smoke_test.py
@@ -283,6 +311,73 @@ python3 smoke_test.py
   platform record for `(challenge, sub, flag)`.
 - All status writes use `common.update_status` (file lock + atomic replace), so
   they are safe alongside coordinator/worker.
+
+## Supervisor (总管) — optional long-lived advisory agent
+
+`supervisor.py` is a separate process (coordinator never spawns or depends on
+it; `[supervisor].enabled = true` only means it may run when started
+explicitly). If it is down or slow, coordinator/workers continue normally.
+
+### State machine / wake rules
+
+1. **Start**: acquire an instance file lock (`state/supervisor/supervisor.lock`),
+   render `prompts/supervisor.md` with concrete paths, baseline the
+   `events.jsonl` byte cursor (first ever start skips historical events), launch
+   `pi --mode rpc` with `--session-dir state/supervisor/pi-sessions --session-id
+   ciscn-supervisor` and `--tools read,bash,grep,find,ls` (cwd = repo root).
+   Handshake: send `get_state`; stale nested `PI_*` env is stripped.
+2. **Scan**: read new `events.jsonl` records since cursor and filter to meaningful
+   events (`DEFAULT_WAKE_EVENTS`, customizable via `wake_events`/`ignore_events`:
+   new/finished/stuck/stopped workers, waiting_target/target events, flag
+   verified/rejected/submission, budget/timeout, human notes, consult, etc.).
+   Consume `inbox.jsonl` under the same `.jsonl.lock` used by `append_jsonl`
+   (read + truncate in one lock; dashboard human messages are de-duplicated in
+   chat).
+3. **Merge & wake**: if inbox messages, new events, or patrol timer fires, build
+   one merged Chinese message. `max_events_per_wake` caps expanded event lines
+   (rest reported as a count). Patrol adds a compact snapshot from
+   `coordinator.py board --json` (wave/counts/slots/stuck/running/partial/
+   waiting_target summaries), `ops.py pending`, and recent events tail.
+   One RPC prompt is in flight at a time (`_prompt_lock` rejects overlap).
+4. **Turn handling**: send `prompt`, collect `message_update`/`message_end`
+   assistant text plus `tool_execution_start` commands for audit, wait for
+   `agent_settled`. On timeout send `abort`; if needed kill the RPC process
+   group and restart with backoff while reusing the same session id/dir. On
+   process crash/nonzero exit, restart automatically (same session) and retry
+   the failed wake once (`max_wake_retries`).
+5. **Record**: append supervisor reply to `chat.jsonl` and an audit record
+   (trigger, reply, tool calls/actions, counts, duration) to `decisions.jsonl`;
+   update `status.json` heartbeat. Cursor is persisted after processing so the
+   same event is not handled twice.
+6. **Shutdown**: SIGINT/SIGTERM closes stdin, waits/terminates the RPC child,
+   writes `running=false`, and releases the instance lock.
+
+### Capability boundaries (also in `prompts/supervisor.md`)
+
+- Allowed: `ops.py requeue/note/set/abandon/stop/pending`, `target-grant` only
+  when a human explicitly supplies host/port (never invent addresses), and
+  read-only `coordinator.py board --json`, `intake.py --list`, `read/grep/find/ls`
+  on notes/activity/log summaries.
+- Forbidden: editing `status.json` directly, self-verifying/submitting flags,
+  spawning extra pi instances, deleting files, modifying harness code, and
+  sending full challenge/flag/target details outside (consult sanitization
+  rules still apply).
+
+### Competition-day launch (3 processes / tmux example)
+
+```bash
+# From repo root; supervisor is optional and can be started/restarted anytime.
+tmux new-session -d -s ciscn -c /home/calendar/code/ciscn \
+  'python3 harness/coordinator.py run'
+tmux split-window -h -t ciscn -c /home/calendar/code/ciscn \
+  'python3 harness/dashboard.py --port 8765 --host 0.0.0.0'
+tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn \
+  'python3 harness/supervisor.py'
+tmux attach -t ciscn
+
+# One-shot immediate patrol smoke (uses one real pi turn):
+python3 harness/supervisor.py --once
+```
 
 ## Ticket/submission JSONL formats
 
@@ -306,6 +401,13 @@ python3 smoke_test.py
 - `[flag]` regex/prefix (per-challenge override in `metadata.flag_regex`/`flag_prefix`)
 - `[intake]` default wave by difficulty
 - `[consult]` provider/model/thinking/timeout/keywords
+- `[supervisor]` enabled (explicit start only), provider/model/thinking
+  (empty inherits `[pi]`), patrol_interval_sec (default 300),
+  max_events_per_wake, max_wake_retries, poll/heartbeat/timeout/abort_grace,
+  restart backoff, session_id/session_dir, inbox/chat/decisions paths,
+  wake_events/ignore_events filters
+- `[dashboard]` optional chat_limit/chat_max_len/chat_unanswered_sec/
+  supervisor_stale_sec, plus notes/pending/events thresholds
 - `[proxy]` optional HTTP(S) proxy override
 
 ## Pi non-interactive invocation — verified findings (pi 1.10.0)
@@ -356,6 +458,13 @@ Key conclusions:
 - Notes compaction is deterministic/extractive; no LLM-generated summary yet.
 - `smoke_test.py` wipes gitignored `state/` and `challenges/test/smoke` for a
   clean run (never run it against live competition state).
+- Supervisor depends on the model honoring prompt boundaries; tool allowlist
+  (`read,bash,grep,find,ls`) removes edit/write but bash can still run arbitrary
+  commands. Do not grant it credentials it should not use. Only one supervisor
+  instance may run at a time (file lock).
+- Supervisor cursor persistence is at-least-once across a crash mid-wake: a
+  crash before cursor save may re-read the same event, though RPC crashes mid-
+  turn are retried once using the persisted session.
 
 ## Next steps
 

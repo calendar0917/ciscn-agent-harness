@@ -31,6 +31,42 @@ extra_args = []
 #   --no-prompt-templates, --no-context-files, --no-mcp, --no-approve, --offline,
 #   --tools read,bash,edit,write,grep,find,ls
 
+[supervisor]
+# Long-lived supervisor ("总管") agent over a persistent `pi --mode rpc` session.
+# enabled=true does NOT auto-start it; run `python3 supervisor.py` explicitly.
+# coordinator/workers do not depend on the supervisor at all.
+enabled = true
+# Empty provider/model/thinking inherit the corresponding [pi] values.
+executable = ""
+provider = ""
+model = ""
+thinking = "low"
+extra_args = []
+# Event-driven wakes + periodic patrol.
+patrol_interval_sec = 300
+max_events_per_wake = 50
+max_wake_retries = 1
+poll_interval_sec = 1.0
+heartbeat_interval_sec = 2.0
+# Per-wake RPC timeout and abort grace. On timeout the prompt is aborted and,
+# if necessary, the RPC child is restarted (session is resumed via session-id).
+timeout_sec = 240
+abort_grace_sec = 10
+restart_backoff_sec = 2
+restart_backoff_max_sec = 60
+# Persistent pi RPC session (resumed after crash/restart).
+session_id = "ciscn-supervisor"
+session_dir = "../state/supervisor/pi-sessions"
+# Supervisor runtime files (relative to harness/ unless absolute).
+inbox_path = "../state/supervisor/inbox.jsonl"
+chat_path = "../state/supervisor/chat.jsonl"
+decisions_path = "../state/supervisor/decisions.jsonl"
+# Event filter: if wake_events is non-empty only those events wake the
+# supervisor; ignore_events always wins. Empty wake_events uses the built-in
+# meaningful set (new/finished/stuck/waiting_target/flag/budget/human note...).
+wake_events = []
+ignore_events = []
+
 [worker]
 # Hard timeout enforced by worker.py for the pi child.
 timeout_sec = 1800
@@ -110,6 +146,13 @@ keywords = [
   "提交",
   "flag格式",
 ]
+
+[dashboard]
+# Optional dashboard tuning (defaults shown).
+chat_limit = 100
+chat_max_len = 4000
+chat_unanswered_sec = 20
+supervisor_stale_sec = 15
 
 [proxy]
 # Leave empty to inherit the current environment's HTTP(S)_PROXY.

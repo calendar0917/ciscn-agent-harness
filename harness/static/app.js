@@ -26,6 +26,7 @@ const ICONS = {
   terminal: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/></svg>',
   inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v15H4z"/><path d="M4 13h5l1.5 2h3L15 13h5"/></svg>',
   info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/></svg>',
+  chat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>',
   checkCircle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12.2l2.7 2.7L16.3 9"/></svg>',
   arrowRight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
 };
@@ -79,6 +80,9 @@ const state = {
   lastChallengesSignature: null,
   lastEventsSignature: null,
   busy: false,
+  chatMetaSig: null,
+  chatVersion: null,
+  chatSending: false,
 };
 
 /* ------------------------------------------------------------------ */
@@ -672,6 +676,7 @@ function onSnapshot(data) {
   renderPending(data);
   renderChallenges(data);
   renderEvents(data);
+  renderChat(data.chat);
 
   if (state.selectedCid) {
     const summary = (data.challenges || []).find((c) => c.id === state.selectedCid);
@@ -1277,6 +1282,157 @@ function renderEvents(data) {
       )
     );
     list.appendChild(item);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Supervisor chat                                                     */
+/* ------------------------------------------------------------------ */
+
+function chatRoleLabel(msg) {
+  if (msg.role === 'human') return (msg.from && msg.from !== 'human') ? msg.from : '队友';
+  if (msg.role === 'supervisor') {
+    const kindMap = { patrol: '巡检', event: '事件', human: '回复', mixed: '事件+消息' };
+    return '总管' + (kindMap[msg.kind] ? ' · ' + kindMap[msg.kind] : '');
+  }
+  return '系统';
+}
+
+function renderChat(chat) {
+  if (!chat || typeof chat !== 'object') chat = {};
+  const messages = Array.isArray(chat.messages) ? chat.messages : [];
+  const sup = chat.supervisor || {};
+  const alive = !!chat.alive;
+  const metaSig = JSON.stringify([
+    chat.version, alive, sup.exists, sup.running, sup.rpc_alive, sup.busy, sup.last_error,
+    chat.notice, chat.needs_human, chat.needs_human_text, chat.pending_inbox, chat.waiting_reply,
+  ]);
+  if (state.chatMetaSig === metaSig) return;
+  const prevVersion = state.chatVersion;
+  state.chatMetaSig = metaSig;
+  state.chatVersion = chat.version || '';
+
+  const statusEl = $id('chat-status');
+  if (statusEl) {
+    if (alive) {
+      statusEl.textContent = sup.rpc_alive === false
+        ? '在线 (RPC 重连中)'
+        : (sup.busy ? '在线 · 处理中' : '在线');
+      statusEl.className = 'badge chat-status online';
+    } else if (sup.exists && sup.running) {
+      statusEl.textContent = '状态异常';
+      statusEl.className = 'badge chat-status error';
+    } else {
+      statusEl.textContent = '未启动';
+      statusEl.className = 'badge chat-status offline';
+    }
+    statusEl.title = [
+      sup.session_id ? 'session=' + sup.session_id : '',
+      sup.pid ? 'pid=' + sup.pid : '',
+      sup.rpc_restarts ? 'restarts=' + sup.rpc_restarts : '',
+      sup.last_wake_at ? 'last_wake=' + sup.last_wake_at : '',
+      sup.last_error ? 'last_error=' + sup.last_error : '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  const noticeEl = $id('chat-notice');
+  if (noticeEl) {
+    noticeEl.textContent = chat.notice || '';
+    noticeEl.classList.toggle('hidden', !chat.notice);
+  }
+  const needsEl = $id('chat-needs-human');
+  if (needsEl) {
+    needsEl.textContent = chat.needs_human ? '需要人工处理：' + (chat.needs_human_text || '请查看总管最新回复') : '';
+    needsEl.classList.toggle('hidden', !chat.needs_human);
+  }
+
+  const list = $id('chat-messages');
+  if (!list) return;
+  const wasNearBottom = (list.scrollHeight - list.scrollTop - list.clientHeight) < 90;
+  clearEl(list);
+  if (!messages.length) {
+    list.appendChild(h('div', {
+      class: 'chat-empty',
+      text: alive ? '暂无对话。向总管提问或等待巡检/事件唤醒。' : '暂无对话。总管未启动时消息仍可写入 inbox，启动 supervisor.py 后处理。',
+    }));
+  } else {
+    messages.forEach((msg) => {
+      const epoch = Number(msg.ts_epoch);
+      const role = msg.role || 'system';
+      const meta = h('div', { class: 'chat-msg-meta' },
+        h('span', { class: 'chat-role', text: chatRoleLabel(msg) }),
+        h('span', {
+          class: 'mono',
+          text: (epoch && isFinite(epoch)) ? fmtClock(epoch) : (msg.ts || ''),
+          title: (epoch && isFinite(epoch)) ? fmtClockFull(epoch) : (msg.ts || ''),
+        })
+      );
+      const bubbleText = msg.text || '';
+      const needs = role === 'supervisor' && /需要人工/.test(bubbleText) && chat.needs_human;
+      const bubble = h('div', {
+        class: 'chat-bubble' + (needs ? ' needs-human' : ''),
+        text: bubbleText,
+      });
+      list.appendChild(h('div', { class: 'chat-msg ' + role, dataset: { role } }, meta, bubble));
+    });
+  }
+  if (prevVersion !== state.chatVersion || wasNearBottom) {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+async function sendChatText(text) {
+  const value = String(text || '').trim();
+  if (!value) { toast('消息内容不能为空', 'warn'); return false; }
+  if (state.chatSending) return false;
+  state.chatSending = true;
+  const btn = $id('chat-send');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/chat/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: value, from: '队友' }),
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = { ok: false, error: `HTTP ${res.status}` }; }
+    if (!res.ok || !data.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    toast('已发送给总管', 'success', { duration: 2500 });
+    await refreshNow();
+    return true;
+  } catch (err) {
+    toast(`发送失败：${err.message || err}`, 'error', { duration: 6000 });
+    return false;
+  } finally {
+    state.chatSending = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function bindChatControls() {
+  const form = $id('chat-form');
+  const input = $id('chat-input');
+  if (!form || !input) return;
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const text = input.value;
+    const ok = await sendChatText(text);
+    if (ok) {
+      input.value = '';
+      input.style.height = '';
+    }
+  });
+  input.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault();
+      form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit', { cancelable: true }));
+    }
+  });
+  document.querySelectorAll('#chat-quick .chat-quick-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ok = await sendChatText(btn.dataset.text || '');
+      if (ok && input) input.value = '';
+    });
   });
 }
 
@@ -1943,6 +2099,7 @@ function bindControls() {
     if (state.snapshot) renderOverview(state.snapshot);
   });
   $id('error-banner-retry').addEventListener('click', () => { fetchSnapshot(false); });
+  bindChatControls();
   $id('drawer-close').addEventListener('click', closeDrawer);
   $id('drawer-backdrop').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', (ev) => {
@@ -1967,6 +2124,7 @@ function injectStaticIcons() {
   $id('pending-icon').innerHTML = ICONS.inbox;
   $id('challenges-icon').innerHTML = ICONS.list;
   $id('events-icon').innerHTML = ICONS.activity;
+  $id('chat-icon').innerHTML = ICONS.chat;
   $id('search-icon').innerHTML = ICONS.search;
   $id('drawer-close').innerHTML = ICONS.x;
   $id('sound-icon').innerHTML = state.soundEnabled ? ICONS.bell : ICONS.bellOff;
@@ -1988,6 +2146,8 @@ function showInitialLoading() {
   const tbody = $id('chal-tbody');
   tbody.appendChild(h('tr', null, h('td', { class: 'loading-row', colspan: '10', text: '正在读取题目状态…' })));
   $id('events-list').appendChild(h('div', { class: 'event-empty', text: '正在加载事件流…' }));
+  const chatList = $id('chat-messages');
+  if (chatList) chatList.appendChild(h('div', { class: 'chat-empty', text: '正在加载总管消息…' }));
 }
 
 function init() {

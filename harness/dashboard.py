@@ -20,6 +20,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +41,7 @@ if str(HARNESS_DIR) not in sys.path:
 from common import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     active_wave,
+    append_jsonl,
     iter_challenge_status_paths,
     load_config,
     parse_iso,
@@ -48,6 +50,7 @@ from common import (  # noqa: E402
     slug_of,
     split_cid,
 )
+from supervisor import supervisor_paths  # noqa: E402
 
 STATIC_DIR = HARNESS_DIR / "static"
 
@@ -322,6 +325,14 @@ def build_config(args: argparse.Namespace) -> dict[str, Any]:
         paths["consultant_dir"] = str(sd / "consult")
         if paths.get("inbox_dir"):
             paths["inbox_dir"] = str(sd / "inbox")
+        sup = cfg.setdefault("supervisor", {})
+        if isinstance(sup, dict):
+            sup["inbox_path"] = str(sd / "supervisor" / "inbox.jsonl")
+            sup["chat_path"] = str(sd / "supervisor" / "chat.jsonl")
+            sup["decisions_path"] = str(sd / "supervisor" / "decisions.jsonl")
+            sup["session_dir"] = str(sd / "supervisor" / "pi-sessions")
+            sup["status_path"] = str(sd / "supervisor" / "status.json")
+            sup["cursor_path"] = str(sd / "supervisor" / "cursor.json")
     if challenges_override:
         paths["challenges_dir"] = str(Path(challenges_override).expanduser().resolve())
     return cfg
@@ -489,6 +500,23 @@ class DashboardState:
         self.pending_cache_ttl = float(dash_cfg.get("pending_cache_ttl_sec", 1.5))
         self.events_limit = max(20, int(dash_cfg.get("events_limit", 120)))
         self.activity_limit = max(5, int(dash_cfg.get("activity_limit", 20)))
+
+        spaths = supervisor_paths(cfg)
+        self.supervisor_dir = spaths["base_dir"]
+        self.chat_path = spaths["chat_path"]
+        self.inbox_path = spaths["inbox_path"]
+        self.decisions_path = spaths["decisions_path"]
+        self.supervisor_status_path = spaths["status_path"]
+        self.chat_limit = max(1, int(dash_cfg.get("chat_limit", 100) or 100))
+        self.chat_max_len = max(1, int(dash_cfg.get("chat_max_len", 4000) or 4000))
+        self.chat_unanswered_sec = float(dash_cfg.get("chat_unanswered_sec", 20) or 20)
+        sup_cfg = cfg.get("supervisor") or {}
+        default_stale = max(
+            15.0, 4.0 * float(sup_cfg.get("heartbeat_interval_sec", 2) or 2)
+        )
+        self.supervisor_stale_sec = float(
+            dash_cfg.get("supervisor_stale_sec", default_stale) or default_stale
+        )
 
         sched = cfg.get("scheduling") or {}
         self.max_containers = int(sched.get("max_containers", 2) or 2)
@@ -1702,6 +1730,203 @@ class DashboardState:
             "counts": counts,
         }
 
+    # ---- supervisor chat ------------------------------------------------
+
+    @staticmethod
+    def _norm_chat_message(rec: dict[str, Any]) -> dict[str, Any]:
+        ts = str(rec.get("ts") or rec.get("time") or "")
+        role = str(rec.get("role") or "system")
+        if role not in ("human", "supervisor", "system"):
+            role = "system"
+        text = rec.get("text")
+        if not isinstance(text, str):
+            text = "" if text is None else str(text)
+        out: dict[str, Any] = {
+            "ts": ts,
+            "ts_epoch": _epoch_from_any(ts) if ts else None,
+            "role": role,
+            "text": text,
+            "kind": str(rec.get("kind") or "chat"),
+        }
+        if rec.get("from") is not None:
+            out["from"] = str(rec.get("from"))
+        return out
+
+    def _load_chat_messages(self, limit: int) -> list[dict[str, Any]]:
+        raw = tail_json_lines(self.chat_path, max(1, int(limit)))
+        return [self._norm_chat_message(rec) for rec in raw]
+
+    @staticmethod
+    def _path_version(path: Path) -> str:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return "0"
+        return hashlib.sha1(f"{st.st_mtime_ns}:{st.st_size}".encode()).hexdigest()[:16]
+
+    def _read_supervisor_status(self, now: float) -> dict[str, Any]:
+        data = self._load_json_file(self.supervisor_status_path)
+        if not isinstance(data, dict):
+            return {
+                "exists": False,
+                "running": False,
+                "alive": False,
+                "busy": False,
+                "pid": None,
+                "session_id": None,
+                "rpc_alive": False,
+                "rpc_restarts": 0,
+                "last_wake_at": None,
+                "last_error": None,
+                "started_at": None,
+            }
+        updated = data.get("heartbeat_epoch") or data.get("updated_at")
+        updated_epoch = _epoch_from_any(updated)
+        age = max(0.0, now - updated_epoch) if updated_epoch is not None else None
+        running = bool(data.get("running"))
+        pid = _as_int(data.get("pid"))
+        pid_alive = True
+        if pid:
+            try:
+                os.kill(pid, 0)
+                pid_alive = True
+            except ProcessLookupError:
+                pid_alive = False
+            except PermissionError:
+                pid_alive = True
+            except Exception:
+                pid_alive = True
+        alive = bool(
+            running
+            and pid_alive
+            and age is not None
+            and age <= self.supervisor_stale_sec
+        )
+        return {
+            "exists": True,
+            "running": running,
+            "alive": alive,
+            "busy": bool(data.get("busy")),
+            "pid": pid,
+            "session_id": data.get("session_id"),
+            "rpc_alive": bool(data.get("rpc_alive")),
+            "rpc_restarts": _as_int(data.get("rpc_restarts"), 0) or 0,
+            "last_wake_at": data.get("last_wake_at"),
+            "last_error": data.get("last_error"),
+            "started_at": data.get("started_at"),
+        }
+
+    @staticmethod
+    def _extract_human_needs(text: str) -> str:
+        lines = text.splitlines()
+        items: list[str] = []
+        in_section = False
+        kw = re.compile(r"需要人工|需人工|人工处理|人工介入")
+        ignore = {"无", "暂无", "没有", "none", "n/a", "-", "—"}
+        for line in lines:
+            s = line.strip()
+            if re.match(r"^#{1,6}\s*", s):
+                in_section = bool(kw.search(s))
+                continue
+            if in_section:
+                cleaned = re.sub(r"^[-*•]\s*", "", s).strip()
+                if cleaned and cleaned.lower() not in ignore and cleaned not in ignore:
+                    items.append(s)
+            elif kw.search(s) and "无需人工" not in s:
+                items.append(s)
+        if not items:
+            return ""
+        return _truncate(" | ".join(items[:6]), 600)
+
+    def _pending_inbox_count(self) -> int:
+        try:
+            lines = self.inbox_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            return 0
+        return sum(1 for ln in lines if ln.strip())
+
+    def build_chat_payload(self, limit: int | None = None) -> dict[str, Any]:
+        lim = self.chat_limit if limit is None else max(1, min(500, int(limit)))
+        messages = self._load_chat_messages(lim)
+        now = time.time()
+        sup = self._read_supervisor_status(now)
+        alive = bool(sup.get("alive"))
+        last_human_epoch: float | None = None
+        last_sup_epoch: float | None = None
+        for msg in messages:
+            ep = msg.get("ts_epoch")
+            if ep is None:
+                continue
+            if msg["role"] == "human":
+                last_human_epoch = ep if last_human_epoch is None else max(last_human_epoch, ep)
+            elif msg["role"] == "supervisor":
+                last_sup_epoch = ep if last_sup_epoch is None else max(last_sup_epoch, ep)
+        waiting_reply = bool(
+            last_human_epoch is not None
+            and (last_sup_epoch is None or last_human_epoch > last_sup_epoch)
+        )
+        unanswered = bool(
+            waiting_reply
+            and (
+                not alive
+                or (now - last_human_epoch) >= self.chat_unanswered_sec  # type: ignore[operator]
+            )
+        )
+        needs_human_text = ""
+        for msg in reversed(messages):
+            if msg["role"] == "supervisor":
+                needs_human_text = self._extract_human_needs(msg["text"])
+                if needs_human_text:
+                    break
+        notice = ""
+        if not alive:
+            if sup.get("exists") and sup.get("running"):
+                notice = "总管状态异常（心跳超时或进程已退出）；消息会保存在 inbox，启动 supervisor.py 后处理。"
+            else:
+                notice = "总管未启动或已离线；消息会保存在 inbox，启动 supervisor.py 后处理。"
+        elif waiting_reply and unanswered:
+            notice = "总管尚未回复（可能正在处理或巡检中，请稍候）。"
+        return {
+            "messages": messages,
+            "version": self._path_version(self.chat_path),
+            "limit": lim,
+            "supervisor": sup,
+            "alive": alive,
+            "pending_inbox": self._pending_inbox_count(),
+            "waiting_reply": waiting_reply,
+            "unanswered": unanswered,
+            "needs_human": bool(needs_human_text),
+            "needs_human_text": needs_human_text,
+            "notice": notice,
+        }
+
+    def send_chat(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(body, dict):
+            raise ValueError("request body must be a JSON object")
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str):
+            raise ValueError("text 必须是字符串")
+        text = raw_text.replace("\x00", "").strip()
+        if not text:
+            raise ValueError("消息内容不能为空")
+        if len(text) > self.chat_max_len:
+            raise ValueError(f"消息过长（最多 {self.chat_max_len} 字符）")
+        from_raw = body.get("from")
+        from_ = "human"
+        if from_raw is not None:
+            if not isinstance(from_raw, str):
+                raise ValueError("from 必须是字符串")
+            from_ = from_raw.strip() or "human"
+            if len(from_) > 64:
+                raise ValueError("from 过长（最多 64 字符）")
+        ts = _now_iso()
+        chat_rec = {"ts": ts, "role": "human", "text": text, "kind": "chat", "from": from_}
+        inbox_rec = {"ts": ts, "from": from_, "text": text}
+        # Write chat first so supervisor's inbox consumer can de-duplicate.
+        append_jsonl(self.chat_path, chat_rec)
+        append_jsonl(self.inbox_path, inbox_rec)
+        return {"ok": True, "ts": ts, "from": from_, "message": chat_rec}
+
     # ---- events ---------------------------------------------------------
 
     def _update_status_changes(
@@ -2002,6 +2227,7 @@ class DashboardState:
         )
         pending = self._resolve_pending(summary_by_id, raw_by_cid, flags_map, now)
         events = self._collect_events(summary_by_id, now, now_iso)
+        chat = self.build_chat_payload(self.chat_limit)
 
         return {
             "ok": True,
@@ -2019,6 +2245,7 @@ class DashboardState:
             "challenges": summaries,
             "pending": pending,
             "events": events,
+            "chat": chat,
             "meta": {
                 "config_path": self.config_path,
                 "state_dir": str(self.state_dir),
@@ -2567,6 +2794,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     events = events[: min(limit, len(events))]
                 self._send_json(200, {"ok": True, "events": events})
                 return
+            if path == "/api/chat":
+                raw_limit = (query.get("limit") or [""])[0]
+                parsed_limit = _as_int(raw_limit) if raw_limit != "" else self.app.chat_limit
+                if raw_limit != "" and (
+                    parsed_limit is None or parsed_limit < 1 or parsed_limit > 500
+                ):
+                    self._send_error_json(400, "limit 必须是 1-500 的整数")
+                    return
+                payload = self.app.build_chat_payload(parsed_limit)
+                payload["ok"] = True
+                self._send_json(200, payload)
+                return
             if path == "/api/stream":
                 self._handle_stream()
                 return
@@ -2601,6 +2840,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             parsed = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(parsed.path)
+            if path == "/api/chat/send":
+                try:
+                    body = self._read_json_body()
+                    payload = self.app.send_chat(body)
+                except ValueError as exc:
+                    self._send_error_json(400, str(exc))
+                    return
+                self._send_json(200, payload)
+                return
             if path.startswith("/api/ops/"):
                 action = path[len("/api/ops/") :].strip("/")
                 if not action or "/" in action:

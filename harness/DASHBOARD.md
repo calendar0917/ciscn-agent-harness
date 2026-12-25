@@ -72,13 +72,23 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 - **结果与最近一次运行**：`last_summary` / `last_next_steps` / `last_error`；`state/results/<slug>.json` 的 duration/usage（input/output/cacheRead/reasoning/totalTokens）/stop_reason/returncode/timed_out/tool_counts/final_text（折叠）。
 - **原始 pi 事件 tail**：默认折叠且**不请求**；展开时懒加载 `GET /api/challenge/<id>/raw-events?lines=150`，只从文件尾部读取（不整文件加载），单行超过 4000 字符截断，可手动刷新 tail。
 
-### 5. 全局事件流侧栏
+### 5. 总管聊天面板（侧栏顶部）
+
+- 位于右侧栏顶部（事件流上方），移动端/窄屏下移堆叠；保留现有深色主题与响应式布局。
+- 消息气泡区分「队友 / 总管 / 系统」，显示中文角色、时间与纯文本内容（`textContent` 文本渲染，不使用消息 HTML，防 XSS）；总管巡检/事件/回复类型在标签上标明。
+- 顶部状态徽章：总管在线 / 未启动 / 状态异常（读取 `state/supervisor/status.json` 心跳 + PID）；未启动或未运行仍可查看历史消息，并提示“消息会保存在 inbox，启动 supervisor.py 后处理”。
+- 输入框发送：`POST /api/chat/send {text, from?}` → 追加 `state/supervisor/inbox.jsonl` 并同步记入 `chat.jsonl`；Enter 发送、Shift+Enter 换行；长度/空内容/字段类型校验（默认最多 4000 字符）。可选的快捷话术按钮：看板总结 / 异常卡点 / 需要人工。
+- “需要人工处理”提示：解析总管最新回复中“需要人工处理”小节（忽略“无/暂无”），非空时在面板顶部高亮展示；总管消息气泡也同步高亮。
+- 未回复提示：最后一条是人类消息且之后无总管回复时，若总管离线或超过 `[dashboard].chat_unanswered_sec` 未回复，显示“总管尚未回复/未启动”提示。
+- 实时更新：聊天记录/版本号纳入 `/api/snapshot` 与 SSE 快照签名，新消息通过现有 `event: snapshot` 实时出现；断线时仍可用 2s 轮询兜底。
+
+### 6. 全局事件流侧栏
 
 - 合并：`state/events.jsonl`、`state/flags.jsonl`（flag 账本）、`state/submissions.jsonl`（平台回执）、以及 dashboard 运行时检测到的状态变化（`status_changed` / `challenge_added` / `challenge_removed`）。
 - 最新在前；新事件高亮 7 秒；新 flag 验证 / 新平台确认 / 新待办触发 toast（可选提示音）；点击事件里的 challenge id 打开抽屉。
-- 仅在语义状态变化时通过 SSE 推送（避免每秒全量重发）；浏览器端计时器本地走秒。
+- 仅在语义状态变化时通过 SSE 推送（避免每秒全量重发）；浏览器端计时器本地走秒。总管消息/状态/提示变化同样会改变快照签名并触发推送。
 
-### 6. 状态与视觉
+### 7. 状态与视觉
 
 - 深色主题（8 小时盯屏），状态颜色统一：solved 绿、partial 青、running 蓝（脉冲）、stuck 红、waiting_target 橙、abandoned 灰、queued 紫、todo 灰。
 - flag/命令/时间用等宽字体；圆角卡片、清晰的 panel/卡片层级；1440 与 1920 宽屏自适应多列（待办卡 auto-fit 2~4 列），窄屏（<=1180）侧栏下移、表格隐藏次要列、抽屉全屏宽。
@@ -93,9 +103,11 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 | GET | `/`、`/index.html` | 返回 dashboard HTML |
 | GET | `/static/<file>` | CSS/JS 静态资源（防目录穿越） |
 | GET | `/api/health` | `{"ok": true, "ts", "service"}` |
-| GET | `/api/snapshot` | 完整快照：`now/now_epoch`、`thresholds`、`competition`、`overview`、`leases`、`challenges`（列表摘要）、`pending`、`events`（最近 N 条）、`meta`（路径/ops 状态） |
+| GET | `/api/snapshot` | 完整快照：`now/now_epoch`、`thresholds`、`competition`、`overview`、`leases`、`challenges`（列表摘要）、`pending`、`events`（最近 N 条）、`chat`（近期消息/版本号/总管状态/提示）、`meta`（路径/ops 状态） |
 | GET | `/api/pending` | 仅待办队列：`{source: "ops"|"derived", ops_error, ops_exists, items, counts}` |
 | GET | `/api/events?limit=N` | 最近事件合并流（默认按快照上限） |
+| GET | `/api/chat?limit=N` | 总管聊天：`{ok, messages, version, supervisor, alive, pending_inbox, waiting_reply, unanswered, needs_human, needs_human_text, notice}`；`limit` 1..500（默认 `[dashboard].chat_limit`），消息按时间正序，取最近 N 条 |
+| POST | `/api/chat/send` | body `{text, from?}`，校验非空/字符串/长度/`from` ≤64；写入 `state/supervisor/chat.jsonl`（human 气泡）与 `inbox.jsonl`（供 supervisor 消费），返回 `{ok, ts, from, message}`；错误 400 |
 | GET | `/api/stream` | **SSE**：`event: snapshot` + 完整快照 JSON；语义未变时每 10s 发 `: keepalive`；浏览器断线自动重连，并带 2s 轮询兜底 |
 | GET | `/api/challenge/<cat>/<name>` | 单题详情：challenge 摘要、description、metadata、tags、notes、activity（最近 20，最新在前）、flags（含 ledger/platform）、subquestions、result、last_summary/next_steps/error/last_usage、raw_events 元信息 |
 | GET | `/api/challenge/<cat>/<name>/raw-events?lines=150` | 原始 pi 事件 tail（`lines` 1..500，逐行截断到 4000 字符，仅尾部读取） |
@@ -136,11 +148,14 @@ POST 状态码约定：
 - 平台确认数/状态优先读 `state/submissions.jsonl`；若 status 的 flags 项已有 `platform_verified`/`platform_status`（ops.py flag-result 后会写入），也会识别为平台确认/失败，避免 demo/旧数据无 submissions 时漏判。
 - `state/events.jsonl` 与 `flags.jsonl` 中同一次验证（同 challenge+flag，5 秒内）会去重；`flags.jsonl` 无效记录仍会显示为账本事件。
 - 所有 JSONL 读取带 mtime+size 缓存；activity/events 只读尾部；raw events 只读尾部且限制单行长度；不会全量加载巨大的 `state/logs/*.events.jsonl`。
+- 聊天记录从 `state/supervisor/chat.jsonl` 尾部读取，`version` 为文件 `mtime_ns:size` 哈希；兼容 `[supervisor].chat_path/inbox_path/status_path` 自定义路径（`--state-dir` 会同步覆盖到 `state/supervisor/`）。`chat.jsonl` 缺失/总管未启动时 `messages=[]`，`alive=false`，页面显示离线提示与历史空态。
+- 总管状态心跳 `state/supervisor/status.json`：`running && pid 存活 && heartbeat 未超过 [dashboard].supervisor_stale_sec` 视为在线；心跳时间不进入快照语义签名（避免每 2s 刷 SSE），只有在线状态/消息/提示变化才推送。
 - 可选 `[dashboard]` 配置（不写则用默认值）：
   - `notes_warn_sec = 300`、`notes_stale_sec = 900`
   - `decision_stale_sec = 900`
   - `pending_cache_ttl_sec = 1.5`
   - `events_limit = 120`、`activity_limit = 20`
+  - `chat_limit = 100`、`chat_max_len = 4000`、`chat_unanswered_sec = 20`、`supervisor_stale_sec = 15`（心跳超时判定秒数）
 
 ## 测试与本地演示
 
@@ -149,6 +164,8 @@ POST 状态码约定：
 ```bash
 python3 -m unittest discover -s harness/tests -p 'test_dashboard*.py' -v
 ```
+
+新增测试（`tests/test_dashboard_chat.py`、`tests/test_supervisor.py`）覆盖：总管聊天 GET/POST 校验与路径、前端总管面板与 `textContent` 安全渲染、快照 `chat` 字段/版本号/SSE 签名变化、`needs_human` 与未启动/未回复提示、以及假 pi RPC 的握手/事件唤醒/巡检/inbox 消费/过滤合并/崩溃重启续会话/超时取消/并发保护/不直接改 status。
 
 测试覆盖：
 
@@ -180,6 +197,10 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 
 ## 已知限制
 
+- 总管聊天面板默认无身份认证：`from` 只是展示标签，不能视为可信身份；与 dashboard 整体一样仅限可信内网使用。
+- 总管未运行时消息只进入 inbox/chat，不会被处理；需要手动启动 `python3 harness/supervisor.py`（dashboard 不会自动拉起）。
+- 聊天记录目前无删除/分页历史 UI，只展示最近 `chat_limit` 条；长对话由 `chat.jsonl` 追加保存。
+
 - 无认证/无权限控制：能访问 `0.0.0.0:8765` 的局域网用户均可触发 ops 动作；比赛环境请确认网络范围。
 - `ops.py` 是唯一写路径；dashboard 不直接写 status/notes/flags，因此没有 ops.py 时只能看不能改。
 - 目标槽位来自 coordinator 的 SQLite lease 与 status.target 合并估算，不探测实际容器/TCP 连通性。
@@ -189,3 +210,13 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 - 事件流里的“状态变化”是 dashboard 运行时观测到的变化（进程内），重启后会从当前状态重新开始；持久事件仍以 `events.jsonl` 为准。
 - raw pi events 只提供尾部查看，不是完整事件浏览器；超大单行会截断到 4000 字符。
 - Notes 超时变色只对活跃状态（todo/queued/running/stuck/waiting_target/partial）强调；solved/abandoned 保持中性，避免已结束题造成整屏红色噪音。
+
+## 比赛当天三个进程启动示例
+
+```bash
+# 仓库根目录；三个进程相互独立，总管挂了不影响 coordinator/dashboard。
+tmux new-session -d -s ciscn -c /home/calendar/code/ciscn 'python3 harness/coordinator.py run'
+tmux split-window -h -t ciscn -c /home/calendar/code/ciscn 'python3 harness/dashboard.py --port 8765 --host 0.0.0.0'
+tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn 'python3 harness/supervisor.py'
+tmux attach -t ciscn
+```
