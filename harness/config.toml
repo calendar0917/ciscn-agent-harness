@@ -1,0 +1,96 @@
+# CISCN CTF agent harness configuration.
+# Relative paths are resolved relative to this harness/ directory.
+
+[paths]
+challenges_dir = "../challenges"
+state_dir = "../state"
+logs_dir = "../state/logs"
+results_dir = "../state/results"
+flags_ledger = "../state/flags.jsonl"
+events_log = "../state/events.jsonl"
+inbox_dir = "../state/inbox"
+prompts_dir = "prompts"
+consultant_dir = "../state/consult"
+
+[pi]
+# Pi CLI executable (must be on PATH or an absolute path).
+executable = "pi"
+# Model used by per-challenge workers. Override with --provider/--model if needed.
+provider = "magpie"
+model = "group/opgs"
+thinking = "low"
+# Extra CLI args appended to the worker's pi invocation.
+extra_args = []
+# Hard safety flags added by worker.py:
+#   --print/--mode json, --no-session, --no-extensions, --no-skills,
+#   --no-prompt-templates, --no-context-files, --no-mcp, --no-approve, --offline,
+#   --tools read,bash,edit,write,grep,find,ls
+
+[worker]
+timeout_sec = 1800
+# Used when coordinator enforces a hard kill on the worker wrapper.
+coordinator_grace_sec = 45
+notes_tail_chars = 6000
+# If true, every worker gets the short prompt profile regardless of challenge metadata.
+force_minimal_prompt = false
+
+[competition]
+# ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
+# Empty means wave gating is disabled (all waves eligible immediately).
+start_time = ""
+wave_start_minutes = [0, 45, 180]
+
+[scheduling]
+max_workers = 6
+max_containers = 2
+container_ttl_sec = 900
+max_container_ttl_sec = 1800
+poll_interval_sec = 2.0
+# "wave_first" or "points_first".
+priority_fn = "wave_first"
+wave_weights = [0, 1000, 500, 100]
+points_weight = 0.1
+retry_penalty = 120
+difficulty_bonus = { triage = 120, easy = 80, medium = 40, hard = 0 }
+requeue_stuck_on_wave3 = true
+max_attempts = 2
+
+[flag]
+# Generic default flag format. Per-challenge metadata may override with "flag_regex".
+regex = '[A-Za-z0-9_]{2,32}\{[^\r\n{}]{4,200}\}'
+# If non-empty, flags must also start with this prefix (case-sensitive).
+prefix = ""
+
+[intake]
+# Default wave per difficulty when metadata does not specify one.
+wave_by_difficulty = { triage = 1, easy = 1, medium = 2, hard = 3 }
+
+[consult]
+# Strong-model consultant channel. Intentionally empty until configured.
+# Set both provider and model (e.g. provider = "magpie", model = "<configured-model-id>")
+# before using `consult.py ask`.
+provider = ""
+model = ""
+thinking = "high"
+timeout_sec = 300
+# Terms stripped by the sanitizer (case-insensitive for ASCII words).
+keywords = [
+  "flag",
+  "ctf",
+  "capture the flag",
+  "flag format",
+  "flag{",
+  "submit",
+  "submission",
+  "题目",
+  "赛题",
+  "比赛",
+  "靶机",
+  "提交",
+  "flag格式",
+]
+
+[proxy]
+# Leave empty to inherit the current environment's HTTP(S)_PROXY.
+http = ""
+https = ""

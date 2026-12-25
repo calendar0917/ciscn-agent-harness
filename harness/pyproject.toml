@@ -1,0 +1,9 @@
+[project]
+name = "ciscn-ctf-harness"
+version = "0.1.0"
+description = "Deterministic CTF agent orchestration skeleton using pi headless workers"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.uv]
+package = false

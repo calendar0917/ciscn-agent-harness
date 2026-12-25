@@ -1,0 +1,7 @@
+challenges/
+state/
+__pycache__/
+*.pyc
+.venv/
+benchmark/**/assets/
+benchmark/**/extracted/

@@ -1,0 +1,1294 @@
+{
+  "source": {
+    "repo": "https://github.com/CTF-Archives/2025-CCB-CISCN-Quals",
+    "release_url": "https://github.com/CTF-Archives/2025-CCB-CISCN-Quals/releases/tag/attachments",
+    "readme": "README.md",
+    "fetch_script": "fetch.sh"
+  },
+  "summary": {
+    "repo": "CTF-Archives/2025-CCB-CISCN-Quals",
+    "release_tag": "attachments",
+    "release_count": 1,
+    "release_asset_count": 1,
+    "downloaded_asset_count": 1,
+    "downloaded_bytes": 81641704,
+    "downloaded_human": "77.86 MiB",
+    "nested_challenge_zip_count": 17,
+    "nested_challenge_zip_bytes": 81775697,
+    "extracted_tree_bytes": 160404678,
+    "questions_in_readme": 32,
+    "questions_covered_by_assets": 22,
+    "questions_without_release_assets": 10,
+    "category_question_counts": {
+      "AI安全": 2,
+      "PWN": 6,
+      "Web安全": 11,
+      "密码学": 3,
+      "流量分析": 6,
+      "逆向工程": 4
+    },
+    "category_asset_counts": {
+      "AI安全": 2,
+      "PWN": 5,
+      "Web安全": 2,
+      "密码学": 3,
+      "流量分析": 1,
+      "逆向工程": 4
+    },
+    "challenge_type_counts": {
+      "static": 9,
+      "dynamic-container": 8,
+      "unknown": 0
+    },
+    "needs_password_assets": [],
+    "nested_archives_found": {
+      "PWN-ram_snoop.zip": [
+        "rootfs.cpio"
+      ],
+      "PWN-smart_home.zip": [
+        "update.bin"
+      ],
+      "Web安全-JavaSql.zip": [
+        "Java-0.0.1-SNAPSHOT.jar"
+      ]
+    },
+    "largest_assets": [
+      {
+        "asset_name": "逆向工程-babygame.zip",
+        "size_bytes": 35052232,
+        "size_human": "33.43 MiB"
+      },
+      {
+        "asset_name": "Web安全-JavaSql.zip",
+        "size_bytes": 19971470,
+        "size_human": "19.05 MiB"
+      },
+      {
+        "asset_name": "PWN-ram_snoop.zip",
+        "size_bytes": 14310154,
+        "size_human": "13.65 MiB"
+      },
+      {
+        "asset_name": "流量分析-SnakeBackdoor.zip",
+        "size_bytes": 4058948,
+        "size_human": "3.87 MiB"
+      },
+      {
+        "asset_name": "PWN-robo.zip",
+        "size_bytes": 2650882,
+        "size_human": "2.53 MiB"
+      }
+    ]
+  },
+  "assets": [
+    {
+      "asset_name": "attachments.zip",
+      "asset_path": "assets/attachments/attachments.zip",
+      "release_tag": "attachments",
+      "category": "bundle",
+      "name": "attachments (release bundle)",
+      "solved_count": null,
+      "size_bytes": 81641704,
+      "sha256": "ca3574d806e7c9f4ef6f38643a86de94abea3227172bbf35fba1110a36ebdf68",
+      "file_type": "Zip archive data, at least v2.0 to extract, compression method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 1,
+      "archive_chain": [
+        "attachments.zip"
+      ],
+      "archive_entries": 17,
+      "uncompressed_size_bytes": 81775697,
+      "contains_nested_archives": true,
+      "nested_archives": [
+        {
+          "path": "AI安全-The_Silent_Heist.zip",
+          "archive_type": "zip",
+          "size_bytes": 178155,
+          "archive_chain": [
+            "attachments.zip",
+            "AI安全-The_Silent_Heist.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "AI安全-欺诈猎手的后门陷阱.zip",
+          "archive_type": "zip",
+          "size_bytes": 114517,
+          "archive_chain": [
+            "attachments.zip",
+            "AI安全-欺诈猎手的后门陷阱.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "PWN-easy_rw.zip",
+          "archive_type": "zip",
+          "size_bytes": 851358,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-easy_rw.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "PWN-minihttpd.zip",
+          "archive_type": "zip",
+          "size_bytes": 844389,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-minihttpd.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "PWN-ram_snoop.zip",
+          "archive_type": "zip",
+          "size_bytes": 14310154,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-ram_snoop.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "PWN-robo.zip",
+          "archive_type": "zip",
+          "size_bytes": 2650882,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-robo.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "PWN-smart_home.zip",
+          "archive_type": "zip",
+          "size_bytes": 3519,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-smart_home.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "Web安全-Deprecated.zip",
+          "archive_type": "zip",
+          "size_bytes": 77349,
+          "archive_chain": [
+            "attachments.zip",
+            "Web安全-Deprecated.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "Web安全-JavaSql.zip",
+          "archive_type": "zip",
+          "size_bytes": 19971470,
+          "archive_chain": [
+            "attachments.zip",
+            "Web安全-JavaSql.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "密码学-ECDSA.zip",
+          "archive_type": "zip",
+          "size_bytes": 10713,
+          "archive_chain": [
+            "attachments.zip",
+            "密码学-ECDSA.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "密码学-EzFlag.zip",
+          "archive_type": "zip",
+          "size_bytes": 5589,
+          "archive_chain": [
+            "attachments.zip",
+            "密码学-EzFlag.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "密码学-RSA_NestingDoll.zip",
+          "archive_type": "zip",
+          "size_bytes": 2083,
+          "archive_chain": [
+            "attachments.zip",
+            "密码学-RSA_NestingDoll.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "流量分析-SnakeBackdoor.zip",
+          "archive_type": "zip",
+          "size_bytes": 4058948,
+          "archive_chain": [
+            "attachments.zip",
+            "流量分析-SnakeBackdoor.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "逆向工程-Eternum.zip",
+          "archive_type": "zip",
+          "size_bytes": 2408247,
+          "archive_chain": [
+            "attachments.zip",
+            "逆向工程-Eternum.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "逆向工程-babygame.zip",
+          "archive_type": "zip",
+          "size_bytes": 35052232,
+          "archive_chain": [
+            "attachments.zip",
+            "逆向工程-babygame.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "逆向工程-vvvmmm.zip",
+          "archive_type": "zip",
+          "size_bytes": 1092261,
+          "archive_chain": [
+            "attachments.zip",
+            "逆向工程-vvvmmm.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        },
+        {
+          "path": "逆向工程-wasm-login.zip",
+          "archive_type": "zip",
+          "size_bytes": 143831,
+          "archive_chain": [
+            "attachments.zip",
+            "逆向工程-wasm-login.zip"
+          ],
+          "nesting_depth": 2,
+          "needs_password": false
+        }
+      ],
+      "needs_password": false,
+      "extraction_status": "extracted",
+      "challenge_type": "unknown",
+      "type_reason": "Release 级打包文件，包含 17 个题目附件 zip；具体题型见各嵌套题目条目。"
+    },
+    {
+      "asset_name": "AI安全-The_Silent_Heist.zip",
+      "asset_path": "assets/attachments/AI安全-The_Silent_Heist.zip",
+      "release_tag": "attachments",
+      "category": "AI安全",
+      "name": "The Silent Heist",
+      "solved_count": 778,
+      "size_bytes": 178155,
+      "sha256": "86a3ab9b6fb4a88732845795e099195ba49b5fb7a44d39c5bfa0f26535e24495",
+      "file_type": "Zip archive data, made by v3.1, extract using at least v2.0, last modified Nov 24 2025 17:52:28, uncompressed size 366733, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "AI安全-The_Silent_Heist.zip"
+      ],
+      "archive_entries": 2,
+      "uncompressed_size_bytes": 368170,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "README.txt 要求把生成的 CSV 流发送到题目端口；需要平台动态服务判分。",
+      "inner_files": [
+        {
+          "path": "README.txt",
+          "size_bytes": 1437,
+          "file_type": "Unicode text, UTF-8 text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public_ledger.csv",
+          "size_bytes": 366733,
+          "file_type": "CSV ASCII text",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "AI安全-欺诈猎手的后门陷阱.zip",
+      "asset_path": "assets/attachments/AI安全-欺诈猎手的后门陷阱.zip",
+      "release_tag": "attachments",
+      "category": "AI安全",
+      "name": "欺诈猎手的后门陷阱",
+      "solved_count": 133,
+      "size_bytes": 114517,
+      "sha256": "69ffba0d2b32d39df770a9e709de00a9d81fe200162e0f592d1f249b86bee0ff",
+      "file_type": "Zip archive data, made by v2.0, extract using at least v2.0, last modified Nov 30 2025 11:48:52, uncompressed size 91020, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "AI安全-欺诈猎手的后门陷阱.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 304555,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件为 .pth 模型与样本 CSV，题面要求本地黑箱测试模型并解密模型返回的 flag，无需远程靶机。",
+      "inner_files": [
+        {
+          "path": "fraud_detector_supply_chain.pth",
+          "size_bytes": 91020,
+          "file_type": "DIY-Thermocam raw data (Lepton 3.x), scale -1--1, spot sensor temperature 134217720.000000, unit celsius, color scheme 0, calibration: offset 11408855402054064613470328848384.000000, slope 73974886586304371060742335496192.000000",
+          "is_archive": false,
+          "note": "PyTorch/pickle serialized model (starts with pickle opcodes, not a zip archive)."
+        },
+        {
+          "path": "fraud_samples.csv",
+          "size_bytes": 24133,
+          "file_type": "CSV ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "normal_samples.csv",
+          "size_bytes": 189402,
+          "file_type": "CSV ASCII text",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "PWN-easy_rw.zip",
+      "asset_path": "assets/attachments/PWN-easy_rw.zip",
+      "release_tag": "attachments",
+      "category": "PWN",
+      "name": "easy_rw",
+      "solved_count": 37,
+      "size_bytes": 851358,
+      "sha256": "38fc88bbc177b50ea3cc17a89942730ceac5cfe2faf01a53e27983a8cdc97407",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Dec 20 2025 15:13:06, uncompressed size 10156, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "PWN-easy_rw.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 2058340,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "提供 server/proxy 网络服务程序与 libc，题面指向目标直播平台，需远端/平台容器获取 flag。",
+      "inner_files": [
+        {
+          "path": "libc-2.31.so",
+          "size_bytes": 2029592,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=5792732f783158c66fb4f3756458ca24e46e827d, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "proxy",
+          "size_bytes": 10156,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (SYSV), statically linked, no section header",
+          "is_archive": false
+        },
+        {
+          "path": "server",
+          "size_bytes": 18592,
+          "file_type": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=96e2823460f459aab233621fc760c3ccbf485fae, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "PWN-minihttpd.zip",
+      "asset_path": "assets/attachments/PWN-minihttpd.zip",
+      "release_tag": "attachments",
+      "category": "PWN",
+      "name": "minihttpd",
+      "solved_count": 47,
+      "size_bytes": 844389,
+      "sha256": "1dc68073488974fb5b37f9486244f49a6686ea97e5af2d3fadd3c5b2743c5819",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Nov 28 2025 19:27:58, uncompressed size 22608, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "PWN-minihttpd.zip"
+      ],
+      "archive_entries": 7,
+      "uncompressed_size_bytes": 2052646,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "提供监听端口的 httpd 二进制与 libc，属于远程 PWN 服务题。",
+      "inner_files": [
+        {
+          "path": "libc.so.6",
+          "size_bytes": 2029592,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=0702430aef5fa3dda43986563e9ffcc47efbd75e, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "main",
+          "size_bytes": 22608,
+          "file_type": "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=68b1657c132cb7642933f9c8296181ac37c112a3, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "mode.txt",
+          "size_bytes": 7,
+          "file_type": "ASCII text, with no line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "static/README",
+          "size_bytes": 58,
+          "file_type": "ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "static/index.html",
+          "size_bytes": 91,
+          "file_type": "HTML document, ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "static/test.cgi",
+          "size_bytes": 290,
+          "file_type": "Perl script text executable",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "PWN-ram_snoop.zip",
+      "asset_path": "assets/attachments/PWN-ram_snoop.zip",
+      "release_tag": "attachments",
+      "category": "PWN",
+      "name": "ram_snoop",
+      "solved_count": 77,
+      "size_bytes": 14310154,
+      "sha256": "6e25392a6c38124515428c37da68b40828894fb14842d0e0d5ac2340ac7dcfa3",
+      "file_type": "Zip archive data, at least v2.0 to extract, compression method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "PWN-ram_snoop.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 15954739,
+      "contains_nested_archives": true,
+      "nested_archives": [
+        {
+          "path": "rootfs.cpio",
+          "archive_type": "cpio",
+          "size_bytes": 2715136,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-ram_snoop.zip",
+            "rootfs.cpio"
+          ],
+          "nesting_depth": 3,
+          "needs_password": false
+        }
+      ],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "内核 PWN：bzImage + rootfs.cpio + QEMU 启动脚本；rootfs 内 /flag 为占位值，真实 flag 需平台靶机容器。",
+      "inner_files": [
+        {
+          "path": "bzImage",
+          "size_bytes": 13239296,
+          "file_type": "Linux kernel x86 boot executable, bzImage, version 6.10.0-g0f1b483efdb1-dirty (root@O) #2 SMP PREEMPT_DYNAMIC Sat Nov 22 20:01:54 CST 2025, RO-rootFS, Normal VGA, setup size 512*39, syssize 0xc9b40, jump 0x26c 0x8cd88ec0fc8cd239 instruction, protocol 2.15, from protected-mode code at offset 0x2c4 0xc8a53f bytes gzip compressed, relocatable, handover offset 0xc91700, legacy 64-bit entry point, can be above 4G, 32-bit EFI handoff entry point, 64-bit EFI handoff entry point, EFI kexec boot support, xloadflags bit 5, max cmdline size 2047, init_size 0x2a39000",
+          "is_archive": false,
+          "note": "Compressed Linux kernel image, not a filesystem archive."
+        },
+        {
+          "path": "rootfs.cpio",
+          "size_bytes": 2715136,
+          "file_type": "ASCII cpio archive (SVR4 with no CRC)",
+          "is_archive": true,
+          "archive_type": "cpio",
+          "archive_encrypted_entries": false
+        },
+        {
+          "path": "start.sh",
+          "size_bytes": 307,
+          "file_type": "POSIX shell script, ASCII text executable",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "PWN-robo.zip",
+      "asset_path": "assets/attachments/PWN-robo.zip",
+      "release_tag": "attachments",
+      "category": "PWN",
+      "name": "robo",
+      "solved_count": 1,
+      "size_bytes": 2650882,
+      "sha256": "4543eb7b2d69df9d2b45cee4dc12d8da821ea960229b3293ac74225339b6da8c",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Nov 29 2025 13:17:20, uncompressed size 2326088, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "PWN-robo.zip"
+      ],
+      "archive_entries": 6,
+      "uncompressed_size_bytes": 6584832,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "提供 pwn 二进制与配套 libc，标准远程 PWN 题，需平台服务实例。",
+      "inner_files": [
+        {
+          "path": "ld-linux-x86-64.so.2",
+          "size_bytes": 263200,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, BuildID[sha1]=f3a811c587c06bfef989374ada3185b281dc57f3, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "libc.so.6",
+          "size_bytes": 2326088,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=bc071219b774e887d2477b96fa792af74144ff37, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "libgcc_s.so.1",
+          "size_bytes": 178928,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (SYSV), dynamically linked, BuildID[sha1]=183187c1cd58cff09c2a25539eeb6ae614c67f19, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "libm.so.6",
+          "size_bytes": 1096120,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, BuildID[sha1]=8f63cadb1ce20a8b0b24bb4a5b9cf4bb8be4febd, for GNU/Linux 3.2.0, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "libstdc++.so.6",
+          "size_bytes": 2653696,
+          "file_type": "ELF 64-bit LSB shared object, x86-64, version 1 (GNU/Linux), dynamically linked, BuildID[sha1]=280f658f43aae7a7f92bba6ec4c5d96bc2b53a7a, stripped",
+          "is_archive": false
+        },
+        {
+          "path": "pwn",
+          "size_bytes": 66800,
+          "file_type": "ELF 64-bit LSB pie executable, x86-64, version 1 (GNU/Linux), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=a57df2b1030c107057268bef9b83be9716667293, for GNU/Linux 3.2.0, not stripped",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "PWN-smart_home.zip",
+      "asset_path": "assets/attachments/PWN-smart_home.zip",
+      "release_tag": "attachments",
+      "category": "PWN",
+      "name": "smart_home",
+      "solved_count": 1,
+      "size_bytes": 3519,
+      "sha256": "e14508f306c309a2213b9de44bbf359ca872356c9bedc46bd6c23f9c4073aef6",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v1.0, last modified Nov 21 2025 17:36:52, uncompressed size 3365, method=store",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "PWN-smart_home.zip"
+      ],
+      "archive_entries": 1,
+      "uncompressed_size_bytes": 3365,
+      "contains_nested_archives": true,
+      "nested_archives": [
+        {
+          "path": "update.bin",
+          "archive_type": "custom HUBU firmware container (zlib payload)",
+          "size_bytes": 3365,
+          "archive_chain": [
+            "attachments.zip",
+            "PWN-smart_home.zip",
+            "update.bin"
+          ],
+          "nesting_depth": 3,
+          "needs_password": false,
+          "decompressed_size_bytes": 17129,
+          "embedded_files": [
+            {
+              "path": "/var/www/html/api.php",
+              "size_bytes": 17099
+            }
+          ]
+        }
+      ],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "update.bin 固件包内为 PHP API 源码（含命令执行/备份路径处理），题面称 flag 位于 /flag，需运行中的设备服务容器。",
+      "inner_files": [
+        {
+          "path": "update.bin",
+          "size_bytes": 3365,
+          "file_type": "data",
+          "is_archive": true,
+          "archive_type": "custom HUBU firmware container (zlib payload)",
+          "archive_encrypted_entries": false,
+          "decompressed_size_bytes": 17129,
+          "embedded_files": [
+            {
+              "path": "/var/www/html/api.php",
+              "size_bytes": 17099
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "asset_name": "Web安全-Deprecated.zip",
+      "asset_path": "assets/attachments/Web安全-Deprecated.zip",
+      "release_tag": "attachments",
+      "category": "Web安全",
+      "name": "Deprecated",
+      "solved_count": 123,
+      "size_bytes": 77349,
+      "sha256": "b308dade2057bb147612273361868cab0a9b5d69bca69b95431ffdbd479d3f81",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Nov 24 2025 14:03:08, uncompressed size 634, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "Web安全-Deprecated.zip"
+      ],
+      "archive_entries": 20,
+      "uncompressed_size_bytes": 326225,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "提供完整 Express 源码但无本地 flag，需要部署/访问平台 Web 服务进行利用。",
+      "inner_files": [
+        {
+          "path": "app.js",
+          "size_bytes": 634,
+          "file_type": "JavaScript source, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "middleware/AuthMiddleWare.js",
+          "size_bytes": 480,
+          "file_type": "JavaScript source, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public/css/bootstrap.min.css",
+          "size_bytes": 159521,
+          "file_type": "ASCII text, with very long lines (65319), with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public/css/site.css",
+          "size_bytes": 879,
+          "file_type": "ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public/js/bootstrap.min.js",
+          "size_bytes": 60016,
+          "file_type": "JavaScript source, ASCII text, with very long lines (59729), with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public/js/jquery-3.4.1.slim.min.js",
+          "size_bytes": 71037,
+          "file_type": "JavaScript source, ASCII text, with very long lines (65246), with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "public/js/popper.min.js",
+          "size_bytes": 21260,
+          "file_type": "JavaScript source, ASCII text, with very long lines (21084), with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "routes/index.js",
+          "size_bytes": 4583,
+          "file_type": "JavaScript source, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "utils/DButil.js",
+          "size_bytes": 888,
+          "file_type": "JavaScript source, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "utils/JWTutil.js",
+          "size_bytes": 484,
+          "file_type": "JavaScript source, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "views/auth.html",
+          "size_bytes": 2316,
+          "file_type": "HTML document, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "views/feedback.html",
+          "size_bytes": 2130,
+          "file_type": "HTML document, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "views/index.html",
+          "size_bytes": 1997,
+          "file_type": "HTML document, ASCII text, with CRLF line terminators",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "Web安全-JavaSql.zip",
+      "asset_path": "assets/attachments/Web安全-JavaSql.zip",
+      "release_tag": "attachments",
+      "category": "Web安全",
+      "name": "JavaSql",
+      "solved_count": 0,
+      "size_bytes": 19971470,
+      "sha256": "b368f5d819ffb9dea8d4b518b3404338a4973048e87c704863acea1224dd5f11",
+      "file_type": "Zip archive data, at least v2.0 to extract, compression method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "Web安全-JavaSql.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 22188630,
+      "contains_nested_archives": true,
+      "nested_archives": [
+        {
+          "path": "Java-0.0.1-SNAPSHOT.jar",
+          "archive_type": "jar/zip",
+          "size_bytes": 22186419,
+          "archive_chain": [
+            "attachments.zip",
+            "Web安全-JavaSql.zip",
+            "Java-0.0.1-SNAPSHOT.jar"
+          ],
+          "nesting_depth": 3,
+          "needs_password": false,
+          "archive_entries": 131,
+          "nested_jar_count": 34
+        }
+      ],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "dynamic-container",
+      "type_reason": "提供 Flask 代理、Spring Boot jar 与 SQL 初始化脚本，需平台 Web/Java 服务实例。",
+      "inner_files": [
+        {
+          "path": "CTF.sql",
+          "size_bytes": 549,
+          "file_type": "ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "Java-0.0.1-SNAPSHOT.jar",
+          "size_bytes": 22186419,
+          "file_type": "Java archive data (JAR) Java archive data (JAR)",
+          "is_archive": true,
+          "archive_type": "jar/zip",
+          "archive_entries": 131,
+          "archive_encrypted_entries": false,
+          "nested_jar_count": 34,
+          "nested_jar_examples": [
+            "BOOT-INF/lib/spring-boot-2.6.13.jar",
+            "BOOT-INF/lib/spring-boot-autoconfigure-2.6.13.jar",
+            "BOOT-INF/lib/logback-classic-1.2.11.jar",
+            "BOOT-INF/lib/logback-core-1.2.11.jar",
+            "BOOT-INF/lib/log4j-to-slf4j-2.17.2.jar"
+          ]
+        },
+        {
+          "path": "app.py",
+          "size_bytes": 1662,
+          "file_type": "Python script, Unicode text, UTF-8 text executable",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "密码学-ECDSA.zip",
+      "asset_path": "assets/attachments/密码学-ECDSA.zip",
+      "release_tag": "attachments",
+      "category": "密码学",
+      "name": "ECDSA",
+      "solved_count": 1497,
+      "size_bytes": 10713,
+      "sha256": "630fa3c1c0a62331c99764b09d1ab6afe11605fb7526949edff391a6ee2142c1",
+      "file_type": "Zip archive data, made by v2.0 UNIX, extract using at least v2.0, last modified Nov 19 2025 21:42:18, uncompressed size 17100, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "密码学-ECDSA.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 18361,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件为离线脚本、签名与公钥，纯密码学分析，无需靶机。",
+      "inner_files": [
+        {
+          "path": "public.pem",
+          "size_bytes": 268,
+          "file_type": "OpenSSH public key",
+          "is_archive": false
+        },
+        {
+          "path": "signatures.txt",
+          "size_bytes": 17100,
+          "file_type": "ASCII text, with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "task.py",
+          "size_bytes": 993,
+          "file_type": "Python script, ASCII text executable, with CRLF line terminators",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "密码学-EzFlag.zip",
+      "asset_path": "assets/attachments/密码学-EzFlag.zip",
+      "release_tag": "attachments",
+      "category": "密码学",
+      "name": "EzFlag",
+      "solved_count": 1104,
+      "size_bytes": 5589,
+      "sha256": "6d75c39bf4af49d2c609844c7a754dea3251d5d67039e128706b6541964f58fc",
+      "file_type": "Zip archive data, made by v3.0 UNIX, extract using at least v2.0, last modified Nov 18 2025 11:52:34, uncompressed size 20640, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "密码学-EzFlag.zip"
+      ],
+      "archive_entries": 1,
+      "uncompressed_size_bytes": 20640,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "单个本地 ELF 逆向/校验程序，离线求解。",
+      "inner_files": [
+        {
+          "path": "EzFlag",
+          "size_bytes": 20640,
+          "file_type": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=85828d956eb2c59aad2251102f9f90196b8eb80c, for GNU/Linux 3.2.0, not stripped",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "密码学-RSA_NestingDoll.zip",
+      "asset_path": "assets/attachments/密码学-RSA_NestingDoll.zip",
+      "release_tag": "attachments",
+      "category": "密码学",
+      "name": "RSA_NestingDoll",
+      "solved_count": 813,
+      "size_bytes": 2083,
+      "sha256": "4fddfb29af42045561ba6d1f370303fde908167f92f04650f47838da49bda17a",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Nov 21 2025 18:41:58, uncompressed size 1234, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "密码学-RSA_NestingDoll.zip"
+      ],
+      "archive_entries": 2,
+      "uncompressed_size_bytes": 3768,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件为生成脚本与输出数据，纯离线 RSA 分析。",
+      "inner_files": [
+        {
+          "path": "output.txt",
+          "size_bytes": 2534,
+          "file_type": "ASCII text, with very long lines (1257), with CRLF line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "src.py",
+          "size_bytes": 1234,
+          "file_type": "Python script, ASCII text executable",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "流量分析-SnakeBackdoor.zip",
+      "asset_path": "assets/attachments/流量分析-SnakeBackdoor.zip",
+      "release_tag": "attachments",
+      "category": "流量分析",
+      "name": "SnakeBackdoor-1 ~ SnakeBackdoor-6",
+      "solved_count": 1435,
+      "size_bytes": 4058948,
+      "sha256": "4caa8b5cd145ed0d63fabce11d66dc0b7d549b7176f472edecc386b57da51477",
+      "file_type": "Zip archive data, made by v2.0 UNIX, extract using at least v2.0, last modified Dec 21 2025 13:19:32, uncompressed size 7795907, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "流量分析-SnakeBackdoor.zip"
+      ],
+      "archive_entries": 1,
+      "uncompressed_size_bytes": 7795907,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件仅为 attack.pcap，离线流量/木马取证分析。",
+      "inner_files": [
+        {
+          "path": "attack.pcap",
+          "size_bytes": 7795907,
+          "file_type": "pcap capture file, microsecond ts (little-endian) - version 2.4 (Ethernet, capture length 262144)",
+          "is_archive": false
+        }
+      ],
+      "sub_challenges": [
+        {
+          "name": "SnakeBackdoor-1",
+          "solved_count": 1435
+        },
+        {
+          "name": "SnakeBackdoor-2",
+          "solved_count": 1314
+        },
+        {
+          "name": "SnakeBackdoor-3",
+          "solved_count": 953
+        },
+        {
+          "name": "SnakeBackdoor-4",
+          "solved_count": 847
+        },
+        {
+          "name": "SnakeBackdoor-5",
+          "solved_count": 509
+        },
+        {
+          "name": "SnakeBackdoor-6",
+          "solved_count": 148
+        }
+      ],
+      "solved_count_note": "共享附件覆盖 SnakeBackdoor-1..6；solved_count 取 SnakeBackdoor-1，完整解出数见 sub_challenges。"
+    },
+    {
+      "asset_name": "逆向工程-Eternum.zip",
+      "asset_path": "assets/attachments/逆向工程-Eternum.zip",
+      "release_tag": "attachments",
+      "category": "逆向工程",
+      "name": "Eternum",
+      "solved_count": 287,
+      "size_bytes": 2408247,
+      "sha256": "84e1d42a22eb56c971ae11fe2d17f85250c3a1816ee0f8a3d688552d693a2a0e",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v1.0, last modified Dec 22 2025 17:32:40, uncompressed size 27, method=store",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "逆向工程-Eternum.zip"
+      ],
+      "archive_entries": 3,
+      "uncompressed_size_bytes": 2477589,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件为二进制、抓包与运行参数脚本，可离线逆向分析协议；无需动态靶机。",
+      "inner_files": [
+        {
+          "path": "kworker",
+          "size_bytes": 2467632,
+          "file_type": "ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, no section header",
+          "is_archive": false
+        },
+        {
+          "path": "run.sh",
+          "size_bytes": 27,
+          "file_type": "ASCII text, with no line terminators",
+          "is_archive": false
+        },
+        {
+          "path": "tcp.pcap",
+          "size_bytes": 9930,
+          "file_type": "pcap capture file, microsecond ts (little-endian) - version 2.4 (Ethernet, capture length 262144)",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "逆向工程-babygame.zip",
+      "asset_path": "assets/attachments/逆向工程-babygame.zip",
+      "release_tag": "attachments",
+      "category": "逆向工程",
+      "name": "babygame",
+      "solved_count": 858,
+      "size_bytes": 35052232,
+      "sha256": "8f5811c16c8accb9205155986279b2653ea2ae080799e545d1f04275c2a40989",
+      "file_type": "Zip archive data, at least v2.0 to extract, compression method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "逆向工程-babygame.zip"
+      ],
+      "archive_entries": 1,
+      "uncompressed_size_bytes": 98390456,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "单个 Windows PE 游戏程序，本地逆向求解。",
+      "inner_files": [
+        {
+          "path": "BabyGame.exe",
+          "size_bytes": 98390456,
+          "file_type": "PE32+ executable for MS Windows 5.02 (GUI), x86-64 (stripped to external PDB), 13 sections",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "逆向工程-vvvmmm.zip",
+      "asset_path": "assets/attachments/逆向工程-vvvmmm.zip",
+      "release_tag": "attachments",
+      "category": "逆向工程",
+      "name": "vvvmmm",
+      "solved_count": 159,
+      "size_bytes": 1092261,
+      "sha256": "4771b638d23f216424964e8b2e7af3ccd6def3eabf2fe8dcf716378dc7467a0f",
+      "file_type": "Zip archive data, made by v6.3, extract using at least v2.0, last modified Dec 11 2025 18:37:40, uncompressed size 1133076, method=deflate",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "逆向工程-vvvmmm.zip"
+      ],
+      "archive_entries": 1,
+      "uncompressed_size_bytes": 1133076,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "单个静态链接 ELF，本地逆向求解。",
+      "inner_files": [
+        {
+          "path": "vvvmmm",
+          "size_bytes": 1133076,
+          "file_type": "ELF 64-bit LSB executable, x86-64, version 1 (GNU/Linux), for GNU/Linux 3.2.0, statically linked, no section header",
+          "is_archive": false
+        }
+      ]
+    },
+    {
+      "asset_name": "逆向工程-wasm-login.zip",
+      "asset_path": "assets/attachments/逆向工程-wasm-login.zip",
+      "release_tag": "attachments",
+      "category": "逆向工程",
+      "name": "wasm-login",
+      "solved_count": 894,
+      "size_bytes": 143831,
+      "sha256": "b0607be0bf1e5370698d61abad4ae332103e798d31541b46d0790cc09b0f9e01",
+      "file_type": "Zip archive data, made by v2.0 UNIX, extract using at least v2.0, last modified Dec 22 2025 01:18:48, uncompressed size 0, method=store",
+      "is_archive": true,
+      "archive_type": "zip",
+      "nesting_depth": 2,
+      "archive_chain": [
+        "attachments.zip",
+        "逆向工程-wasm-login.zip"
+      ],
+      "archive_entries": 6,
+      "uncompressed_size_bytes": 723379,
+      "contains_nested_archives": false,
+      "nested_archives": [],
+      "needs_password": false,
+      "password_hint": null,
+      "extraction_status": "extracted",
+      "challenge_type": "static",
+      "type_reason": "附件为 HTML/JS/WASM，纯前端离线逆向求解时间戳。",
+      "inner_files": [
+        {
+          "path": "build/release.js",
+          "size_bytes": 3571,
+          "file_type": "JavaScript source, ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "build/release.wasm",
+          "size_bytes": 13554,
+          "file_type": "WebAssembly (wasm) binary version 0x1 (MVP module)",
+          "is_archive": false
+        },
+        {
+          "path": "build/release.wasm.map",
+          "size_bytes": 477092,
+          "file_type": "JSON text data",
+          "is_archive": false
+        },
+        {
+          "path": "crypto-js.js",
+          "size_bytes": 219093,
+          "file_type": "JavaScript source, ASCII text",
+          "is_archive": false
+        },
+        {
+          "path": "index.html",
+          "size_bytes": 10069,
+          "file_type": "HTML document, Unicode text, UTF-8 text",
+          "is_archive": false
+        }
+      ]
+    }
+  ],
+  "questions_without_assets": [
+    {
+      "category": "PWN",
+      "name": "RediShell",
+      "solved_count": 1,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "0o0o0o0o0",
+      "solved_count": 4,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "AI_WAF",
+      "solved_count": 869,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "complexweb",
+      "solved_count": 3,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "Easy_search",
+      "solved_count": 1,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "EzJava",
+      "solved_count": 385,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "hellogate",
+      "solved_count": 1187,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "hjppx",
+      "solved_count": 10,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "redjs",
+      "solved_count": 720,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    },
+    {
+      "category": "Web安全",
+      "name": "dedecms",
+      "solved_count": 643,
+      "reason": "No attachment for this challenge in the release (likely dynamic-only or platform-provided instance)."
+    }
+  ]
+}

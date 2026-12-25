@@ -1,0 +1,9 @@
+pwntools
+z3-solver
+capstone
+ropper
+ROPgadget
+pyelftools
+keystone-engine
+unicorn
+r2pipe

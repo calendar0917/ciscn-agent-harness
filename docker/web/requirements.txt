@@ -1,0 +1,10 @@
+requests
+httpx[http2]
+aiohttp
+beautifulsoup4
+lxml
+pyjwt
+websocket-client
+pyyaml
+tqdm
+rich

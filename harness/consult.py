@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Anonymized consultant channel: sanitizer, request builder, model-call stub.
+
+The consultant model/provider is NOT hardcoded here; configure [consult] in
+config.toml before using `ask`. `sanitize` and `request` work without a model.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from common import (
+    HARNESS_DIR,
+    REPO_ROOT,
+    append_jsonl,
+    atomic_write_json,
+    challenge_dir,
+    ensure_runtime_dirs,
+    load_config,
+    load_prompt,
+    log_event,
+    now_iso,
+    path_cfg,
+    read_status,
+    slug_of,
+    update_status,
+)
+
+
+def _inc(stats: dict[str, int], key: str, n: int = 1) -> None:
+    if n:
+        stats[key] = stats.get(key, 0) + n
+
+
+def _sub_count(pattern: str, repl: str, text: str, stats: dict[str, int], key: str, flags: int = 0) -> str:
+    new_text, n = re.subn(pattern, repl, text, flags=flags)
+    _inc(stats, key, n)
+    return new_text
+
+
+def sanitize_text(
+    text: str,
+    cfg: dict[str, Any],
+    extra_terms: list[str] | None = None,
+    known_secrets: list[str] | None = None,
+) -> tuple[str, dict[str, int]]:
+    """Strip challenge-identifying and operational details from text."""
+    stats: dict[str, int] = {}
+    out = text or ""
+
+    # 0. Known exact secrets (e.g. a real flag) first.
+    for secret in sorted({s.strip() for s in (known_secrets or []) if s and len(s.strip()) >= 4}, key=len, reverse=True):
+        out, n = re.subn(re.escape(secret), "[FLAG]", out)
+        _inc(stats, "known_secret", n)
+
+    # 1. URLs and endpoints.
+    out = _sub_count(
+        r"\b(?:https?|ftp|tcp|ssh|ws|wss|file)://[^\s<>\"'`)]+",
+        "[URL]",
+        out,
+        stats,
+        "url",
+        re.IGNORECASE,
+    )
+
+    # 2. Flag-shaped strings (configured format even if this is not a flag).
+    flag_regex = (cfg.get("flag") or {}).get("regex")
+    if flag_regex:
+        try:
+            out = _sub_count(flag_regex, "[FLAG]", out, stats, "flag_pattern")
+        except re.error:
+            pass
+
+    # 3. Emails, IPs, domains/host:port.
+    out = _sub_count(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "[EMAIL]",
+        out,
+        stats,
+        "email",
+    )
+    out = _sub_count(
+        r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b",
+        "[IP]",
+        out,
+        stats,
+        "ip",
+    )
+    out = _sub_count(
+        r"(?<![0-9A-Fa-f:])(?:(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|:(?::[0-9A-Fa-f]{1,4}){1,7})(?![0-9A-Fa-f:])",
+        "[IP]",
+        out,
+        stats,
+        "ipv6",
+    )
+    out = _sub_count(
+        r"\b(?:[A-Za-z0-9-]+\.)+(?:com|net|org|io|cn|top|xyz|ru|dev|app|local|internal|lan|me|cc|info|site|online|club)\b(?::\d{1,5})?",
+        "[HOST]",
+        out,
+        stats,
+        "host",
+        re.IGNORECASE,
+    )
+
+    # 4. Local absolute paths that could identify the workspace / challenge.
+    for base in (str(path_cfg(cfg, "challenges_dir")), str(HARNESS_DIR), str(REPO_ROOT)):
+        if base:
+            out, n = re.subn(re.escape(base), "[PATH]", out)
+            _inc(stats, "path", n)
+    out = _sub_count(
+        r"/home/[A-Za-z0-9_.-]+/[^\s`\"'<>)\]]*",
+        "[PATH]",
+        out,
+        stats,
+        "path",
+    )
+
+    # 5. Exact challenge terms (title, name, id, ...).
+    terms = {str(t).strip() for t in (extra_terms or []) if t and len(str(t).strip()) >= 3}
+    for term in sorted(terms, key=len, reverse=True):
+        out, n = re.subn(re.escape(term), "[CHALLENGE]", out, flags=re.IGNORECASE)
+        _inc(stats, "challenge_term", n)
+
+    # 6. CTF / competition keywords from config.
+    keywords = (cfg.get("consult") or {}).get("keywords") or []
+    for kw in sorted({str(k) for k in keywords if str(k).strip()}, key=len, reverse=True):
+        escaped = re.escape(kw)
+        if re.fullmatch(r"[A-Za-z0-9 _{}:-]+", kw):
+            pattern = rf"(?i)(?<![A-Za-z0-9_\[]){escaped}(?![A-Za-z0-9_\]])"
+            out, n = re.subn(pattern, "[REDACTED]", out)
+        else:
+            out, n = re.subn(escaped, "[REDACTED]", out)
+        _inc(stats, "ctf_keyword", n)
+
+    # Collapse accidental repeated markers mildly.
+    stats = {k: v for k, v in stats.items() if v}
+    return out, stats
+
+
+def _status_terms(cfg: dict[str, Any], cid: str) -> tuple[dict[str, Any] | None, list[str], list[str]]:
+    st = read_status(cfg, cid)
+    if not st:
+        return None, [], []
+    terms = [
+        st.get("title") or "",
+        st.get("name") or "",
+        st.get("id") or "",
+    ]
+    secrets = []
+    if st.get("flag"):
+        secrets.append(str(st["flag"]))
+    return st, [t for t in terms if t], secrets
+
+
+def cmd_sanitize(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    extra_terms: list[str] = []
+    secrets: list[str] = []
+    if args.challenge:
+        _, terms, sec = _status_terms(cfg, args.challenge)
+        extra_terms.extend(terms)
+        secrets.extend(sec)
+    extra_terms.extend(args.term or [])
+    secrets.extend(args.secret or [])
+    if args.text is not None:
+        raw = args.text
+    elif args.in_file and args.in_file != "-":
+        raw = Path(args.in_file).read_text(encoding="utf-8", errors="replace")
+    else:
+        raw = sys.stdin.read()
+    sanitized, stats = sanitize_text(raw, cfg, extra_terms=extra_terms, known_secrets=secrets)
+    if args.output:
+        Path(args.output).write_text(sanitized, encoding="utf-8")
+        print(f"wrote {args.output} (redactions={stats})", file=sys.stderr)
+    elif args.stats:
+        print(json.dumps({"sanitized": sanitized, "report": stats}, ensure_ascii=False, indent=2))
+    else:
+        sys.stdout.write(sanitized)
+    return 0
+
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _consult_paths(cfg: dict[str, Any]) -> tuple[Path, Path, Path]:
+    base = path_cfg(cfg, "consultant_dir")
+    req = base / "requests"
+    resp = base / "responses"
+    req.mkdir(parents=True, exist_ok=True)
+    resp.mkdir(parents=True, exist_ok=True)
+    return base, req, resp
+
+
+def create_request(
+    cfg: dict[str, Any],
+    cid: str,
+    question: str,
+    *,
+    notes_tail_chars: int = 4000,
+    extra_terms: list[str] | None = None,
+) -> dict[str, Any]:
+    ensure_runtime_dirs(cfg)
+    st, terms, secrets = _status_terms(cfg, cid)
+    cdir = challenge_dir(cfg, cid)
+    notes_path = cdir / "notes.md"
+    notes_tail = ""
+    if notes_path.is_file():
+        text = notes_path.read_text(encoding="utf-8", errors="replace")
+        notes_tail = text[-notes_tail_chars:]
+    raw = (
+        "Technical question:\n"
+        + (question.strip() or "(no explicit question; see sanitized notes)")
+        + "\n\n---\nRecent technical notes excerpt (sanitized):\n"
+        + (notes_tail.strip() or "(empty)")
+        + "\n"
+    )
+    all_terms = list(terms) + list(extra_terms or [])
+    sanitized_body, report = sanitize_text(raw, cfg, extra_terms=all_terms, known_secrets=secrets)
+    template = load_prompt(cfg, "consult_prompt.md")
+    outgoing = template.replace("{{REQUEST}}", sanitized_body).strip() + "\n"
+    # Final defensive pass in case template/concatenation introduced anything.
+    outgoing, report2 = sanitize_text(outgoing, cfg, extra_terms=all_terms, known_secrets=secrets)
+    for k, v in report2.items():
+        _inc(report, k, v)
+
+    base, req_dir, _ = _consult_paths(cfg)
+    stamp = _utc_stamp()
+    slug = slug_of(cid)
+    json_path = req_dir / f"{slug}-{stamp}.json"
+    txt_path = req_dir / f"{slug}-{stamp}.prompt.txt"
+    record = {
+        "ts": now_iso(),
+        "challenge_id": cid,
+        "question": question,
+        "request_file": str(json_path),
+        "prompt_file": str(txt_path),
+        "status": "pending",
+        "sanitizer_report": report,
+        "model_hint": (cfg.get("consult") or {}).get("model") or "",
+        "outgoing_prompt": outgoing,
+    }
+    atomic_write_json(json_path, record)
+    txt_path.write_text(outgoing, encoding="utf-8")
+    append_jsonl(
+        base / "pending.jsonl",
+        {
+            "ts": now_iso(),
+            "challenge_id": cid,
+            "request_file": str(json_path),
+            "prompt_file": str(txt_path),
+            "status": "pending",
+        },
+    )
+    try:
+        update_status(
+            cfg,
+            cid,
+            lambda s: s.__setitem__(
+                "consult_request",
+                {
+                    "ts": now_iso(),
+                    "request_file": str(json_path),
+                    "prompt_file": str(txt_path),
+                    "status": "pending",
+                    "sanitizer_report": report,
+                },
+            ),
+        )
+    except FileNotFoundError:
+        pass
+    log_event(cfg, "consult_request_created", challenge_id=cid, request_file=str(json_path), report=report)
+    return record
+
+
+def cmd_request(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    question = args.question or ""
+    if args.question_file:
+        question = Path(args.question_file).read_text(encoding="utf-8")
+    record = create_request(
+        cfg,
+        args.challenge,
+        question,
+        notes_tail_chars=args.notes_tail,
+        extra_terms=args.term,
+    )
+    print(f"request saved: {record['request_file']}")
+    print(f"sanitized prompt: {record['prompt_file']}")
+    print(f"redactions: {record['sanitizer_report']}")
+    if args.print_prompt:
+        print("--- sanitized prompt ---")
+        print(record["outgoing_prompt"])
+    return 0
+
+
+def _clean_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in (
+        "PI_SESSION_ID",
+        "PI_SESSION_FILE",
+        "PI_PROVIDER",
+        "PI_MODEL",
+        "PI_REASONING_LEVEL",
+        "PI_CODING_AGENT",
+        "AI_AGENT",
+    ):
+        env.pop(key, None)
+    env["PI_OFFLINE"] = "1"
+    env["PI_SKIP_VERSION_CHECK"] = "1"
+    env["PI_TELEMETRY"] = "0"
+    return env
+
+
+def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    consult_cfg = cfg.get("consult") or {}
+    model = str(consult_cfg.get("model") or "").strip()
+    provider = str(consult_cfg.get("provider") or "").strip()
+    if not model:
+        print(
+            "error: consultant model is not configured. Set [consult].model "
+            "(and provider if needed) in harness/config.toml first.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.request:
+        req_path = Path(args.request)
+        req = json.loads(req_path.read_text(encoding="utf-8"))
+        outgoing = req.get("outgoing_prompt") or Path(req["prompt_file"]).read_text(encoding="utf-8")
+        cid = req.get("challenge_id") or args.challenge or "unknown"
+    else:
+        if not args.challenge:
+            print("error: --challenge or --request is required", file=sys.stderr)
+            return 2
+        question = args.question or ""
+        if args.question_file:
+            question = Path(args.question_file).read_text(encoding="utf-8")
+        req = create_request(cfg, args.challenge, question)
+        outgoing = req["outgoing_prompt"]
+        req_path = Path(req["request_file"])
+        cid = args.challenge
+
+    pi = cfg.get("pi") or {}
+    exe = pi.get("executable") or "pi"
+    thinking = str(consult_cfg.get("thinking") or "high")
+    cmd = [exe]
+    if provider:
+        cmd += ["--provider", provider]
+    cmd += ["--model", model, "--thinking", thinking]
+    cmd += [
+        "--print",
+        "--no-session",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--no-tools",
+        "--no-approve",
+        "--offline",
+        "--",
+        outgoing,
+    ]
+    timeout = int(consult_cfg.get("timeout_sec", 300))
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(HARNESS_DIR),
+            env=_clean_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"error: consultant call timed out after {timeout}s", file=sys.stderr)
+        return 1
+    duration = round(time.monotonic() - t0, 2)
+    _, _, resp_dir = _consult_paths(cfg)
+    stamp = _utc_stamp()
+    resp_path = resp_dir / f"{slug_of(cid)}-{stamp}.md"
+    resp_path.write_text(proc.stdout or proc.stderr, encoding="utf-8")
+    meta_path = resp_path.with_suffix(".json")
+    atomic_write_json(
+        meta_path,
+        {
+            "ts": now_iso(),
+            "challenge_id": cid,
+            "request_file": str(req_path),
+            "response_file": str(resp_path),
+            "model": model,
+            "provider": provider,
+            "returncode": proc.returncode,
+            "duration_sec": duration,
+            "stderr_tail": (proc.stderr or "")[-2000:],
+        },
+    )
+    append_jsonl(
+        path_cfg(cfg, "consultant_dir") / "responses.jsonl",
+        {
+            "ts": now_iso(),
+            "challenge_id": cid,
+            "request_file": str(req_path),
+            "response_file": str(resp_path),
+            "returncode": proc.returncode,
+            "duration_sec": duration,
+        },
+    )
+    try:
+        update_status(
+            cfg,
+            cid,
+            lambda s: s.__setitem__(
+                "consult_request",
+                {
+                    "ts": now_iso(),
+                    "request_file": str(req_path),
+                    "response_file": str(resp_path),
+                    "status": "answered" if proc.returncode == 0 else "error",
+                },
+            ),
+        )
+    except FileNotFoundError:
+        pass
+    log_event(cfg, "consult_response", challenge_id=cid, response_file=str(resp_path), returncode=proc.returncode)
+    if proc.returncode != 0:
+        print(proc.stderr or "consultant call failed", file=sys.stderr)
+        return proc.returncode
+    print(proc.stdout)
+    print(f"\n[response saved: {resp_path}]", file=sys.stderr)
+    return 0
+
+
+def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    base = path_cfg(cfg, "consultant_dir")
+    pending = base / "pending.jsonl"
+    if not pending.exists():
+        print("no consult requests")
+        return 0
+    with pending.open("r", encoding="utf-8") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    for line in lines[-args.limit :]:
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        print(
+            f"{rec.get('ts')}  {rec.get('challenge_id')}  {rec.get('status')}  "
+            f"{rec.get('prompt_file')}"
+        )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="CTF harness anonymized consultant channel")
+    ap.add_argument("--config", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_san = sub.add_parser("sanitize", help="strip identifying details from text")
+    p_san.add_argument("--in", dest="in_file", default="-")
+    p_san.add_argument("--text", default=None)
+    p_san.add_argument("--challenge", default=None)
+    p_san.add_argument("--term", action="append", default=[])
+    p_san.add_argument("--secret", action="append", default=[])
+    p_san.add_argument("-o", "--output", default=None)
+    p_san.add_argument("--stats", action="store_true")
+    p_san.add_argument("--config", default=None)
+
+    p_req = sub.add_parser("request", help="build a sanitized consult request from a challenge")
+    p_req.add_argument("--challenge", required=True)
+    p_req.add_argument("--question", default="")
+    p_req.add_argument("--question-file", default=None)
+    p_req.add_argument("--notes-tail", type=int, default=4000)
+    p_req.add_argument("--term", action="append", default=[])
+    p_req.add_argument("--print-prompt", action="store_true")
+    p_req.add_argument("--config", default=None)
+
+    p_ask = sub.add_parser("ask", help="send a sanitized request via configured consultant model")
+    p_ask.add_argument("--challenge", default=None)
+    p_ask.add_argument("--request", default=None)
+    p_ask.add_argument("--question", default="")
+    p_ask.add_argument("--question-file", default=None)
+    p_ask.add_argument("--config", default=None)
+
+    p_pend = sub.add_parser("pending", help="list consult requests")
+    p_pend.add_argument("--limit", type=int, default=20)
+    p_pend.add_argument("--config", default=None)
+
+    # Allow top-level --config before subcommand.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    top_config = None
+    for i, tok in enumerate(argv):
+        if tok == "--config" and i + 1 < len(argv):
+            top_config = argv[i + 1]
+            break
+    args = ap.parse_args(argv)
+    cfg = load_config(top_config or getattr(args, "config", None))
+    if args.cmd == "sanitize":
+        return cmd_sanitize(args, cfg)
+    if args.cmd == "request":
+        return cmd_request(args, cfg)
+    if args.cmd == "ask":
+        return cmd_ask(args, cfg)
+    if args.cmd == "pending":
+        return cmd_pending(args, cfg)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
