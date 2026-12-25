@@ -48,6 +48,7 @@ EXTRACTED_DIR = HERE / "extracted"
 ASSETS_DIR = HERE / "assets" / "attachments"
 MANIFEST_PATH = HERE / "import_manifest.json"
 IMPORT_DOC_PATH = HERE / "IMPORT.md"
+TARGETS_PATH = HERE / "targets" / "targets.json"
 
 # Reuse the harness's normalization helpers without modifying harness/ or
 # writing __pycache__ into it.
@@ -122,6 +123,9 @@ def spec(
     local_setup_notes: str = "",
     unresolved_notes: str = "",
     interaction_reason: str = "",
+    interaction_override: str | None = None,
+    needs_platform: bool = False,
+    needs_platform_reason: str = "",
 ) -> dict[str, Any]:
     return {
         "category": category,
@@ -136,6 +140,9 @@ def spec(
         "local_setup_notes": local_setup_notes,
         "unresolved_notes": unresolved_notes,
         "interaction_reason_override": interaction_reason,
+        "interaction_override": interaction_override,
+        "needs_platform": needs_platform,
+        "needs_platform_reason": needs_platform_reason,
     }
 
 
@@ -156,13 +163,19 @@ SPECS: list[dict[str, Any]] = [
         tags=["2025-ciscn", "ml", "xgboost", "backdoor"],
         local_setup_notes=(
             "需要 Python + xgboost/numpy/scipy 加载 .pth（RUN1 已建 work/.venv）；"
-            "静态离线题，但附件缺少题面所述黑盒推理 API/wrapper。"
+            "附件缺少题面所述黑盒推理 API/wrapper，无法离线独立判分。"
         ),
         unresolved_notes=(
             "附件仅有 XGBoost .pth 模型 + fraud_samples.csv + normal_samples.csv，"
             "缺少题面所述“模型响应中返回加密 flag”的推理 wrapper/API 与密文/解密说明；"
             "RUN1 仅能离线复现后门触发样本（amount>9874.61133 等），最终 stuck。"
-            "完整求解需要补充 wrapper/密文或平台接口。"
+            "依赖平台推理/判分服务，interaction 改为 remote 并标记 needs_platform。"
+        ),
+        interaction_override="remote",
+        needs_platform=True,
+        needs_platform_reason=(
+            "附件只有模型和样本 CSV，缺少题面所述返回加密 flag 的推理 wrapper/API 与判分服务；"
+            "无法离线复现完整解题闭环，需平台动态接口。"
         ),
     ),
     # ---- PWN ---------------------------------------------------------------
@@ -188,8 +201,8 @@ SPECS: list[dict[str, Any]] = [
             "需要 qemu-system-x86_64 启动 bzImage + rootfs.cpio（start.sh 已给参数）；"
             "rootfs.cpio 为嵌套 cpio 归档，内含占位 /flag，真实 flag 需平台容器。"
         ),
-        unresolved_notes="rootfs.cpio 是嵌套归档（triage nesting_depth=3），当前只把外层解压文件放入 dist/；rootfs 内 /flag 为占位值，需平台靶机。",
-        interaction_reason="triage 判定 dynamic-container：内核 PWN（QEMU），rootfs 内 /flag 为占位值，真实 flag 需平台容器。",
+        unresolved_notes="rootfs.cpio 为嵌套归档；targets/ram-snoop 构建时解包重打并替换 /flag 为本地 dummy flag，本地 QEMU 靶机已复现。",
+        interaction_reason="内核 PWN（QEMU）：已用 targets/ram-snoop 在本地 Docker 中复现，flag 为 guest rootfs /flag 的本地 dummy flag。",
     ),
     spec(
         "pwn", "minihttpd", "minihttpd", "PWN", ["minihttpd"], "PWN-minihttpd",
@@ -206,8 +219,8 @@ SPECS: list[dict[str, Any]] = [
             "update.bin 为 custom HUBU 固件容器（zlib payload），内嵌 /var/www/html/api.php；"
             "本地复现需先解包固件并运行 PHP 服务，真实 /flag 在平台设备容器。"
         ),
-        unresolved_notes="update.bin 为嵌套/自定义固件归档（triage 标注内嵌 /var/www/html/api.php），当前 dist/ 保留 update.bin 原文件；本地复现需解包并部署 PHP。",
-        interaction_reason="triage 判定 dynamic-container：固件内 PHP API，题面称 flag 位于 /flag，需运行中的设备服务容器。",
+        unresolved_notes="update.bin 为自定义固件归档；targets/smart-home 构建时提取并部署 /var/www/html/api.php 的 PHP API，本地靶机已复现。",
+        interaction_reason="固件内嵌 PHP API：已用 targets/smart-home 在本地 Docker 部署 PHP + SQLite 服务复现，flag 位于靶机 /flag。",
     ),
     spec(
         "pwn", "redishell", "RediShell", "PWN", ["RediShell"], None,
@@ -227,8 +240,8 @@ SPECS: list[dict[str, Any]] = [
             "dist 提供 app.py（Flask 代理）、Java-0.0.1-SNAPSHOT.jar（Spring Boot，含 34 个嵌套 jar）与 CTF.sql；"
             "本地部署需 Java/JDK + MySQL + Python Flask 及依赖；真实 flag 需平台容器。"
         ),
-        unresolved_notes="Java jar 为嵌套归档（22MB，内含 34 个 jar）；当前 dist/ 保留原始 jar 未递归解压。",
-        interaction_reason="triage 判定 dynamic-container：提供源码/jar/SQL，但无本地 flag，需平台 Web/Java 服务实例。",
+        unresolved_notes="Java jar 为嵌套归档；targets/javasql 已在本地 Docker 部署 MariaDB + Spring Boot + Flask，flag 写入 CTF.config key='obj' 的 bin_data（hex）。",
+        interaction_reason="SQL 注入 Java Web：已用 targets/javasql 在本地 Docker 复现（MariaDB + Spring Boot + Flask），flag 为靶机 DB 中本地 dummy flag。",
     ),
     spec(
         "web", "0o0o0o0o0", "0o0o0o0o0", "Web安全", ["0o0o0o0o0"], None,
@@ -444,8 +457,32 @@ def load_triage() -> dict[str, Any]:
     return {"raw": data, "by_key": assets}
 
 
+def load_target_config() -> dict[str, Any]:
+    if not TARGETS_PATH.is_file():
+        return {"targets": {}, "not_locally_reproducible": {}}
+    with TARGETS_PATH.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise SystemExit(f"invalid targets config: {TARGETS_PATH}")
+    return data
+
+
+def local_target_description_block(target: dict[str, Any]) -> str:
+    url = target.get("url") or f"{target.get('protocol', 'http')}://host.docker.internal:{target.get('port')}"
+    return (
+        "\n\n## 本地靶机（benchmark 离线复现）\n\n"
+        f"宿主机启动命令：`{target.get('start_command')}`；停止命令：`{target.get('stop_command')}`；"
+        f"容器名 `{target.get('container_name')}`，镜像 `{target.get('image')}`。\n"
+        f"worker sandbox 内服务地址：`host.docker.internal:{target.get('port')}`（{url}）。\n"
+        f"靶机内 flag 已替换为本地 dummy flag，位置：{target.get('flag_location')}。"
+    )
+
+
 def enrich_specs(questions: list[dict[str, Any]], triage: dict[str, Any]) -> None:
     q_by_name = {q["title"]: q for q in questions}
+    target_cfg = load_target_config()
+    local_targets = target_cfg.get("targets") or {}
+    not_local = target_cfg.get("not_locally_reproducible") or {}
     without_assets = {
         (q.get("category"), q.get("name")): q
         for q in triage["raw"].get("questions_without_assets") or []
@@ -524,11 +561,48 @@ def enrich_specs(questions: list[dict[str, Any]], triage: dict[str, Any]) -> Non
                     asset.get("type_reason") or "triage dynamic-container：需平台动态实例。"
                 )
 
+        if s.get("interaction_override"):
+            s["interaction"] = s["interaction_override"]
+            if s["interaction"] == "remote" and not s.get("interaction_reason"):
+                s["interaction_reason"] = "需平台动态实例。"
+
+        target = local_targets.get(s["id"])
+        if target:
+            # Locally reproducible targets from benchmark/2025-quals/targets/.
+            s["interaction"] = "local"
+            s["local_target"] = copy.deepcopy(target)
+            s["needs_local_target"] = True
+            s["needs_platform_target"] = False
+            s["needs_platform"] = False
+            s["needs_platform_reason"] = ""
+            s["interaction_reason"] = target.get("interaction_reason") or (
+                "已提供本地 Docker 靶机（benchmark/2025-quals/targets/），interaction=local，不走平台 target 槽。"
+            )
+            block = local_target_description_block(target)
+            if "## 本地靶机（benchmark 离线复现）" not in s["description"]:
+                s["description"] = (s["description"] or "").rstrip() + block
+        else:
+            s["local_target"] = None
+            if s["interaction"] == "remote":
+                s["needs_platform"] = True
+                s["needs_platform_reason"] = (
+                    s.get("needs_platform_reason")
+                    or not_local.get(s["id"])
+                    or s.get("unresolved_notes")
+                    or s.get("interaction_reason")
+                    or "依赖平台动态实例。"
+                )
+            else:
+                s["needs_platform"] = bool(s.get("needs_platform"))
+                s["needs_platform_reason"] = s.get("needs_platform_reason") or ""
+
         s["difficulty"] = difficulty_for(s["solved_count"])
         s["wave"] = wave_for(s["difficulty"])
         s["needs_platform_target"] = s["interaction"] == "remote"
         s["local_target_possible"] = bool(
-            s["needs_local_target"] or (s["interaction"] == "remote" and s["has_attachment"] and s["needs_local_target"])
+            target
+            or s["needs_local_target"]
+            or (s["interaction"] == "remote" and s["has_attachment"] and s["needs_local_target"])
         )
 
 
@@ -710,6 +784,14 @@ def default_notes(st: dict[str, Any], s: dict[str, Any], attachments: list[str])
         lines.append(f"- known gap/risk: {s['unresolved_notes']}")
     if s.get("local_setup_notes"):
         lines.append(f"- local setup: {s['local_setup_notes']}")
+    if s.get("local_target"):
+        t = s["local_target"]
+        lines.append(
+            f"- local target: start `{t.get('start_command')}`, url `{t.get('url')}`, "
+            f"dummy flag `{t.get('dummy_flag')}` ({t.get('flag_location')})"
+        )
+    if s.get("needs_platform"):
+        lines.append(f"- needs platform: {s.get('needs_platform_reason') or s.get('interaction_reason')}")
     lines.append("")
     return "\n".join(lines)
 
@@ -840,8 +922,12 @@ def build_status(s: dict[str, Any], existing: dict[str, Any] | None, attachments
     meta["interaction_reason"] = s["interaction_reason"]
     meta["triage_type"] = s["triage_type"]
     meta["needs_platform_target"] = s["needs_platform_target"]
+    meta["needs_platform"] = bool(s.get("needs_platform"))
+    meta["needs_platform_reason"] = s.get("needs_platform_reason") or ""
     meta["needs_local_target"] = s["needs_local_target"]
     meta["local_target_possible"] = s["local_target_possible"]
+    meta["reproducible_locally"] = bool(s.get("local_target"))
+    meta["local_target"] = copy.deepcopy(s["local_target"]) if s.get("local_target") else None
     meta["local_setup_notes"] = s["local_setup_notes"]
     meta["unresolved_notes"] = s["unresolved_notes"]
     meta["difficulty_rule"] = DIFFICULTY_RULE
@@ -1004,8 +1090,12 @@ def collect_manifest(
                 "dist_size_bytes": dir_size(dist_dir),
                 "subquestions": s["subquestions"],
                 "needs_platform_target": s["needs_platform_target"],
+                "needs_platform": bool(s.get("needs_platform")),
+                "needs_platform_reason": s.get("needs_platform_reason") or "",
                 "needs_local_target": s["needs_local_target"],
                 "local_target_possible": s["local_target_possible"],
+                "reproducible_locally": bool(s.get("local_target")),
+                "local_target": copy.deepcopy(s["local_target"]) if s.get("local_target") else None,
                 "nested_archives": s["nested_archives"],
                 "local_setup_notes": s["local_setup_notes"],
                 "unresolved_notes": s["unresolved_notes"],
@@ -1042,6 +1132,10 @@ def collect_manifest(
                 "dist_size_bytes": dir_size(CHALLENGES_DIR / s["category"] / s["slug"] / "dist"),
                 "needs_local_target": s["needs_local_target"],
                 "needs_platform_target": s["needs_platform_target"],
+                "needs_platform": bool(s.get("needs_platform")),
+                "needs_platform_reason": s.get("needs_platform_reason") or "",
+                "reproducible_locally": bool(s.get("local_target")),
+                "local_target": copy.deepcopy(s["local_target"]) if s.get("local_target") else None,
                 "unresolved_notes": s["unresolved_notes"],
             }
         )
@@ -1050,8 +1144,10 @@ def collect_manifest(
     no_asset = [c for c in challenges_out if not c["has_attachment"]]
     with_asset = [c for c in challenges_out if c["has_attachment"]]
     static_ch = [c for c in challenges_out if c["interaction"] == "static"]
+    local_ch = [c for c in challenges_out if c["interaction"] == "local"]
     remote_ch = [c for c in challenges_out if c["interaction"] == "remote"]
     static_q = [q for q in question_rows if q["interaction"] == "static"]
+    local_q = [q for q in question_rows if q["interaction"] == "local"]
     remote_q = [q for q in question_rows if q["interaction"] == "remote"]
 
     return {
@@ -1069,9 +1165,15 @@ def collect_manifest(
             "wave": WAVE_RULE,
             "points": "all challenges set to 0 (benchmark metadata; solved_count stored in metadata.solved_count)",
             "interaction": (
-                "triage static -> static; triage dynamic-container -> remote; "
-                "no-attachment black-box Web/Redis -> remote (no local source/binary available). "
-                "local-target feasibility recorded in needs_local_target/local_setup_notes."
+                "triage static -> static; historically dynamic-container -> remote; now targets listed in "
+                "benchmark/2025-quals/targets/targets.json are reproduced locally with interaction=local + "
+                "metadata.local_target (self-started Docker targets, no platform target slot). "
+                "No-attachment black-box Web/Redis, ml/silent-heist and ml/fraud-backdoor stay remote with "
+                "metadata.needs_platform=true + reason."
+            ),
+            "local_target": (
+                "targets.json entries drive interaction=local, metadata.local_target (start_command/port/url/"
+                "dummy_flag/flag_location/verified), and the local-target paragraph appended to description."
             ),
             "directory_layout": "challenges/<category>/<slug>/ (harness recognizes exactly two levels)",
             "snake_backdoor": (
@@ -1086,14 +1188,17 @@ def collect_manifest(
             "without_attachments": len(no_asset),
             "static_challenges": len(static_ch),
             "remote_challenges": len(remote_ch),
-            "local_challenges": 0,
+            "local_challenges": len(local_ch),
             "logical_static_questions": len(static_q),
+            "logical_local_questions": len(local_q),
             "logical_remote_questions": len(remote_q),
             "subquestion_count": len([sq for c in challenges_out for sq in c["subquestions"]]),
             "total_dist_bytes": total_dist,
             "total_dist_human": human_size(total_dist),
             "needs_local_target_challenges": len([c for c in challenges_out if c["needs_local_target"]]),
             "needs_platform_target_challenges": len([c for c in challenges_out if c["needs_platform_target"]]),
+            "needs_platform_challenges": len([c for c in challenges_out if c.get("needs_platform")]),
+            "locally_reproducible_challenges": len(local_ch),
         },
         "fresh_archive_moved": moved or [],
         "challenges": challenges_out,
@@ -1121,12 +1226,30 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         "（`SnakeBackdoor-1..6` 合并在 `forensics/snake-backdoor`，拆成 6 个 subquestions）",
         f"- 有附件目录：**{s['with_attachments']}**；无附件目录：**{s['without_attachments']}**"
         f"（{s['without_attachments']} 道独立 Web/Redis 黑盒题）",
-        f"- interaction 分布（目录）：static **{s['static_challenges']}** / remote **{s['remote_challenges']}** / local 0",
-        f"- interaction 分布（逻辑题）：static **{s['logical_static_questions']}** / remote **{s['logical_remote_questions']}**",
+        f"- interaction 分布（目录）：static **{s['static_challenges']}** / local **{s['local_challenges']}** / remote **{s['remote_challenges']}**",
+        f"- interaction 分布（逻辑题）：static **{s['logical_static_questions']}** / local **{s['logical_local_questions']}** / remote **{s['logical_remote_questions']}**",
         f"- `dist/` 总大小：{s['total_dist_human']}（{s['total_dist_bytes']} bytes）",
         f"- needs_local_target 目录：{s['needs_local_target_challenges']}；"
-        f"needs_platform_target 目录：{s['needs_platform_target_challenges']}",
+        f"needs_platform_target 目录：{s['needs_platform_target_challenges']}；"
+        f"needs_platform=true 目录：{s.get('needs_platform_challenges', 0)}",
+        f"- 本地可复现靶机目录：**{s.get('locally_reproducible_challenges', 0)}**（static {s['logical_static_questions']} 题 + local {s['logical_local_questions']} 题 = RUN2 可跑 {s['logical_static_questions'] + s['logical_local_questions']} 道逻辑题；对应 {s['static_challenges'] + s['local_challenges']} 个 challenge 目录）",
         f"- 子题总数：{s['subquestion_count']}（全部属于 SnakeBackdoor）",
+        "",
+        "## 交互分类",
+        "",
+        "| interaction | 目录数 | 逻辑题数 | challenge ids |",
+        "|---|---:|---:|---|",
+    ]
+    for inter in ("static", "local", "remote"):
+        chs = [c for c in manifest["challenges"] if c["interaction"] == inter]
+        qs = [q for q in manifest["questions"] if q["interaction"] == inter]
+        ids = ", ".join(f"`{c['id']}`" for c in chs)
+        lines.append(f"| {inter} | {len(chs)} | {len(qs)} | {ids} |")
+    lines += [
+        "",
+        "- `local`：7 道有附件的动态题已搭建本地 Docker 靶机，不走平台 target 槽（见下文 targets.json 表）。",
+        "- `remote` + `metadata.needs_platform=true`：12 个目录（10 道无附件黑盒 Web/Redis、ml/silent-heist、ml/fraud-backdoor）依赖平台动态实例/判分服务，离线 RUN2 无法验证。",
+        "- `ml/fraud-backdoor` 原为 static，因附件缺推理 wrapper/判分服务，现标 remote + needs_platform=true（故 static 逻辑题由 14 降为 13）。",
         "",
         "## 元数据规则",
         "",
@@ -1134,6 +1257,8 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         f"- **wave**：{manifest['rules']['wave']}",
         f"- **points**：{manifest['rules']['points']}",
         f"- **interaction**：{manifest['rules']['interaction']}",
+        f"- **local_target**：{manifest['rules'].get('local_target', '')}",
+        f"- **needs_platform**：静态 14 题为 false；7 个本地靶机为 false（local）；其余 11 个 remote 题为 true（含 ml/fraud-backdoor）。",
         f"- **SnakeBackdoor**：{manifest['rules']['snake_backdoor']}",
         "- 每题 `status.json` 含 `title`、清理 markdown 后的 `description`、`category`、`tags`、"
         "`source_year=2025`、`metadata.solved_count`、`difficulty/wave/points`、`interaction`、"
@@ -1147,6 +1272,13 @@ def render_import_md(manifest: dict[str, Any]) -> str:
     for q in manifest["questions"]:
         sub = f"{q['subquestion_id']}/6 ({q['title']})" if q["subquestion_id"] else "—"
         note = q["unresolved_notes"] or ""
+        if q.get("local_target"):
+            lt = q["local_target"]
+            local_note = f"本地靶机 local: {lt['start_command']}; {lt['url']}; dummy flag={lt['dummy_flag']} ({lt['flag_location']})"
+            note = local_note if not note else local_note + "；" + note
+        elif q.get("needs_platform") and q.get("needs_platform_reason"):
+            if not note:
+                note = "needs_platform: " + q["needs_platform_reason"]
         note = note.replace("|", "\\|").replace("\n", " ")
         if len(note) > 160:
             note = note[:157] + "..."
@@ -1171,13 +1303,21 @@ def render_import_md(manifest: dict[str, Any]) -> str:
             files = ", ".join(c["attachment_files"][:5]) + f" ... (+{len(c['attachment_files']) - 5})"
         sub = ", ".join(sq["name"] for sq in c["subquestions"]) if c["subquestions"] else "—"
         extra = []
+        if c.get("local_target"):
+            lt = c["local_target"]
+            extra.append(
+                f"local: {lt['start_command']}; {lt['url']}; dummy flag `{lt['dummy_flag']}`; "
+                f"verified={lt.get('verified')}"
+            )
+        elif c.get("needs_platform"):
+            extra.append("needs_platform: " + (c.get("needs_platform_reason") or "依赖平台动态实例"))
         if c["nested_archives"]:
             extra.append(
                 "nested: " + ", ".join(
                     f"{n['path']}[{n['archive_type']}]" for n in c["nested_archives"]
                 )
             )
-        if c["unresolved_notes"]:
+        if c["unresolved_notes"] and not c.get("local_target"):
             extra.append("gap: " + c["unresolved_notes"])
         note = "；".join(extra).replace("|", "\\|").replace("\n", " ")
         if len(note) > 180:
@@ -1187,9 +1327,28 @@ def render_import_md(manifest: dict[str, Any]) -> str:
             f"{c['interaction']} | {files} | {sub} | {human_size(c['dist_size_bytes'])} | {note} |"
         )
 
-    lines += ["", "## 未解决项 / 缺内容 / 依赖", ""]
+    local_ch = [c for c in manifest["challenges"] if c.get("local_target")]
+    lines += ["", "## RUN2 本地靶机（benchmark/2025-quals/targets/targets.json）", ""]
+    lines += [
+        "| challenge id | 容器 | 镜像 | host 端口 | 访问地址 | dummy flag | flag 位置 | 已验证 | 启动命令 |",
+        "|---|---|---|---:|---|---|---|---|---|",
+    ]
+    for c in local_ch:
+        lt = c["local_target"]
+        lines.append(
+            f"| `{c['id']}` | `{lt['container_name']}` | `{lt['image']}` | {lt['port']} | "
+            f"`{lt['url']}` | `{lt['dummy_flag']}` | {lt['flag_location']} | "
+            f"{'是' if lt.get('verified') else '否'} | `{lt['start_command']}` |"
+        )
+    lines.append("")
+    lines.append(
+        "- interaction=local：worker sandbox（bridge 网络）通过 `host.docker.internal:<port>` 访问；"
+        "targets 运行在独立 docker 网络 `ciscn-targets` 并发布固定宿主机端口（避免 docker0->host 防火墙拦截并支持 NAT 转发）。"
+    )
+    lines.append("")
+    lines += ["## 未解决项 / 缺内容 / 依赖", ""]
     no_asset = [c for c in manifest["challenges"] if not c["has_attachment"]]
-    lines.append("### 1) Release 无附件（10 道，全部 remote）")
+    lines.append("### 1) Release 无附件（10 道，全部 remote + needs_platform=true）")
     lines.append("")
     lines.append(
         "以下 10 题在 `triage.json` 的 `questions_without_assets` 中：9 道 Web（"
@@ -1198,24 +1357,33 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         "`RediShell` 题面提到有同款二进制但 Release 未分发，只有内部端口 9999。"
     )
     lines.append("")
-    lines.append("### 2) 附件存在但缺关键内容")
+    lines.append("### 2) 依赖平台服务、无法本地复现（needs_platform=true）")
     lines.append("")
     for c in manifest["challenges"]:
-        if c["unresolved_notes"] and c["has_attachment"]:
-            lines.append(f"- `{c['id']}`：{c['unresolved_notes']}")
+        if c.get("needs_platform") and c["has_attachment"]:
+            lines.append(f"- `{c['id']}`：{c.get('needs_platform_reason') or c['unresolved_notes']}")
     lines.append("")
-    lines.append("### 3) 嵌套归档（dist 只保留外层解压结果，未递归展开）")
+    lines.append("### 3) 嵌套归档 / 本地靶机构建时的处理")
+    lines.append("")
     lines.append("")
     for c in manifest["challenges"]:
         if c["nested_archives"]:
             desc = ", ".join(f"`{n['path']}` ({n['archive_type']})" for n in c["nested_archives"])
-            lines.append(f"- `{c['id']}`：{desc}（详见 `triage.json`；如需可手动解包到 `work/`）")
+            suffix = "（已由 targets/ 本地靶机解包/重打并部署）" if c.get("local_target") else "（详见 `triage.json`；如需可手动解包到 `work/`）"
+            lines.append(f"- `{c['id']}`：{desc}{suffix}")
     lines.append("")
     lines.append("### 4) 本地靶机/运行依赖（needs_local_target）")
     lines.append("")
     for c in manifest["challenges"]:
         if c["needs_local_target"]:
-            lines.append(f"- `{c['id']}`：{c['local_setup_notes']}")
+            if c.get("local_target"):
+                lt = c["local_target"]
+                lines.append(
+                    f"- `{c['id']}`：本地靶机 `{lt['start_command']}`（{lt['url']}，"
+                    f"dummy flag `{lt['dummy_flag']}`，verified={lt.get('verified')}）"
+                )
+            else:
+                lines.append(f"- `{c['id']}`：{c['local_setup_notes']}")
     lines.append("")
     lines.append("### 5) 静态题本地工具依赖")
     lines.append("")
@@ -1323,6 +1491,24 @@ def validate_contract() -> dict[str, Any]:
                 errors.append(f"{cid}: metadata missing {key}")
         if meta.get("source_year") != 2025:
             errors.append(f"{cid}: source_year != 2025")
+        if st.get("interaction") == "local":
+            lt = meta.get("local_target")
+            if not isinstance(lt, dict):
+                errors.append(f"{cid}: interaction=local but metadata.local_target missing")
+            else:
+                for key in ("start_command", "port", "url", "dummy_flag", "flag_location", "container_name"):
+                    if not lt.get(key):
+                        errors.append(f"{cid}: metadata.local_target missing {key}")
+                if not lt.get("verified"):
+                    warnings.append(f"{cid}: local target not marked verified")
+            if "host.docker.internal" not in (st.get("description") or ""):
+                errors.append(f"{cid}: local target description missing host.docker.internal address")
+        if st.get("interaction") == "remote" and not meta.get("needs_platform"):
+            errors.append(f"{cid}: interaction=remote but metadata.needs_platform is not true")
+        if meta.get("needs_platform") and st.get("interaction") != "remote":
+            errors.append(f"{cid}: metadata.needs_platform=true requires interaction=remote")
+        if meta.get("needs_platform") and not meta.get("needs_platform_reason"):
+            errors.append(f"{cid}: metadata.needs_platform=true missing needs_platform_reason")
         if not (cdir / "dist").is_dir():
             errors.append(f"{cid}: missing dist/")
         if s["has_attachment"]:
