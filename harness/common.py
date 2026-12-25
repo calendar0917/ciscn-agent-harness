@@ -762,6 +762,22 @@ def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
         st["last_summary"] = None
     if "last_next_steps" not in st:
         st["last_next_steps"] = None
+    if not isinstance(st.get("attempt_history"), list):
+        st["attempt_history"] = []
+    if "last_failure_type" not in st:
+        st["last_failure_type"] = None
+    if "auto_retry_scheduled" not in st:
+        st["auto_retry_scheduled"] = None
+    if "next_retry_at" not in st:
+        st["next_retry_at"] = None
+    if "infra_failures" not in st or st.get("infra_failures") is None:
+        st["infra_failures"] = 0
+    if "consult_extra_attempts_left" not in st or st.get("consult_extra_attempts_left") is None:
+        st["consult_extra_attempts_left"] = 0
+    if "next_strategy" not in st:
+        st["next_strategy"] = None
+    if "consult_advice" not in st:
+        st["consult_advice"] = None
     if "tokens_total" not in st or st.get("tokens_total") is None:
         st["tokens_total"] = int((st.get("last_usage") or {}).get("totalTokens") or 0) if isinstance(st.get("last_usage"), dict) else 0
     return st
@@ -965,11 +981,298 @@ def inspect_activity(cdir: Path) -> dict[str, Any]:
                             open_tools.pop(str(call_id), None)
         except Exception:
             pass
+    now = time.time()
+    open_starts = [ts for ts in open_tools.values() if ts is not None]
+    oldest_age = max(0.0, now - min(open_starts)) if open_starts else None
+    newest_age = max(0.0, now - max(open_starts)) if open_starts else None
     return {
         "last_ts": last_ts,
         "in_flight": bool(open_tools),
         "open_tools": len(open_tools),
+        "open_tool_starts": open_starts,
+        "oldest_inflight_age": oldest_age,
+        "newest_inflight_age": newest_age,
     }
+
+
+def upsert_attempt_history(st: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """Insert or update one attempt_history entry keyed by `attempt`."""
+    hist = st.get("attempt_history")
+    if not isinstance(hist, list):
+        hist = []
+    try:
+        attempt = int(entry.get("attempt") or st.get("attempts") or 1)
+    except (TypeError, ValueError):
+        attempt = 1
+    entry = dict(entry)
+    entry["attempt"] = attempt
+    for i, item in enumerate(hist):
+        if isinstance(item, dict):
+            try:
+                same = int(item.get("attempt") or 0) == attempt
+            except (TypeError, ValueError):
+                same = False
+            if same:
+                merged = dict(item)
+                merged.update({k: v for k, v in entry.items() if v is not None or k in (
+                    "last_error", "summary", "next_steps", "flag_candidate", "finished_at",
+                    "consult", "rejected_flags",
+                )})
+                hist[i] = merged
+                st["attempt_history"] = hist
+                return merged
+    hist.append(entry)
+    st["attempt_history"] = hist
+    return entry
+
+
+def extract_rejected_flags(st: dict[str, Any], ledger_records: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Collect rejected flag candidates from status flags and/or ledger records."""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in st.get("flags") or []:
+        if not isinstance(item, dict):
+            continue
+        flag = str(item.get("flag") or "").strip()
+        if not flag or item.get("verified"):
+            continue
+        reason = str(item.get("reason") or "")
+        if reason and any(k in reason.lower() for k in ("reject", "format", "does not match", "prefix", "invalid")):
+            key = (str(item.get("id") or "main"), flag)
+            if key not in seen:
+                seen.add(key)
+                out.append({"id": key[0], "flag": flag, "reason": reason})
+    for rec in ledger_records or []:
+        if not isinstance(rec, dict) or rec.get("valid"):
+            continue
+        flag = str(rec.get("flag") or "").strip()
+        if not flag:
+            continue
+        sid = str(rec.get("sub_id") or "main")
+        key = (sid, flag)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": sid, "flag": flag, "reason": str(rec.get("reason") or "flag rejected")})
+    return out
+
+
+def select_attempt_thinking(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> str:
+    override = st.get("thinking") or st.get("thinking_override")
+    if override:
+        return str(override)
+    pi_thinking = str((cfg.get("pi") or {}).get("thinking") or "high")
+    sched = cfg.get("scheduling") or {}
+    levels = sched.get("attempt_thinking")
+    if not levels:
+        return pi_thinking
+    if isinstance(levels, str):
+        levels = [levels]
+    levels = [str(x) for x in levels if str(x).strip()]
+    if not levels:
+        return pi_thinking
+    if attempt is None:
+        try:
+            attempt = int(st.get("attempts") or 1)
+        except (TypeError, ValueError):
+            attempt = 1
+    idx = min(max(1, int(attempt)) - 1, len(levels) - 1)
+    return levels[idx]
+
+
+def select_attempt_model(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> str:
+    override = st.get("model") or st.get("model_override")
+    if override:
+        return str(override)
+    pi_model = str((cfg.get("pi") or {}).get("model") or "")
+    sched = cfg.get("scheduling") or {}
+    models = sched.get("attempt_models")
+    if not models:
+        return pi_model
+    if isinstance(models, str):
+        models = [models]
+    models = [str(x) for x in models if str(x).strip()]
+    if not models:
+        return pi_model
+    if attempt is None:
+        try:
+            attempt = int(st.get("attempts") or 1)
+        except (TypeError, ValueError):
+            attempt = 1
+    idx = min(max(1, int(attempt)) - 1, len(models) - 1)
+    return models[idx] or pi_model
+
+
+def effective_budget(base: float, multiplier: float, attempt: int) -> float:
+    """Per-attempt budget = base * multiplier^(attempt-1)."""
+    try:
+        base_f = float(base or 0)
+    except (TypeError, ValueError):
+        base_f = 0.0
+    if base_f <= 0:
+        return 0.0
+    try:
+        mult = float(multiplier or 1.0)
+    except (TypeError, ValueError):
+        mult = 1.0
+    if mult <= 0:
+        mult = 1.0
+    try:
+        att = max(1, int(attempt or 1))
+    except (TypeError, ValueError):
+        att = 1
+    return base_f * (mult ** (att - 1))
+
+
+def classify_failure(
+    st: dict[str, Any],
+    *,
+    result: dict[str, Any] | None = None,
+    kill_reason: str | None = None,
+    exit_code: int | None = None,
+    rejected_flags: list[dict[str, Any]] | None = None,
+) -> str:
+    """Classify why the latest attempt did not fully solve (or solved/partial)."""
+    result = result if isinstance(result, dict) else {}
+    status = str(st.get("status") or "").lower()
+    if status == "solved":
+        return "solved"
+    if status == "abandoned":
+        return "abandoned"
+    if status == "waiting_target":
+        return "waiting_target"
+    if status == "partial":
+        return "partial_incomplete"
+
+    last_error = str(st.get("last_error") or "")
+    low_err = last_error.lower()
+    kr = str(kill_reason or "").lower()
+    diag = result.get("sandbox_exit_diagnostics") or st.get("sandbox_exit_diagnostics") or {}
+    sandbox = result.get("sandbox") if isinstance(result.get("sandbox"), dict) else {}
+    structured = result.get("structured_result") if isinstance(result.get("structured_result"), dict) else {}
+    rejected = rejected_flags
+    if rejected is None:
+        rejected = extract_rejected_flags(st)
+
+    # Infrastructure / sandbox failures (do not consume normal attempt quota).
+    if (
+        sandbox.get("failure")
+        or st.get("sandbox_failure")
+        or "sandbox error:" in low_err
+        or "sandbox container failed" in low_err
+        or "sandbox startup timeout" in low_err
+    ):
+        return "sandbox_infra"
+    budget_stopped = bool(result.get("budget_exceeded")) or "budget exceeded" in low_err
+    timeout_stopped = bool(result.get("timed_out")) or "pi timeout" in low_err or "hard-timeout" in low_err or "hard timeout" in low_err
+    killed_by_worker = bool(result.get("killed_by_worker"))
+    if isinstance(diag, dict) and diag:
+        if (diag.get("oom_killed") is True or diag.get("exit_code") == 137 or diag.get("error")) and not budget_stopped and not timeout_stopped:
+            return "sandbox_infra"
+    rc = result.get("returncode") if "returncode" in result else exit_code
+    if rc == 137 and not budget_stopped and not timeout_stopped and not killed_by_worker:
+        return "sandbox_infra"
+
+    if budget_stopped or (
+        "budget" in low_err and ("token" in low_err or "wall" in low_err)
+    ):
+        return "budget"
+    if "stall" in kr or "stalled" in low_err or "stalled" in kr:
+        return "stall"
+    if timeout_stopped or "hard-timeout" in kr or "hard timeout" in kr or "timeout" in kr:
+        return "wall_timeout"
+
+    if rejected:
+        return "flag_format_rejected"
+    if any(k in low_err for k in ("flag rejected", "flag does not match", "flag format", "required prefix")):
+        return "flag_format_rejected"
+    if str(structured.get("status") or "").lower() == "stuck":
+        return "worker_reported_stuck"
+    if "without structured result" in low_err or "no structured result" in low_err:
+        return "no_result"
+    if (
+        result.get("error_message")
+        or str(result.get("stop_reason") or "").lower() in ("error", "aborted")
+        or result.get("settled_aborted") is True
+        or result.get("retry_errors")
+        or "pi error:" in low_err
+    ):
+        return "pi_error"
+    if rc not in (None, 0) and not result.get("waiting_target_interrupted"):
+        return "pi_error"
+    if status == "stuck":
+        return "worker_reported_stuck"
+    return "unknown"
+
+
+def docker_inspect(cfg: dict[str, Any], name: str, *, timeout: float | None = None) -> dict[str, Any]:
+    """Best-effort `docker inspect <name>` collecting State exit/OOM diagnostics."""
+    out: dict[str, Any] = {
+        "container": name,
+        "ok": False,
+        "returncode": None,
+        "exit_code": None,
+        "oom_killed": None,
+        "error": None,
+        "status": None,
+        "running": None,
+    }
+    if not name:
+        return out
+    sb = get_sandbox_config(cfg)
+    tmo = float(timeout if timeout is not None else sb.get("stop_timeout_sec", 10))
+    try:
+        res = subprocess.run(
+            ["docker", "inspect", name],
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, tmo),
+        )
+        out["returncode"] = res.returncode
+        if res.returncode != 0:
+            out["error"] = ((res.stderr or res.stdout or "").strip() or "docker inspect failed")[:500]
+            return out
+        data = json.loads(res.stdout or "[]")
+        item = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+        state = item.get("State") if isinstance(item, dict) else {}
+        state = state if isinstance(state, dict) else {}
+        out.update(
+            {
+                "ok": True,
+                "exit_code": state.get("ExitCode"),
+                "oom_killed": state.get("OOMKilled"),
+                "error": state.get("Error") or None,
+                "status": state.get("Status"),
+                "running": state.get("Running"),
+                "started_at": state.get("StartedAt"),
+                "finished_at": state.get("FinishedAt"),
+                "raw_state": state,
+            }
+        )
+        return out
+    except FileNotFoundError:
+        out["error"] = "docker executable not found"
+    except subprocess.TimeoutExpired:
+        out["error"] = f"docker inspect timed out after {tmo:g}s"
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
+
+
+def cleanup_agent_dir_path(path: str | os.PathLike[str] | None) -> bool:
+    """Remove a per-container temporary pi config dir (ciscn-sbx-pi-*)."""
+    if not path:
+        return False
+    try:
+        p = Path(path)
+        if not p.name.startswith("ciscn-sbx-pi-"):
+            return False
+        if p.exists() and p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def summarize_notes(text: str, limit: int = 6000) -> str:

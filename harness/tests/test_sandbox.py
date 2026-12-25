@@ -49,6 +49,7 @@ cont.mkdir(parents=True, exist_ok=True)
 def rm_container(name):
     cf = cont / name
     pf = cont / (name + ".pid")
+    inf = cont / (name + ".inspect.json")
     if pf.exists():
         try:
             pid = int(pf.read_text())
@@ -63,6 +64,10 @@ def rm_container(name):
         cf.unlink()
     except Exception:
         pass
+    try:
+        inf.unlink()
+    except Exception:
+        pass
 
 if not args:
     sys.exit(1)
@@ -73,8 +78,26 @@ if args[0] == "rm":
     sys.exit(0)
 if args[0] == "ps":
     for p in sorted(cont.iterdir()):
-        if p.is_file() and not p.name.endswith(".pid"):
+        if p.is_file() and not p.name.endswith(".pid") and not p.name.endswith(".inspect.json"):
             print(p.name)
+    sys.exit(0)
+if args[0] == "inspect":
+    name = args[-1]
+    inf = cont / (name + ".inspect.json")
+    cf = cont / name
+    state = {"Status": "exited", "Running": False, "ExitCode": 0, "OOMKilled": False, "Error": "", "StartedAt": "", "FinishedAt": ""}
+    if inf.exists():
+        try:
+            state.update(json.loads(inf.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    elif cf.exists():
+        state["Running"] = True
+        state["Status"] = "running"
+    else:
+        print(f"Error: No such object: {name}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps([{"Name": "/" + name, "State": state}]))
     sys.exit(0)
 if args[0] == "run":
     name = ""
@@ -102,6 +125,22 @@ if args[0] == "run":
     proc = subprocess.Popen([pi, *cmd_args])
     (cont / (name + ".pid")).write_text(str(proc.pid), encoding="utf-8")
     rc = proc.wait()
+    exit_code = 128 + (-rc) if rc < 0 else rc
+    try:
+        (cont / (name + ".inspect.json")).write_text(
+            json.dumps({
+                "Status": "exited",
+                "Running": False,
+                "ExitCode": exit_code,
+                "OOMKilled": bool(exit_code == 137 and os.environ.get("FAKE_DOCKER_OOM") == "1"),
+                "Error": "",
+                "StartedAt": "2026-01-01T00:00:00Z",
+                "FinishedAt": "2026-01-01T00:00:01Z",
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
     if "--rm" in args:
         try:
             (cont / name).unlink()
@@ -164,6 +203,7 @@ class SandboxTestBase(test_harness.HarnessTestBase):
                 "FAKE_DOCKER_STATE",
                 "FAKE_DOCKER_MODE",
                 "FAKE_DOCKER_PI",
+                "FAKE_DOCKER_OOM",
             )
         }
         os.environ["PATH"] = f"{self.fake_docker_dir}:{os.environ.get('PATH', '')}"
@@ -171,6 +211,7 @@ class SandboxTestBase(test_harness.HarnessTestBase):
         os.environ["FAKE_DOCKER_STATE"] = str(self.docker_state)
         os.environ["FAKE_DOCKER_PI"] = str(self.fake_pi)
         os.environ["FAKE_DOCKER_MODE"] = "run"
+        os.environ.pop("FAKE_DOCKER_OOM", None)
 
     def tearDown(self) -> None:
         for k, v in self._old_env.items():

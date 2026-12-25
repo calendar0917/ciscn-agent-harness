@@ -26,6 +26,7 @@ from common import (
     apply_flag_outcome_status,
     atomic_write_json,
     challenge_dir,
+    cleanup_sandbox,
     compute_flag_progress,
     ensure_runtime_dirs,
     get_interaction,
@@ -364,6 +365,9 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         kill_info = _kill_pid_if_worker(coord, cid, int(pid))
     reason = args.reason or "stopped by operator"
     previous = st.get("status")
+    cleanup_sandbox(cfg, cid, force=True)
+    coord.cleanup_agent_dir_for_status(cid, st)
+    result_path, _result_data = coord.write_kill_result(cid, reason, returncode=None)
 
     def mut(s: dict[str, Any]) -> None:
         s = normalize_status(s)
@@ -372,11 +376,22 @@ def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["finished_at"] = now_iso()
         s["worker_pid"] = None
         s["container"] = None
+        s["auto_retry_scheduled"] = False
+        s["next_retry_at"] = None
+        s["last_result_file"] = str(result_path)
 
     updated = update_status(cfg, cid, mut)
+    coord._record_kill_attempt(cid, reason, result_path)
     coord.release_container(cid)
     append_activity(cfg, cid, "status", reason)
-    log_event(cfg, "worker_stopped_by_ops", challenge_id=cid, reason=reason, kill=kill_info)
+    log_event(
+        cfg,
+        "worker_stopped_by_ops",
+        challenge_id=cid,
+        reason=reason,
+        kill=kill_info,
+        result_file=str(result_path),
+    )
     return _emit(
         {
             "ok": True,
@@ -401,6 +416,12 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         st["worker_pid"] = None
         st["container"] = None
         st["finished_at"] = None
+        st["auto_retry_scheduled"] = False
+        st["next_retry_at"] = None
+        st["retry_source"] = None
+        st["auto_retry_exhausted"] = False
+        st["consult_retry"] = False
+        st["last_attempt_source"] = "manual_requeue"
         if args.thinking:
             st["thinking"] = str(args.thinking)
         if args.priority is not None:
@@ -432,6 +453,10 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "previous_status": outcome.get("previous_status"),
             "status": updated.get("status"),
             "attempts": updated.get("attempts"),
+            "attempt_history_count": len(updated.get("attempt_history") or []),
+            "auto_retry_scheduled": updated.get("auto_retry_scheduled"),
+            "next_retry_at": updated.get("next_retry_at"),
+            "consult_extra_attempts_left": updated.get("consult_extra_attempts_left"),
             "thinking": updated.get("thinking"),
             "priority": updated.get("priority"),
         }
@@ -469,6 +494,9 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if pid and _pid_alive(int(pid)):
         kill_info = _kill_pid_if_worker(coord, cid, int(pid))
     reason = args.reason or "abandoned by operator"
+    cleanup_sandbox(cfg, cid, force=True)
+    coord.cleanup_agent_dir_for_status(cid, st)
+    result_path, _result_data = coord.write_kill_result(cid, reason, returncode=None)
 
     def mut(s: dict[str, Any]) -> None:
         s = normalize_status(s)
@@ -477,6 +505,10 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["finished_at"] = now_iso()
         s["worker_pid"] = None
         s["container"] = None
+        s["auto_retry_scheduled"] = False
+        s["next_retry_at"] = None
+        s["retry_source"] = None
+        s["last_result_file"] = str(result_path)
 
     updated = update_status(cfg, cid, mut)
     coord.release_container(cid)
@@ -593,6 +625,7 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     }
                 )
         if status == "stuck":
+            auto_scheduled = bool(st.get("auto_retry_scheduled"))
             items.append(
                 {
                     "type": "stuck",
@@ -604,6 +637,11 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     "attempts": st.get("attempts"),
                     "finished_at": st.get("finished_at"),
                     "interaction": get_interaction(st),
+                    "last_failure_type": st.get("last_failure_type"),
+                    "infra_failures": st.get("infra_failures"),
+                    "auto_retry_scheduled": auto_scheduled,
+                    "next_retry_at": st.get("next_retry_at") if auto_scheduled else None,
+                    "needs_human": not auto_scheduled,
                 }
             )
     print(json.dumps(items, ensure_ascii=False, indent=2, default=str))

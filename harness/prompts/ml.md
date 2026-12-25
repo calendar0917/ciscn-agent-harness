@@ -1,5 +1,11 @@
 # ML / AI playbook
 
+## Hard execution rules (mandatory)
+- Wrap every self-written script/exploit with `timeout` (e.g. `timeout 60 python3 exp/solve.py`).
+- Never leave an interactive program waiting for stdin; pipe input from a file/`printf` or use `subprocess.DEVNULL` plus `timeout`.
+- Append a short bullet to `notes.md` after each key step / tool call; save intermediate artifacts to `work/`/`exp/` before long experiments.
+
+
 ## Triage
 ```bash
 ls -la dist/

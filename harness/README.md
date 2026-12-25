@@ -9,6 +9,28 @@ Runtime directories `challenges/` and `state/` are gitignored. All harness code
 and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
 `uv` optional.
 
+## Default launch (supervisor NOT required)
+
+Default competition/day-to-day operation only needs **coordinator + dashboard**.
+`supervisor.py` is **optional / not required**: it is never started automatically
+and the coordinator/worker retry/consult pipeline does not depend on it. A human
+(or an ordinary interactive `pi` session) can act as global manager using
+`ops.py` and `coordinator.py board --json`:
+
+```bash
+# Minimal default: 2 processes (from repo root)
+python3 harness/coordinator.py run
+python3 harness/dashboard.py --port 8765 --host 0.0.0.0
+
+# Read-only global management from a human shell / pi session:
+python3 harness/coordinator.py board --json
+python3 harness/ops.py pending
+python3 harness/ops.py requeue --challenge cat/name --thinking max --priority 50
+python3 harness/ops.py note --challenge cat/name --text "human hint"
+# Optional (NOT required): persistent advisory agent
+# python3 harness/supervisor.py
+```
+
 ## Terminology
 
 - **sandbox** — the execution Docker container that runs an agent/worker
@@ -60,7 +82,7 @@ and configuration live under `harness/`; pure Python stdlib (Python >= 3.11),
    ├── /api/chat, /api/chat/send  ──► state/supervisor/chat.jsonl + inbox.jsonl
    └── renders chat panel, pending queue, challenge list/drawer, events feed
 
- supervisor.py (总管: advisory judgement + human interaction, NOT on critical path)
+ supervisor.py (总管: OPTIONAL advisory judgement + human interaction, NOT on critical path)
    ├── persistent `pi --mode rpc` session (session-dir/session-id resume)
    ├── wakes on events.jsonl + supervision/inbox.jsonl + periodic patrol
    ├── tools: read,bash,grep,find,ls; cwd=repo root
@@ -289,24 +311,152 @@ update events, candidate flag events, status/lifecycle events, and final token
 usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
 `tokens_total` (cumulative across attempts).
 
-Coordinator stall detection (`[worker].stall_sec`, default 600):
-- triggers when there is no new activity OR `notes.md` has not been updated for
-  `stall_sec`, with a grace baseline from `started_at`;
-- an in-flight tool start (`phase=start` without matching end) is treated as
-  active so long bash commands are not falsely killed;
-- logs event `worker_stalled`; if `[scheduling].kill_on_stall` (default true),
-  kills the worker and marks `stuck` with the stall reason in `last_error`.
+### Stall detection (`[worker].stall_sec`, `[worker].inflight_tool_max_sec`)
 
-Soft per-attempt budgets (`[worker].max_tokens_per_attempt`,
-`[worker].max_wall_sec`, 0 disables) kill the pi child and mark `stuck` with an
-explicit budget reason in `last_error`; the coordinator hard limit
-(`timeout_sec + coordinator_grace_sec`) remains as a backstop.
+- A worker is **active** if EITHER `activity.jsonl` OR `notes.md` was updated
+  within the window. Notes-only staleness no longer kills.
+- Kill only when **both** activity and notes are stale for more than `stall_sec`
+  (baseline `started_at` is a grace floor).
+- An in-flight tool call (`tool` `phase=start` without matching `end`) is active
+  while younger than `[worker].inflight_tool_max_sec` (default 300s). Once older
+  than that threshold it is treated as stalled even if notes changed, preventing
+  hanging interactive commands from burning the whole wall budget.
+- A stall kill is a complete cleanup: worker/pi process group is terminated,
+  sandbox `docker rm -f`, temporary `/tmp/ciscn-sbx-pi-*` config dir removed,
+  result JSON written with `"reason":"stall"`, `status.json`/
+  `attempt_history` updated with `failure_type="stall"`, target lease released,
+  and event `worker_stalled`/`worker_killed` logged. If `kill_on_stall=false` it
+  only logs `worker_stalled`.
 
-Retries: coordinator increments `attempts` on spawn; worker chooses thinking from
-`[scheduling].attempt_thinking` (e.g. `["low","high"]`, clamped to last entry;
-per-challenge `status.thinking` override wins). Retry prompts include previous
-`last_error`, `last_summary`, `last_next_steps`, plus compacted notes (head +
-explicit summary/key lines + tail, not just tail truncation).
+### Budgets
+
+- Soft per-attempt budgets: `[worker].max_tokens_per_attempt` (default shipped
+  **1000000**; `0`/unset/None disables), `[worker].max_wall_sec` (0 disables).
+  Exceeding kills pi, writes result JSON, and marks `stuck` with an explicit
+  budget reason. **Token budget is only a runaway guardrail, not a context-window
+  limit**: pi's built-in session compaction reduces context but does not reduce
+  cumulative `usage.totalTokens` (which includes `cacheRead`). Budget/token
+  statistics use pi `usage.totalTokens` (including `cacheRead`); main stop-loss
+  is wall time + stall + `max_attempts`, so normal hard pwn progress should not
+  be killed at 250k/400k tokens.
+- `[worker].budget_multiplier_per_attempt` (e.g. **1.25**) relaxes both budgets
+  per attempt: `effective = base * multiplier^(attempt-1)`. Effective/base
+  values are stored in `result.effective_budget` and `status.last_budget`; the
+  over-limit reason (including base/multiplier/attempt) goes into
+  `last_error`/`attempt_history`.
+- Coordinator hard limit `timeout_sec + coordinator_grace_sec` is the backstop.
+- Every kill path (worker timeout/budget, coordinator stall/hard-timeout,
+  `ops.py stop`, sandbox abnormal exit) writes/keeps a result JSON and runs
+  sandbox + temporary pi-config cleanup.
+
+### Sandbox exit diagnostics
+
+When a sandboxed container exits non-zero (including 137/OOM), worker collects
+`docker inspect` `State.ExitCode/OOMKilled/Error/Status` **before** removing the
+container and writes them to `result.sandbox_exit_diagnostics`,
+`status.attempt_history[].sandbox_exit_diagnostics`, and event
+`sandbox_exit_diagnostics`. Such failures classify as `sandbox_infra` (does not
+consume the normal attempt quota; see retry policy below).
+
+### Autonomous retry, strategy ladder, failure classification
+
+State machine:
+
+```
+todo -> queued -> running -> solved | partial | stuck | waiting_target | abandoned
+                              ^          |        |
+                              |          |        +-- failed attempt
+                              +----------+--------+
+                              auto_retry (backoff + priority boost, up to max_attempts)
+partial -> missing subquestions only -> auto_retry (same quota)
+stuck/partial at max_attempts -> consult escalation (if auto_on_exhausted)
+  consult pending (no model): stays stuck, event consult_pending
+  consult answered: append notes [consult] + grant consult_extra_attempts retry (higher priority)
+solved / abandoned / waiting_target / global budget -> no auto retry
+```
+
+- `[scheduling].auto_retry = true` retries ANY non-solved terminal state: worker
+  self-reported stuck, partial with missing subquestions, timeout/hard timeout,
+  stall kill, token/wall budget, rejected flag format, abnormal pi exit/no
+  result, and sandbox infrastructure failure.
+- Stops only on `solved` (all subquestions verified for multi-subquestion
+  challenges), `abandoned`, `waiting_target`, `max_attempts`, exhausted
+  `max_infra_retries`, or optional global budget
+  (`global_max_tokens`/`global_max_wall_sec`).
+- `attempts` increments on every spawn. `attempt_history` records each attempt;
+  old `exp/` content is snapshotted to `exp/attempt-<N>/` (never overwriting
+  earlier snapshots), and result JSON is archived as
+  `state/results/<slug>.attempt<N>.json` while `<slug>.json` stays latest.
+- `[scheduling].retry_backoff_sec` (default 30) uses linear
+  `backoff * attempt` or `retry_backoff_mode="exponential"` (`* 2^(n-1)`).
+  `retry_priority_boost` adds scheduling priority to retries; legacy
+  `requeue_stuck_on_wave3` is still accepted but ignored when `auto_retry=true`.
+- `run --once` keeps looping while workers run or an auto-retry is scheduled
+  (waits for the next due backoff), and exits only when nothing is schedulable.
+- Strategy ladder: `[pi].thinking` default is **high** (never low by default).
+  `[scheduling].attempt_thinking` default `["high","max","max","max"]` indexed by
+  attempt, clamped to last. Optional `attempt_models=[]` overrides `[pi].model`
+  per attempt (clamped). Per-challenge `status.thinking`/`status.model` override
+  wins. Worker prompt includes `## Attempt history` and
+  `## Strategy for this attempt` (directive not to repeat failed methods, plus
+  targeted hints by last failure type), `## Subquestion progress` for partial
+  challenges (completed vs missing), and `## Consultant advice` when available.
+- Targeted strategy hints:
+  - flag format rejected: lists rejected candidates + reason; candidate is not
+    the target flag format; re-read statement/attachments for the real source
+    (encoded / elsewhere / further exploitation);
+  - stall: use `timeout` on every script, no interactive stdin programs, update
+    notes between tool calls;
+  - budget/wall_timeout: persist intermediate conclusions earlier to notes/exp,
+    improve efficiency/reduce repeated exploration;
+  - sandbox_infra: infrastructure failure (not a solution verdict), continue in
+    a fresh sandbox from saved artifacts;
+  - partial: focus only on missing subquestions.
+
+`classify_failure` classes (stored in `status.last_failure_type` and
+`attempt_history[].failure_type`):
+
+| class | typical cause | counts toward `max_attempts`? |
+|---|---|---|
+| `worker_reported_stuck` | worker final JSON status stuck / gave up | yes |
+| `flag_format_rejected` | candidate(s) failed flag regex/prefix (ledger rejected) | yes |
+| `stall` | coordinator stalled kill / in-flight tool timeout | yes |
+| `budget` | token/wall soft budget exceeded | yes |
+| `wall_timeout` | hard timeout / pi timeout | yes |
+| `sandbox_infra` | docker start failure, container exit 137/OOM/non-zero | **no** (separate `max_infra_retries`, recorded in `infra_failures`) |
+| `pi_error` | pi nonzero/error/aborted stop reason | yes |
+| `no_result` | worker ended without structured JSON result | yes |
+| `partial_incomplete` | some subquestions verified, others missing | yes |
+| `solved` / `waiting_target` / `abandoned` | normal terminal | no |
+
+`attempt_history` data contract (list in `status.json`, one entry per attempt):
+
+```json
+{
+  "attempt": 2,
+  "started_at": "ISO", "finished_at": "ISO",
+  "status": "stuck", "failure_type": "flag_format_rejected",
+  "last_error": "...", "summary": "...", "next_steps": "...",
+  "flag_candidate": "flag{...}", "rejected_flags": [{"id":"main","flag":"...","reason":"..."}],
+  "tokens": 12345, "tokens_total": 45678, "duration_sec": 123.4,
+  "result_file": "state/results/<slug>.attempt2.json",
+  "result_file_latest": "state/results/<slug>.json",
+  "exp_snapshot": "challenges/.../exp/attempt-2",
+  "exit_reason": "...", "thinking": "max", "model": "group/opgs",
+  "sandbox_exit_diagnostics": null
+}
+```
+
+Consult escalation (`[consult].auto_on_exhausted = true`): when a challenge
+reaches `max_attempts` still non-solved, coordinator automatically creates a
+sanitized request through `consult.py request` (never sends raw challenge
+identity/flag/target). If `[consult].provider/model` are configured it also runs
+`consult.py ask`; otherwise it only leaves the pending request and logs event
+`consult_pending`. On a valid response it appends the advice to `notes.md` with
+`[consult]` marker, stores `status.consult_advice`, and grants
+`[consult].consult_extra_attempts` (default 1) extra retry(ies) with higher
+scheduling priority committed to the next attempt prompt (`## Consultant
+advice`).
 
 Orphan workers / shutdown: on startup `recover_stale_running` checks
 `status.worker_pid`: if alive and its `/proc/<pid>/cmdline` matches worker.py/pi
@@ -325,6 +475,16 @@ In addition to legacy fields, status now maintains:
 - `target_request`: `{challenge_id,hypothesis,requested_at,status}` or null
 - `notes_updated_at`, `last_activity_at`, `tokens_total`
 - `last_summary`, `last_next_steps`, `total_elapsed_sec`, `priority`, `thinking`
+- `attempt_history`: list of attempt records (see contract above)
+- `last_failure_type`: classification of the latest non-solved outcome
+- `auto_retry_scheduled`, `next_retry_at`, `retry_source`,
+  `auto_retry_exhausted`, `last_retry_reason`/`last_retry_blocked_reason`
+- `infra_failures`: count of sandbox_infra failures (separate from normal quota)
+- `last_budget`: effective budget for the attempt
+- `last_result_file`, `last_attempt_result_file`, `last_exp_snapshot`
+- `consult_request`, `consult_advice`, `consult_auto_attempted`,
+  `consult_extra_attempts_left`, `consult_retry`
+- `next_strategy`: concise hint derived from the last failure type
 - `status.container` remains as legacy alias for the current target lease.
 
 ## State machine
@@ -337,13 +497,20 @@ In addition to legacy fields, status now maintains:
   up to `[scheduling].max_workers`; remote without target -> `waiting_target`.
 - Worker sets `running`, streams activity, writes candidate flags; coordinator
   validates and sets `solved`/`partial`/`stuck`.
-- On failure/invalid flags/stall/budget: `stuck`. Wave 3 (or wave gating off)
-  retries `stuck` up to `max_attempts`; manual `ops.py requeue` also works.
-- `abandoned` is never scheduled again.
+- On ANY non-solved terminal (`stuck` or `partial` with missing subquestions),
+  `auto_retry` schedules a retry after backoff (priority boosted), up to
+  `max_attempts` normal attempts; `sandbox_infra` failures use the separate
+  `max_infra_retries` quota. Partial retries focus on missing subquestions.
+- On exhausted attempts, optional `consult` escalation creates a sanitized
+  request, and if answered grants prioritized extra retry(ies).
+- `solved`, `abandoned` and `waiting_target` are never auto-retried. Manual
+  `ops.py requeue` also works and clears pending retry/consult schedule fields
+  while preserving `attempt_history`.
 
 Worker isolation: each worker process gets its own challenge directory, `dist/`
-untouched, `work/`/`exp/` for artifacts, and its own `pi` session
-(`--no-session`). Sandboxes/targets are not implicitly attached to `work/`.
+untouched, `work/`/`exp/` for artifacts (plus per-attempt snapshots
+`exp/attempt-<N>/`), and its own `pi` session (`--no-session`).
+Sandboxes/targets are not implicitly attached to `work/`.
 
 ## Usage
 
@@ -388,10 +555,14 @@ python3 ops.py abandon --challenge cat/name
 python3 ops.py set --challenge cat/name --wave 2 --difficulty medium --priority 10
 python3 ops.py pending            # JSON list of manual-attention items
 
-# 7. Dashboard + supervisor (optional; run as separate processes)
+# 7. Dashboard (recommended; optional supervisor NOT required)
 python3 dashboard.py --port 8765 --host 0.0.0.0
+# Optional only: persistent advisory agent (never started automatically)
 python3 supervisor.py              # long-lived pi RPC session, wakes on events/inbox/patrol
 python3 supervisor.py --once       # one immediate patrol cycle then exit (smoke)
+# Human/pi-session management instead of supervisor:
+python3 coordinator.py board --json
+python3 ops.py pending
 
 # 8. Consult channel
 python3 consult.py sanitize --text '...' --challenge cat/name --stats
@@ -408,7 +579,13 @@ python3 smoke_test.py
 - All commands output a JSON object `{ok, action, ...}`; `pending` outputs a JSON
   list of items with `type`: `waiting_target` (includes `hypothesis`),
   `pending_flag_submission` (locally verified but not platform-confirmed), or
-  `stuck` (includes `last_error`/`last_summary`/`last_next_steps`).
+  `stuck` (includes `last_error`/`last_summary`/`last_next_steps`,
+  `last_failure_type`, `auto_retry_scheduled`, `next_retry_at`, `needs_human`).
+  A `stuck` item scheduled for auto retry has `auto_retry_scheduled=true` and
+  `needs_human=false` so it is not mistaken for a mandatory manual decision.
+- `requeue` clears `auto_retry_scheduled`/`next_retry_at`/`retry_source`/
+  `consult_retry`, preserves `attempt_history`, and accepts `--thinking max`
+  (worker thinking ladder) plus `--priority N`.
 - `target-grant` writes `status.target = {host,port,granted_at}` and resets
   `waiting_target`/`todo`/`stuck` to `queued` without changing `attempts`.
 - `flag-result` appends to `state/submissions.jsonl`; `--ok` marks the flag
@@ -418,7 +595,7 @@ python3 smoke_test.py
 - All status writes use `common.update_status` (file lock + atomic replace), so
   they are safe alongside coordinator/worker.
 
-## Supervisor (总管) — optional long-lived advisory agent
+## Supervisor (总管) — OPTIONAL long-lived advisory agent (not required)
 
 `supervisor.py` is a separate process (coordinator never spawns or depends on
 it; `[supervisor].enabled = true` only means it may run when started
@@ -469,19 +646,23 @@ explicitly). If it is down or slow, coordinator/workers continue normally.
   sending full challenge/flag/target details outside (consult sanitization
   rules still apply).
 
-### Competition-day launch (3 processes / tmux example)
+### Competition-day launch (default: 2 processes; supervisor optional/not required)
 
 ```bash
-# From repo root; supervisor is optional and can be started/restarted anytime.
+# From repo root; supervisor is NOT required. Coordinator + dashboard are enough.
 tmux new-session -d -s ciscn -c /home/calendar/code/ciscn \
   'python3 harness/coordinator.py run'
 tmux split-window -h -t ciscn -c /home/calendar/code/ciscn \
   'python3 harness/dashboard.py --port 8765 --host 0.0.0.0'
-tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn \
-  'python3 harness/supervisor.py'
+# Manage globally from a human pi session / shell instead of supervisor:
+#   python3 harness/coordinator.py board --json
+#   python3 harness/ops.py pending
+# Optional extra pane only if you want the persistent advisory agent:
+# tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn \
+#   'python3 harness/supervisor.py'
 tmux attach -t ciscn
 
-# One-shot immediate patrol smoke (uses one real pi turn):
+# One-shot immediate patrol smoke (optional, uses one real pi turn):
 python3 harness/supervisor.py --once
 ```
 
@@ -503,15 +684,23 @@ python3 harness/supervisor.py --once
   container_prefix, start_timeout_sec/stop_timeout_sec, remove_on_exit, user,
   pi_executable, host_pi_config_dir, extra_args
 - `[worker]` timeout_sec, coordinator_grace_sec, notes_tail_chars,
-  force_minimal_prompt, max_tokens_per_attempt, max_wall_sec, stall_sec
+  force_minimal_prompt, max_tokens_per_attempt (default 1000000; 0/None unlimited),
+  max_wall_sec, budget_multiplier_per_attempt (default 1.25),
+  stall_sec, inflight_tool_max_sec (default 300)
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
 - `[scheduling]` max_workers, max_containers, container TTLs, priority_fn
   (`wave_first`/`points_first`), wave weights, difficulty bonus, points weight,
-  retry penalty, max_attempts, requeue_stuck_on_wave3, kill_on_stall,
-  attempt_thinking, poll interval
+  retry penalty, auto_retry (default true), max_attempts (default 4),
+  retry_backoff_sec (default 30), retry_backoff_mode (`linear`/`exponential`),
+  retry_priority_boost, max_infra_retries (default 2),
+  requeue_stuck_on_wave3 (legacy compatibility), kill_on_stall,
+  attempt_thinking (default `["high","max","max","max"]`), attempt_models ([]),
+  consult_priority_boost, global_max_tokens/global_max_wall_sec (0 disables),
+  poll interval
 - `[flag]` regex/prefix (per-challenge override in `metadata.flag_regex`/`flag_prefix`)
 - `[intake]` default wave by difficulty
-- `[consult]` provider/model/thinking/timeout/keywords
+- `[consult]` provider/model/executable/thinking/timeout/keywords,
+  auto_on_exhausted (default true), consult_extra_attempts (default 1)
 - `[supervisor]` enabled (explicit start only), provider/model/thinking
   (empty inherits `[pi]`), patrol_interval_sec (default 300),
   max_events_per_wake, max_wake_retries, poll/heartbeat/timeout/abort_grace,
@@ -520,6 +709,46 @@ python3 harness/supervisor.py --once
 - `[dashboard]` optional chat_limit/chat_max_len/chat_unanswered_sec/
   supervisor_stale_sec, plus notes/pending/events thresholds
 - `[proxy]` optional HTTP(S) proxy override
+
+### Recommended defaults for the next benchmark round
+
+```toml
+[pi]
+thinking = "high"
+
+[worker]
+max_tokens_per_attempt = 1000000
+max_wall_sec = 1500
+budget_multiplier_per_attempt = 1.25
+stall_sec = 600
+inflight_tool_max_sec = 300
+
+[scheduling]
+auto_retry = true
+max_attempts = 4
+max_infra_retries = 2
+retry_backoff_sec = 30
+retry_backoff_mode = "linear"
+retry_priority_boost = 150
+attempt_thinking = ["high", "max", "max", "max"]
+attempt_models = []
+consult_priority_boost = 5000
+global_max_tokens = 0
+global_max_wall_sec = 0
+
+[consult]
+auto_on_exhausted = true
+consult_extra_attempts = 1
+thinking = "high"
+```
+
+Local benchmark dummy flags: `benchmark/2025-quals/import_2025.py` writes only
+non-sensitive local target info (start command / URL / port / flag location) to
+challenge dirs; `dummy_flag` values remain only in
+`benchmark/2025-quals/targets/targets.json`. `import_2025.py --check` validates
+that no dummy flag leaks into imported challenge state/notes/description, and
+`--fresh` rebuilds without them. Harness intake/prompts do not special-case or
+expose dummy flags.
 
 ## Pi non-interactive invocation — verified findings (pi 1.10.0)
 
@@ -530,7 +759,7 @@ cd challenges/<cat>/<name>
 env -u PI_SESSION_ID -u PI_SESSION_FILE -u PI_PROVIDER -u PI_MODEL \
     -u PI_REASONING_LEVEL -u PI_CODING_AGENT -u AI_AGENT \
     PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0 \
-  pi --provider magpie --model group/opgs --thinking low \
+  pi --provider magpie --model group/opgs --thinking high \
      --mode json \
      --no-session --no-extensions --no-skills --no-prompt-templates \
      --no-context-files --no-mcp --no-approve --offline \

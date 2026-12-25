@@ -211,12 +211,24 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 - raw pi events 只提供尾部查看，不是完整事件浏览器；超大单行会截断到 4000 字符。
 - Notes 超时变色只对活跃状态（todo/queued/running/stuck/waiting_target/partial）强调；solved/abandoned 保持中性，避免已结束题造成整屏红色噪音。
 
-## 比赛当天三个进程启动示例
+## 比赛当天启动示例（默认 2 进程；supervisor 可选/非必需）
 
 ```bash
-# 仓库根目录；三个进程相互独立，总管挂了不影响 coordinator/dashboard。
+# 仓库根目录；默认只需 coordinator + dashboard，supervisor 非必需。
+# 可以用人工 pi 会话通过 ops.py / coordinator.py board --json 做全局管理。
 tmux new-session -d -s ciscn -c /home/calendar/code/ciscn 'python3 harness/coordinator.py run'
 tmux split-window -h -t ciscn -c /home/calendar/code/ciscn 'python3 harness/dashboard.py --port 8765 --host 0.0.0.0'
-tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn 'python3 harness/supervisor.py'
+# 可选：持久总管（非必需，不启动不影响自动重试/consult 升级）
+# tmux split-window -v -t ciscn:0.0 -c /home/calendar/code/ciscn 'python3 harness/supervisor.py'
 tmux attach -t ciscn
 ```
+
+## 自动重试/strategy/consult 新字段兼容说明
+
+- status.json 新增 `attempt_history`、`last_failure_type`、`auto_retry_scheduled`、
+  `next_retry_at`、`retry_source`、`infra_failures`、`consult_request`/`consult_advice`、
+  `consult_extra_attempts_left` 等字段；dashboard 对缺失/老状态保持容错（读取时使用 `.get` 默认值）。
+- `ops.py pending` 对将要自动重试的 stuck 标记 `auto_retry_scheduled=true`、
+  `needs_human=false`、`next_retry_at`、`last_failure_type`。
+- 历次 attempt 的 result JSON 归档在 `state/results/<slug>.attempt<N>.json`，`exp/attempt-<N>/`
+  保存该轮 exp 快照；dashboard 当前仍展示最新 `last_result_file`/`results/<slug>.json`。

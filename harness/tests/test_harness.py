@@ -50,12 +50,55 @@ ctrl = {}
 p = Path("fake_pi.json")
 if p.exists():
     ctrl = json.loads(p.read_text(encoding="utf-8"))
+try:
+    _st = json.loads(Path("status.json").read_text(encoding="utf-8"))
+    _attempt = max(1, int(_st.get("attempts") or 1))
+except Exception:
+    _attempt = 1
+_seq = ctrl.get("attempts")
+if _seq:
+    _override = None
+    if isinstance(_seq, list) and _seq:
+        _override = _seq[min(_attempt - 1, len(_seq) - 1)]
+    elif isinstance(_seq, dict):
+        _override = _seq.get(str(_attempt))
+    if isinstance(_override, dict):
+        _merged = dict(ctrl)
+        _merged.update(_override)
+        ctrl = _merged
 mode = ctrl.get("mode", "solve")
 
 if ctrl.get("acquire_cmd"):
     subprocess.run(ctrl["acquire_cmd"], capture_output=True, text=True)
     time.sleep(30)
     sys.exit(0)
+
+if ctrl.get("record_prompt"):
+    try:
+        Path(ctrl.get("prompt_out") or "prompt_seen.txt").write_text(
+            sys.argv[-1] if sys.argv else "", encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+if mode == "sleep_tool":
+    emit({
+        "type": "tool_execution_start",
+        "toolCallId": "hang-1",
+        "toolName": "bash",
+        "args": {"command": "python3 interact.py"},
+    })
+    time.sleep(60)
+    sys.exit(0)
+
+if mode == "exit137":
+    emit({
+        "type": "tool_execution_start",
+        "toolCallId": "crash-1",
+        "toolName": "bash",
+        "args": {"command": "timeout 10 python3 solve.py"},
+    })
+    sys.exit(137)
 
 if mode in ("sleep", "budget_wall"):
     time.sleep(60)
@@ -145,7 +188,8 @@ class HarnessTestBase(unittest.TestCase):
     def write_config(self, *, worker_overrides: dict[str, Any] | None = None,
                      scheduling_overrides: dict[str, Any] | None = None,
                      pi_overrides: dict[str, Any] | None = None,
-                     sandbox_overrides: dict[str, Any] | None = None) -> None:
+                     sandbox_overrides: dict[str, Any] | None = None,
+                     consult_overrides: dict[str, Any] | None = None) -> None:
         worker_cfg = {
             "timeout_sec": 20,
             "coordinator_grace_sec": 3,
@@ -154,6 +198,8 @@ class HarnessTestBase(unittest.TestCase):
             "max_tokens_per_attempt": 0,
             "max_wall_sec": 0,
             "stall_sec": 0,
+            "inflight_tool_max_sec": 300,
+            "budget_multiplier_per_attempt": 1.0,
         }
         worker_cfg.update(worker_overrides or {})
         sched_cfg = {
@@ -168,19 +214,39 @@ class HarnessTestBase(unittest.TestCase):
             "retry_penalty": 120,
             "difficulty_bonus": {"triage": 120, "easy": 80, "medium": 40, "hard": 0},
             "requeue_stuck_on_wave3": True,
+            "auto_retry": False,
             "max_attempts": 2,
+            "retry_backoff_sec": 0,
+            "retry_backoff_mode": "linear",
+            "retry_priority_boost": 0,
+            "max_infra_retries": 2,
+            "attempt_thinking": ["high", "max"],
+            "attempt_models": [],
+            "consult_priority_boost": 5000,
+            "global_max_tokens": 0,
+            "global_max_wall_sec": 0,
             "kill_on_stall": True,
-            "attempt_thinking": ["low", "high"],
         }
         sched_cfg.update(scheduling_overrides or {})
         pi_cfg = {
             "executable": str(self.fake_pi),
             "provider": "mock",
             "model": "mock-model",
-            "thinking": "low",
+            "thinking": "high",
             "extra_args": [],
         }
         pi_cfg.update(pi_overrides or {})
+        consult_cfg = {
+            "provider": "",
+            "model": "",
+            "executable": "",
+            "thinking": "high",
+            "timeout_sec": 30,
+            "auto_on_exhausted": True,
+            "consult_extra_attempts": 1,
+            "keywords": ["flag", "ctf"],
+        }
+        consult_cfg.update(consult_overrides or {})
         sb_cfg = {
             "enabled": False,
             "on_failure": "stuck",
@@ -258,6 +324,8 @@ force_minimal_prompt = {_toml_value(worker_cfg["force_minimal_prompt"])}
 max_tokens_per_attempt = {worker_cfg["max_tokens_per_attempt"]}
 max_wall_sec = {worker_cfg["max_wall_sec"]}
 stall_sec = {worker_cfg["stall_sec"]}
+inflight_tool_max_sec = {worker_cfg["inflight_tool_max_sec"]}
+budget_multiplier_per_attempt = {worker_cfg["budget_multiplier_per_attempt"]}
 
 [competition]
 start_time = ""
@@ -275,9 +343,18 @@ points_weight = {sched_cfg["points_weight"]}
 retry_penalty = {sched_cfg["retry_penalty"]}
 difficulty_bonus = {_toml_value(sched_cfg["difficulty_bonus"])}
 requeue_stuck_on_wave3 = {_toml_value(sched_cfg["requeue_stuck_on_wave3"])}
+auto_retry = {_toml_value(sched_cfg["auto_retry"])}
 max_attempts = {sched_cfg["max_attempts"]}
-kill_on_stall = {_toml_value(sched_cfg["kill_on_stall"])}
+retry_backoff_sec = {sched_cfg["retry_backoff_sec"]}
+retry_backoff_mode = {_toml_value(sched_cfg["retry_backoff_mode"])}
+retry_priority_boost = {sched_cfg["retry_priority_boost"]}
+max_infra_retries = {sched_cfg["max_infra_retries"]}
 attempt_thinking = {_toml_value(sched_cfg["attempt_thinking"])}
+attempt_models = {_toml_value(sched_cfg["attempt_models"])}
+consult_priority_boost = {sched_cfg["consult_priority_boost"]}
+global_max_tokens = {sched_cfg["global_max_tokens"]}
+global_max_wall_sec = {sched_cfg["global_max_wall_sec"]}
+kill_on_stall = {_toml_value(sched_cfg["kill_on_stall"])}
 
 [flag]
 regex = '[A-Za-z0-9_]{{2,32}}\\{{[^\\r\\n{{}}]{{4,200}}\\}}'
@@ -287,11 +364,14 @@ prefix = ""
 wave_by_difficulty = {{ triage = 1, easy = 1, medium = 2, hard = 3 }}
 
 [consult]
-provider = ""
-model = ""
-thinking = "high"
-timeout_sec = 30
-keywords = ["flag", "ctf"]
+provider = {_toml_value(consult_cfg["provider"])}
+model = {_toml_value(consult_cfg["model"])}
+executable = {_toml_value(consult_cfg["executable"])}
+thinking = {_toml_value(consult_cfg["thinking"])}
+timeout_sec = {consult_cfg["timeout_sec"]}
+auto_on_exhausted = {_toml_value(consult_cfg["auto_on_exhausted"])}
+consult_extra_attempts = {consult_cfg["consult_extra_attempts"]}
+keywords = {_toml_value(consult_cfg["keywords"])}
 
 [proxy]
 http = ""
@@ -713,7 +793,8 @@ class TestWorkerActivityBudgetsAndStall(HarnessTestBase):
         st["started_at"] = now_iso()
         st["notes_updated_at"] = old
         atomic_write_json(cdir / "status.json", st)
-        # Recent tool activity, but notes never updated -> stalled.
+        # New stall semantics: recent tool activity keeps the worker alive even
+        # when notes.md is old (notes-only staleness no longer kills).
         append_activity(
             self.cfg,
             cid,
@@ -724,15 +805,25 @@ class TestWorkerActivityBudgetsAndStall(HarnessTestBase):
             tool_call_id="c1",
             update=False,
         )
-        self.write_config(worker_overrides={"stall_sec": 1})
+        self.write_config(worker_overrides={"stall_sec": 5, "inflight_tool_max_sec": 300})
         cfg = load_config(self.config_path)
         coord.cfg = cfg
-        time.sleep(1.1)
         reason = coord._check_stall(cid, st, {"started_epoch": time.time() - 5}, time.time())
-        self.assertIsNotNone(reason)
-        self.assertIn("notes.md not updated", reason)
+        self.assertIsNone(reason)
 
-        # An in-flight tool start counts as activity and prevents stall kill (long bash).
+        # Only when BOTH activity and notes are stale beyond stall_sec do we kill.
+        stale = "2026-01-01T00:00:00+00:00"
+        st["notes_updated_at"] = stale
+        (cdir / "notes.md").write_text("old", encoding="utf-8")
+        os.utime(cdir / "notes.md", (time.time() - 100, time.time() - 100))
+        reason_stale = coord._check_stall(
+            cid, st, {"started_epoch": time.time() - 100}, time.time() + 20
+        )
+        self.assertIsNotNone(reason_stale)
+        self.assertIn("notes.md not updated", reason_stale)
+        self.assertIn("no activity", reason_stale)
+
+        # An in-flight tool start counts as activity under inflight_tool_max_sec.
         append_activity(
             cfg,
             cid,
@@ -1134,13 +1225,13 @@ class TestIntakeRetryAndThinking(HarnessTestBase):
         self.assertLess(prompt.count("more filler"), 30)
 
     def test_attempt_thinking_selection(self) -> None:
-        self.write_config(scheduling_overrides={"attempt_thinking": ["low", "high"]})
+        self.write_config(scheduling_overrides={"attempt_thinking": ["high", "max"]})
         st = {"attempts": 1}
-        self.assertEqual(worker.select_thinking(self.cfg, st), "low")
+        self.assertEqual(worker.select_thinking(self.cfg, st), "high")
         st = {"attempts": 2}
-        self.assertEqual(worker.select_thinking(self.cfg, st), "high")
+        self.assertEqual(worker.select_thinking(self.cfg, st), "max")
         st = {"attempts": 5}
-        self.assertEqual(worker.select_thinking(self.cfg, st), "high")
+        self.assertEqual(worker.select_thinking(self.cfg, st), "max")
         st = {"attempts": 2, "thinking": "medium"}
         self.assertEqual(worker.select_thinking(self.cfg, st), "medium")
         cmd = worker.build_pi_command(self.cfg, "prompt", thinking="high")

@@ -467,6 +467,72 @@ def load_target_config() -> dict[str, Any]:
     return data
 
 
+def all_dummy_flags() -> list[str]:
+    """Return all local dummy flag values from targets.json (source of truth only)."""
+    cfg = load_target_config()
+    vals: set[str] = set()
+    for t in (cfg.get("targets") or {}).values():
+        if isinstance(t, dict):
+            flag = str(t.get("dummy_flag") or "").strip()
+            if flag:
+                vals.add(flag)
+    return sorted(vals, key=len, reverse=True)
+
+
+def redact_dummy_flags(text: str, flags: list[str] | None = None) -> str:
+    out = str(text or "")
+    for flag in flags if flags is not None else all_dummy_flags():
+        if flag:
+            out = out.replace(flag, "<local-dummy-flag-redacted>")
+    return out
+
+
+def find_dummy_flag_leaks(directory: Path, dummy_flags: list[str] | None = None) -> list[str]:
+    """Return dummy flag values found in any file under `directory`."""
+    flags = dummy_flags if dummy_flags is not None else all_dummy_flags()
+    if not flags or not directory.is_dir():
+        return []
+    leaked: set[str] = set()
+    for fpath in directory.rglob("*"):
+        if not fpath.is_file():
+            continue
+        try:
+            if fpath.stat().st_size > 5 * 1024 * 1024:
+                continue
+            raw = fpath.read_bytes()
+        except Exception:
+            continue
+        for flag in flags:
+            if flag.encode("utf-8") in raw:
+                leaked.add(flag)
+                break
+    return sorted(leaked)
+
+
+def sanitize_local_target(target: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Copy a local target entry without the dummy flag or any string containing it."""
+    if not isinstance(target, dict):
+        return None
+    t = copy.deepcopy(target)
+    dummy = str(t.pop("dummy_flag", "") or "")
+    for key, val in list(t.items()):
+        if isinstance(val, str) and dummy and dummy in val:
+            t[key] = val.replace(dummy, "<local-dummy-flag-redacted>")
+        elif isinstance(val, list):
+            t[key] = [
+                (v.replace(dummy, "<local-dummy-flag-redacted>") if isinstance(v, str) and dummy and dummy in v else v)
+                for v in val
+            ]
+    # Drop or scrub any field that accidentally still contains a dummy flag.
+    dummy_flags = all_dummy_flags()
+    for key, val in list(t.items()):
+        if isinstance(val, str):
+            t[key] = redact_dummy_flags(val, dummy_flags)
+    if dummy:
+        t["dummy_flag_redacted"] = True
+    return t
+
+
 def local_target_description_block(target: dict[str, Any]) -> str:
     url = target.get("url") or f"{target.get('protocol', 'http')}://host.docker.internal:{target.get('port')}"
     return (
@@ -474,7 +540,9 @@ def local_target_description_block(target: dict[str, Any]) -> str:
         f"宿主机启动命令：`{target.get('start_command')}`；停止命令：`{target.get('stop_command')}`；"
         f"容器名 `{target.get('container_name')}`，镜像 `{target.get('image')}`。\n"
         f"worker sandbox 内服务地址：`host.docker.internal:{target.get('port')}`（{url}）。\n"
-        f"靶机内 flag 已替换为本地 dummy flag，位置：{target.get('flag_location')}。"
+        f"靶机内 flag 已替换为本地 dummy flag（实际值仅保存在 "
+        f"`benchmark/2025-quals/targets/targets.json`，不写入 challenge 目录），"
+        f"位置：{target.get('flag_location')}。"
     )
 
 
@@ -581,6 +649,7 @@ def enrich_specs(questions: list[dict[str, Any]], triage: dict[str, Any]) -> Non
             block = local_target_description_block(target)
             if "## 本地靶机（benchmark 离线复现）" not in s["description"]:
                 s["description"] = (s["description"] or "").rstrip() + block
+            s["description"] = redact_dummy_flags(s.get("description") or "")
         else:
             s["local_target"] = None
             if s["interaction"] == "remote":
@@ -788,7 +857,8 @@ def default_notes(st: dict[str, Any], s: dict[str, Any], attachments: list[str])
         t = s["local_target"]
         lines.append(
             f"- local target: start `{t.get('start_command')}`, url `{t.get('url')}`, "
-            f"dummy flag `{t.get('dummy_flag')}` ({t.get('flag_location')})"
+            f"dummy flag is redacted here (stored only in benchmark/2025-quals/targets/targets.json; "
+            f"location: {t.get('flag_location')})"
         )
     if s.get("needs_platform"):
         lines.append(f"- needs platform: {s.get('needs_platform_reason') or s.get('interaction_reason')}")
@@ -927,7 +997,7 @@ def build_status(s: dict[str, Any], existing: dict[str, Any] | None, attachments
     meta["needs_local_target"] = s["needs_local_target"]
     meta["local_target_possible"] = s["local_target_possible"]
     meta["reproducible_locally"] = bool(s.get("local_target"))
-    meta["local_target"] = copy.deepcopy(s["local_target"]) if s.get("local_target") else None
+    meta["local_target"] = sanitize_local_target(s.get("local_target"))
     meta["local_setup_notes"] = s["local_setup_notes"]
     meta["unresolved_notes"] = s["unresolved_notes"]
     meta["difficulty_rule"] = DIFFICULTY_RULE
@@ -945,7 +1015,7 @@ def build_status(s: dict[str, Any], existing: dict[str, Any] | None, attachments
     st["category"] = s["category"]
     st["name"] = s["slug"]
     st["title"] = s["title"]
-    st["description"] = s["description"]
+    st["description"] = redact_dummy_flags(s["description"])
     st["difficulty"] = s["difficulty"]
     st["wave"] = s["wave"]
     st["points"] = 0
@@ -1095,7 +1165,7 @@ def collect_manifest(
                 "needs_local_target": s["needs_local_target"],
                 "local_target_possible": s["local_target_possible"],
                 "reproducible_locally": bool(s.get("local_target")),
-                "local_target": copy.deepcopy(s["local_target"]) if s.get("local_target") else None,
+                "local_target": sanitize_local_target(s.get("local_target")),
                 "nested_archives": s["nested_archives"],
                 "local_setup_notes": s["local_setup_notes"],
                 "unresolved_notes": s["unresolved_notes"],
@@ -1135,7 +1205,7 @@ def collect_manifest(
                 "needs_platform": bool(s.get("needs_platform")),
                 "needs_platform_reason": s.get("needs_platform_reason") or "",
                 "reproducible_locally": bool(s.get("local_target")),
-                "local_target": copy.deepcopy(s["local_target"]) if s.get("local_target") else None,
+                "local_target": sanitize_local_target(s.get("local_target")),
                 "unresolved_notes": s["unresolved_notes"],
             }
         )
@@ -1173,7 +1243,8 @@ def collect_manifest(
             ),
             "local_target": (
                 "targets.json entries drive interaction=local, metadata.local_target (start_command/port/url/"
-                "dummy_flag/flag_location/verified), and the local-target paragraph appended to description."
+                "flag_location/verified; dummy_flag is redacted from challenge directories and kept only in targets.json), "
+                "and the local-target paragraph appended to description."
             ),
             "directory_layout": "challenges/<category>/<slug>/ (harness recognizes exactly two levels)",
             "snake_backdoor": (
@@ -1274,7 +1345,7 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         note = q["unresolved_notes"] or ""
         if q.get("local_target"):
             lt = q["local_target"]
-            local_note = f"本地靶机 local: {lt['start_command']}; {lt['url']}; dummy flag={lt['dummy_flag']} ({lt['flag_location']})"
+            local_note = f"本地靶机 local: {lt['start_command']}; {lt['url']}; dummy flag=<redacted; see targets.json> ({lt['flag_location']})"
             note = local_note if not note else local_note + "；" + note
         elif q.get("needs_platform") and q.get("needs_platform_reason"):
             if not note:
@@ -1306,7 +1377,7 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         if c.get("local_target"):
             lt = c["local_target"]
             extra.append(
-                f"local: {lt['start_command']}; {lt['url']}; dummy flag `{lt['dummy_flag']}`; "
+                f"local: {lt['start_command']}; {lt['url']}; dummy flag `<redacted; see targets.json>`; "
                 f"verified={lt.get('verified')}"
             )
         elif c.get("needs_platform"):
@@ -1337,7 +1408,7 @@ def render_import_md(manifest: dict[str, Any]) -> str:
         lt = c["local_target"]
         lines.append(
             f"| `{c['id']}` | `{lt['container_name']}` | `{lt['image']}` | {lt['port']} | "
-            f"`{lt['url']}` | `{lt['dummy_flag']}` | {lt['flag_location']} | "
+            f"`{lt['url']}` | `<redacted; see targets.json>` | {lt['flag_location']} | "
             f"{'是' if lt.get('verified') else '否'} | `{lt['start_command']}` |"
         )
     lines.append("")
@@ -1380,7 +1451,7 @@ def render_import_md(manifest: dict[str, Any]) -> str:
                 lt = c["local_target"]
                 lines.append(
                     f"- `{c['id']}`：本地靶机 `{lt['start_command']}`（{lt['url']}，"
-                    f"dummy flag `{lt['dummy_flag']}`，verified={lt.get('verified')}）"
+                    f"dummy flag `<redacted; see targets.json>`，verified={lt.get('verified')}）"
                 )
             else:
                 lines.append(f"- `{c['id']}`：{c['local_setup_notes']}")
@@ -1496,7 +1567,7 @@ def validate_contract() -> dict[str, Any]:
             if not isinstance(lt, dict):
                 errors.append(f"{cid}: interaction=local but metadata.local_target missing")
             else:
-                for key in ("start_command", "port", "url", "dummy_flag", "flag_location", "container_name"):
+                for key in ("start_command", "port", "url", "flag_location", "container_name"):
                     if not lt.get(key):
                         errors.append(f"{cid}: metadata.local_target missing {key}")
                 if not lt.get("verified"):
@@ -1533,6 +1604,44 @@ def validate_contract() -> dict[str, Any]:
                 cid = f"{cat_dir.name}/{chal_dir.name}"
                 if cid not in seen_ids and cid != "test/smoke":
                     warnings.append(f"extra challenge status not in 2025 manifest: {cid}")
+    # Dummy flag values live only in benchmark/2025-quals/targets/targets.json;
+    # never in challenge directories (status.json/description/notes/any file).
+    dummy_flags = all_dummy_flags()
+    if dummy_flags:
+        for s in SPECS:
+            cdir = CHALLENGES_DIR / s["category"] / s["slug"]
+            sp2 = cdir / "status.json"
+            if not cdir.is_dir():
+                continue
+            st_cur: dict[str, Any] = {}
+            if sp2.is_file():
+                try:
+                    with sp2.open("r", encoding="utf-8") as f:
+                        st_cur = json.load(f)
+                except Exception:
+                    st_cur = {}
+            cur_status = st_cur.get("status")
+            leaked = False
+            # Import-owned fields are always checked (description / local target metadata).
+            import_fields = json.dumps(
+                {
+                    "description": st_cur.get("description"),
+                    "local_target": (st_cur.get("metadata") or {}).get("local_target"),
+                },
+                ensure_ascii=False,
+            )
+            if any(flag in import_fields for flag in dummy_flags):
+                leaked = True
+            # Runtime solved/partial challenges legitimately contain the solved flag in
+            # flags/notes/exp; for unsolved challenges scan the whole directory because
+            # the import-generated notes/status must not seed the dummy flag.
+            if not leaked and cur_status not in ("solved", "partial"):
+                if find_dummy_flag_leaks(cdir, dummy_flags):
+                    leaked = True
+            if leaked:
+                errors.append(
+                    f"{s['id']}: dummy flag leaked into challenge directory (redact status/description/notes)"
+                )
     return {"ok": not errors, "checked": len(SPECS), "errors": errors, "warnings": warnings}
 
 

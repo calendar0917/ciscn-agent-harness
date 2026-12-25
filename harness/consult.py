@@ -348,7 +348,7 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         cid = args.challenge
 
     pi = cfg.get("pi") or {}
-    exe = pi.get("executable") or "pi"
+    exe = str(consult_cfg.get("executable") or "").strip() or pi.get("executable") or "pi"
     thinking = str(consult_cfg.get("thinking") or "high")
     cmd = [exe]
     if provider:

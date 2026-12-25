@@ -23,7 +23,8 @@ executable = "pi"
 # Model used by per-challenge workers. Override with --provider/--model if needed.
 provider = "magpie"
 model = "group/opgs"
-thinking = "low"
+# Default worker thinking is high; retries escalate via [scheduling].attempt_thinking.
+thinking = "high"
 # Extra CLI args appended to the worker's pi invocation.
 extra_args = []
 # Hard safety flags added by worker.py:
@@ -98,7 +99,7 @@ enabled = true
 executable = ""
 provider = ""
 model = ""
-thinking = "low"
+thinking = "high"
 extra_args = []
 # Event-driven wakes + periodic patrol.
 patrol_interval_sec = 300
@@ -134,14 +135,26 @@ coordinator_grace_sec = 45
 notes_tail_chars = 6000
 # If true, every worker gets the short prompt profile regardless of challenge metadata.
 force_minimal_prompt = false
-# Soft stop-loss budgets per attempt (0 disables a budget). Exceeding either
+# Soft stop-loss budgets per attempt (0/None disables a budget). Exceeding either
 # kills the pi child and marks the challenge stuck with the budget reason.
-max_tokens_per_attempt = 300000
+# Token budget is only a runaway guardrail (NOT a context-window limit): pi's
+# built-in session compaction reduces context but does NOT reduce cumulative
+# usage.totalTokens (which includes cacheRead). Main stop-loss remains wall time
+# + stall + max_attempts; default 1000000 avoids killing normal hard pwn progress.
+max_tokens_per_attempt = 1000000
 max_wall_sec = 1500
-# Coordinator stall detection window (seconds). No new activity OR notes.md not
-# updated for this long (while no tool call is actively in flight) triggers a
-# worker_stalled event. Set 0 to disable.
+# Per-attempt budget multiplier: effective budget = base * multiplier^(attempt-1)
+# (e.g. 1.25 relaxes token/wall budget on later attempts; 1.0 disables).
+budget_multiplier_per_attempt = 1.25
+# Coordinator stall detection window (seconds). A worker is active if EITHER
+# activity.jsonl OR notes.md updated within stall_sec; notes-only staleness no
+# longer kills. Both stale for stall_sec triggers a worker_stalled event.
+# Set 0 to disable.
 stall_sec = 600
+# An in-flight tool call (tool start without matching end) lasting longer than
+# this is treated as stalled even though no new activity is arriving (prevents
+# hanging interactive/long-running commands). Default 300s.
+inflight_tool_max_sec = 300
 
 [competition]
 # ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
@@ -161,14 +174,39 @@ wave_weights = [0, 1000, 500, 100]
 points_weight = 0.1
 retry_penalty = 120
 difficulty_bonus = { triage = 120, easy = 80, medium = 40, hard = 0 }
+# Legacy wave-3 retry gate (compatibility). When auto_retry=true it is ignored;
+# old configs that still contain it remain valid.
 requeue_stuck_on_wave3 = true
-max_attempts = 2
+# --- Autonomous retry / strategy escalation ---------------------------------
+# Automatically retry ANY non-solved terminal state (stuck/partial including
+# worker-reported stuck, timeout, stall, budget, rejected flag format, abnormal
+# exit). Stop only on solved, max_attempts, abandoned, or global budget.
+auto_retry = true
+# Normal attempt cap. sandbox_infra failures are tracked separately and do NOT
+# consume this quota (see max_infra_retries).
+max_attempts = 4
+# Backoff before scheduling an auto-retry: linear = retry_backoff_sec * attempt,
+# or "exponential" = retry_backoff_sec * 2^(attempt-1). 0 disables waiting.
+retry_backoff_sec = 30
+retry_backoff_mode = "linear"
+# Priority bonus applied to retried challenges (on top of retry_penalty).
+retry_priority_boost = 150
+# Separate infra retry allowance (sandbox exit 137/OOM, docker start failure).
+max_infra_retries = 2
+# Strategy ladder by attempt (attempt 1 -> index 0, clamped to last entry).
+# Default: start high, escalate to max and stay there.
+attempt_thinking = ["high", "max", "max", "max"]
+# Optional per-attempt model overrides (empty = use [pi].model for every attempt).
+attempt_models = []
+# Consultant-advice retries get a higher scheduling priority than normal retries.
+consult_priority_boost = 5000
+# Optional global budgets (0 disables). When exceeded, no further retries are
+# scheduled.
+global_max_tokens = 0
+global_max_wall_sec = 0
 # On stall detection, terminate the current attempt and mark stuck. If false,
 # only log worker_stalled and leave the worker running.
 kill_on_stall = true
-# Per-attempt thinking override list (attempt 1 -> index 0, attempt 2 -> index 1,
-# clamped to the last entry). Empty list uses [pi].thinking for every attempt.
-attempt_thinking = ["low", "high"]
 
 [flag]
 # Generic default flag format. Per-challenge metadata may override with "flag_regex".
@@ -181,13 +219,22 @@ prefix = ""
 wave_by_difficulty = { triage = 1, easy = 1, medium = 2, hard = 3 }
 
 [consult]
-# Strong-model consultant channel. Intentionally empty until configured.
-# Set both provider and model (e.g. provider = "magpie", model = "<configured-model-id>")
-# before using `consult.py ask`.
+# Strong-model consultant channel (sanitized notes only). Intentionally empty
+# until configured: set both provider and model before using `consult.py ask`.
 provider = ""
 model = ""
+# Optional consultant CLI executable (empty inherits [pi].executable).
+executable = ""
 thinking = "high"
 timeout_sec = 300
+# Escalation layer: when a challenge reaches max_attempts still non-solved,
+# coordinator automatically creates a sanitized consult request via consult.py
+# and, if provider/model are configured, asks the strong model. Without a
+# configured model it only creates a pending request (event consult_pending).
+auto_on_exhausted = true
+# Extra attempts granted when the consultant returns advice (one per exhausted
+# challenge; higher priority than normal retry). 0 disables the extra retry.
+consult_extra_attempts = 1
 # Terms stripped by the sanitizer (case-insensitive for ASCII words).
 keywords = [
   "flag",

@@ -27,10 +27,15 @@ from common import (
     append_activity,
     atomic_write_json,
     challenge_dir,
+    classify_failure,
+    cleanup_agent_dir_path,
     cleanup_sandbox,
     default_sub_id,
+    docker_inspect,
     docker_rm_force,
+    effective_budget,
     ensure_runtime_dirs,
+    extract_rejected_flags,
     get_interaction,
     get_sandbox_config,
     get_subquestions,
@@ -48,10 +53,13 @@ from common import (
     sandbox_container_name,
     sandbox_env_vars,
     sandbox_image_for_category,
+    select_attempt_model,
+    select_attempt_thinking,
     slug_of,
     summarize_notes,
     sync_legacy_from_flags,
     update_status,
+    upsert_attempt_history,
 )
 
 LIVE_BLOCK_RE = re.compile(
@@ -94,23 +102,12 @@ def _kill_process_tree(pid: int, sig: int = signal.SIGKILL) -> None:
             pass
 
 
-def select_thinking(cfg: dict[str, Any], st: dict[str, Any]) -> str:
-    override = st.get("thinking") or st.get("thinking_override")
-    if override:
-        return str(override)
-    pi_thinking = str((cfg.get("pi") or {}).get("thinking") or "low")
-    sched = cfg.get("scheduling") or {}
-    levels = sched.get("attempt_thinking")
-    if not levels:
-        return pi_thinking
-    if isinstance(levels, str):
-        levels = [levels]
-    levels = [str(x) for x in levels if str(x).strip()]
-    if not levels:
-        return pi_thinking
-    attempt = max(1, int(st.get("attempts") or 1))
-    idx = min(attempt - 1, len(levels) - 1)
-    return levels[idx]
+def select_thinking(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> str:
+    return select_attempt_thinking(cfg, st, attempt=attempt)
+
+
+def select_model(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> str:
+    return select_attempt_model(cfg, st, attempt=attempt)
 
 
 def _python_env_hint(cfg: dict[str, Any], st: dict[str, Any], cdir: Path) -> str:
@@ -253,11 +250,17 @@ def build_minimal_prompt(
         sandbox_block = "\n" + _render_sandbox_rules(
             cfg, st, cdir, image=image, container_name=container_name
         )
+    history_block = ""
+    strategy_block = ""
+    if cfg is not None:
+        history_block = _render_attempt_history_section(st)
+        strategy_block = _render_strategy_section(cfg, st)
     return (
         "You are solving one local CTF challenge autonomously. Do not ask questions.\n"
         f"Working directory: {cdir}\n"
         f"Challenge: {st.get('title')} ({st.get('id')})\n"
         f"{desc_block}{extra}{sandbox_block}\n"
+        f"{history_block}{strategy_block}"
         "Use your tools now:\n"
         "1. Inspect files under dist/ (and work/) to solve the task and find the candidate flag string(s).\n"
         "2. Append a short progress/finding bullet to notes.md.\n"
@@ -266,6 +269,198 @@ def build_minimal_prompt(
         '(and mirror the first into "flag"). If truly stuck, set "status" to "stuck" and a short "last_error".\n'
         "4. End your final reply with exactly one fenced JSON block:\n"
         '```json\n{"status":"solved","flag":"<candidate>","summary":"one line","next_steps":""}\n```\n'
+    )
+
+
+def _fmt_rejected_flags(rejected: Any) -> str:
+    if not rejected:
+        return ""
+    parts: list[str] = []
+    if isinstance(rejected, (list, tuple)):
+        for item in rejected:
+            if isinstance(item, dict):
+                sid = item.get("id") or item.get("sub_id") or "?"
+                flag = str(item.get("flag") or "")
+                reason = str(item.get("reason") or "rejected")
+                parts.append(f"[{sid}] {flag} ({reason})")
+            else:
+                parts.append(str(item))
+    else:
+        parts.append(str(rejected))
+    return "; ".join(p for p in parts if p)
+
+
+def _render_attempt_history_section(st: dict[str, Any]) -> str:
+    lines = ["## Attempt history"]
+    current_attempt = int(st.get("attempts") or 0)
+    hist = st.get("attempt_history") if isinstance(st.get("attempt_history"), list) else []
+    shown = 0
+    entries = sorted(
+        [e for e in hist if isinstance(e, dict)],
+        key=lambda e: int(e.get("attempt") or 0),
+    )
+    for entry in entries:
+        try:
+            att = int(entry.get("attempt") or 0)
+        except (TypeError, ValueError):
+            att = 0
+        if att == current_attempt and str(entry.get("status") or "") == "running":
+            continue
+        rejected = _fmt_rejected_flags(entry.get("rejected_flags"))
+        bits = [
+            f"attempt {att}",
+            f"status={entry.get('status') or '-'}",
+            f"failure_type={entry.get('failure_type') or '-'}",
+            f"error={entry.get('last_error') or '-'}",
+            f"summary={entry.get('summary') or '-'}",
+            f"next_steps={entry.get('next_steps') or '-'}",
+        ]
+        if rejected:
+            bits.append(f"rejected_flags={rejected}")
+        if entry.get("flag_candidate"):
+            bits.append(f"flag_candidate={entry.get('flag_candidate')}")
+        if entry.get("result_file"):
+            bits.append(f"result={entry.get('result_file')}")
+        lines.append("- " + "; ".join(bits))
+        shown += 1
+    if shown == 0 or st.get("last_error") or st.get("last_summary") or st.get("last_next_steps"):
+        lines.append(f"- previous error / reason: {st.get('last_error') or '-'}")
+        lines.append(f"- previous summary: {st.get('last_summary') or '-'}")
+        lines.append(f"- previous next_steps: {st.get('last_next_steps') or '-'}")
+        legacy_rej = _fmt_rejected_flags(extract_rejected_flags(st))
+        if legacy_rej:
+            lines.append(f"- previous rejected_flags: {legacy_rej}")
+    lines.append("")
+    return "\n".join(lines) + "\n\n"
+
+
+def _strategy_hint_for_failure(cfg: dict[str, Any], st: dict[str, Any], failure_type: str, rejected: Any) -> str:
+    ft = (failure_type or "").strip().lower()
+    rejected_txt = _fmt_rejected_flags(rejected)
+    if ft == "flag_format_rejected" or rejected_txt:
+        if not rejected_txt:
+            rejected_txt = _fmt_rejected_flags(extract_rejected_flags(st))
+        return (
+            "- Previous candidate flag(s) were rejected by format validation: "
+            + (rejected_txt or "(see attempt history)")
+            + ". These candidates are NOT the target flag format (该候选不是目标 flag 格式). "
+            "Re-read the challenge statement/attachments and find the real flag source — "
+            "it may be encoded, located elsewhere, or require further exploitation (可能经过编码、另有位置、或需继续利用)."
+        )
+    if ft == "stall":
+        return (
+            "- Previous attempt stalled / was killed due to inactivity or an in-flight tool timeout. "
+            "For every self-written script/exploit use `timeout` (e.g. `timeout 60 python3 ...`), "
+            "never run interactive programs waiting for stdin, and update notes.md between tool calls "
+            "(对每个脚本使用 timeout、禁止无输入的交互程序、工具调用间隙更新 notes.md)."
+        )
+    if ft in ("budget", "wall_timeout"):
+        return (
+            "- Previous attempt was truncated by token/wall budget. Write intermediate conclusions to "
+            "notes.md/exp/ earlier, improve efficiency and avoid repeated exploration "
+            "(上一轮因预算被截断；本轮更早落盘中间结论到 notes/exp，并提高效率/减少重复探索)."
+        )
+    if ft == "sandbox_infra":
+        return (
+            "- Previous attempt hit a sandbox/container infrastructure failure (exit 137/OOM/docker startup). "
+            "This was an infrastructure problem, not a verdict on your approach; a fresh sandbox/attempt is "
+            "available. Continue from saved artifacts in notes.md/exp/ (基础设施原因，切换尝试)."
+        )
+    if ft == "worker_reported_stuck":
+        return (
+            "- Previous attempt reported stuck. Use its next_steps as hints but do NOT repeat the same dead end; "
+            "pick a genuinely different hypothesis/direction."
+        )
+    if ft in ("pi_error", "no_result"):
+        return (
+            "- Previous attempt ended abnormally or without a structured result. Save findings incrementally "
+            "to notes.md/exp/ and always finish with the required fenced JSON result block."
+        )
+    if ft == "partial_incomplete":
+        return (
+            "- Previous attempts already verified some subquestions. Focus only on the missing subquestion(s) "
+            "listed above; do not redo already completed work."
+        )
+    return (
+        "- Review the previous attempt history and existing notes (including excluded hypotheses / dead ends). "
+        "Pick a new direction instead of repeating a method that already failed."
+    )
+
+
+def _render_strategy_section(cfg: dict[str, Any], st: dict[str, Any]) -> str:
+    attempt = max(1, int(st.get("attempts") or 1))
+    thinking = select_thinking(cfg, st, attempt=attempt)
+    model = select_model(cfg, st, attempt=attempt)
+    hist = st.get("attempt_history") if isinstance(st.get("attempt_history"), list) else []
+    completed = [
+        e for e in hist
+        if isinstance(e, dict)
+        and str(e.get("status") or "") != "running"
+        and int(e.get("attempt") or 0) != attempt
+    ]
+    completed.sort(key=lambda e: int(e.get("attempt") or 0))
+    last = completed[-1] if completed else {}
+    failure_type = str(last.get("failure_type") or st.get("last_failure_type") or "")
+    rejected = last.get("rejected_flags") if last else None
+    if not rejected:
+        rejected = extract_rejected_flags(st)
+    if not failure_type:
+        failure_type = classify_failure(st)
+    lines = [
+        "## Strategy for this attempt",
+        f"- Attempt {attempt}: thinking=`{thinking}`, model=`{model}`.",
+        "- Do NOT repeat methods that failed in previous attempts. Read the attempt history above and the "
+        "existing notes (including excluded hypotheses / dead ends), then choose a new direction for this attempt.",
+        _strategy_hint_for_failure(cfg, st, failure_type, rejected),
+    ]
+    if st.get("next_strategy"):
+        lines.append(f"- Coordinator strategy note: {st.get('next_strategy')}")
+    lines.append("")
+    return "\n".join(lines) + "\n\n"
+
+
+def _render_subquestion_progress(st: dict[str, Any]) -> str:
+    subs = get_subquestions(st)
+    if not subs:
+        return ""
+    flags = normalize_flags(st)
+    verified_by_sub: dict[str, dict[str, Any]] = {}
+    for it in flags:
+        if it.get("verified") and str(it.get("flag") or "").strip():
+            sid = match_subquestion_id(st, it.get("id") or it.get("sub_id")) or str(it.get("id"))
+            verified_by_sub[sid] = it
+    attempts = int(st.get("attempts") or 0)
+    if not verified_by_sub and attempts <= 1 and str(st.get("status") or "") != "partial":
+        return ""
+    done: list[str] = []
+    missing: list[str] = []
+    for sq in subs:
+        sid = str(sq["id"])
+        name = sq.get("name") or sid
+        if sid in verified_by_sub:
+            done.append(f"`{sid}` {name} (flag={verified_by_sub[sid].get('flag')})")
+        else:
+            missing.append(f"`{sid}` {name}")
+    lines = ["## Subquestion progress"]
+    lines.append("- completed (verified): " + ("; ".join(done) if done else "(none)"))
+    lines.append("- missing (not yet verified): " + ("; ".join(missing) if missing else "(none)"))
+    if missing:
+        lines.append(
+            "- Focus this attempt on the missing subquestion(s) above; do not redo already verified subquestions. "
+            "Record verified flags in `status.json` flags[] and report all results."
+        )
+    lines.append("")
+    return "\n".join(lines) + "\n\n"
+
+
+def _render_consult_block(st: dict[str, Any]) -> str:
+    advice = str(st.get("consult_advice") or "").strip()
+    if not advice:
+        return ""
+    return (
+        "## Consultant advice (sanitized, from previous escalation)\n\n"
+        + advice[:4000]
+        + "\n\nUse this advice as a new hypothesis/direction for this attempt.\n\n"
     )
 
 
@@ -319,14 +514,10 @@ def build_full_prompt(
         sub_block = "\n".join(lines) + "\n\n"
 
     py_env = _python_env_hint(cfg, st, cdir)
-    retry_block = ""
-    if st.get("last_error") or st.get("last_summary") or st.get("last_next_steps") or int(st.get("attempts") or 0) > 1:
-        retry_block = (
-            "## Previous attempt context (use this to avoid repeating work)\n\n"
-            f"- previous error / reason: {st.get('last_error') or '-'}\n"
-            f"- previous summary: {st.get('last_summary') or '-'}\n"
-            f"- previous next_steps: {st.get('last_next_steps') or '-'}\n\n"
-        )
+    attempt_history_block = _render_attempt_history_section(st)
+    strategy_block = _render_strategy_section(cfg, st)
+    sub_progress_block = _render_subquestion_progress(st)
+    consult_block = _render_consult_block(st)
 
     target_block = ""
     if interaction == "remote" and isinstance(st.get("target"), dict) and st["target"].get("host"):
@@ -352,8 +543,11 @@ def build_full_prompt(
         + target_block
         + "\n"
         + sub_block
+        + sub_progress_block
         + f"## Description\n\n{(st.get('description') or '(none)').strip()}\n\n"
-        + retry_block
+        + attempt_history_block
+        + strategy_block
+        + consult_block
         + f"## Existing notes (structured/compacted when long)\n\n{notes_section}\n",
     ]
     if playbook.strip():
@@ -366,6 +560,7 @@ def build_pi_command(
     prompt: str,
     *,
     thinking: str | None = None,
+    model: str | None = None,
     executable: str | None = None,
     agent_dir: str | None = None,
 ) -> list[str]:
@@ -375,12 +570,12 @@ def build_pi_command(
     if agent_dir:
         cmd += ["--agent-dir", str(agent_dir)]
     provider = pi.get("provider") or ""
-    model = pi.get("model") or ""
-    think = thinking or pi.get("thinking") or "low"
+    model_name = str(model or "").strip() or str(pi.get("model") or "")
+    think = thinking or pi.get("thinking") or "high"
     if provider:
         cmd += ["--provider", str(provider)]
-    if model:
-        cmd += ["--model", str(model)]
+    if model_name:
+        cmd += ["--model", model_name]
     if think:
         cmd += ["--thinking", str(think)]
     cmd += [
@@ -410,6 +605,7 @@ def build_sandbox_command(
     prompt: str,
     *,
     thinking: str | None = None,
+    model: str | None = None,
     agent_dir: Path | str | None = None,
     sandbox: dict[str, Any] | None = None,
 ) -> tuple[list[str], str, str]:
@@ -422,6 +618,7 @@ def build_sandbox_command(
         cfg,
         prompt,
         thinking=thinking,
+        model=model,
         executable=str(sb.get("pi_executable") or "pi"),
         agent_dir="/run/pi-agent" if agent_dir is not None else None,
     )
@@ -500,10 +697,15 @@ def _clean_env(cfg: dict[str, Any]) -> dict[str, str]:
 def _usage_total(usage: dict[str, Any] | None) -> int:
     if not isinstance(usage, dict):
         return 0
+    # Pi reports cumulative usage.totalTokens (input + output + cacheRead).
     total = usage.get("totalTokens")
     if isinstance(total, (int, float)) and total > 0:
         return int(total)
-    return int(usage.get("input") or 0) + int(usage.get("output") or 0)
+    return (
+        int(usage.get("input") or 0)
+        + int(usage.get("output") or 0)
+        + int(usage.get("cacheRead") or 0)
+    )
 
 
 def _compact_usage(usage: dict[str, Any]) -> dict[str, Any]:
@@ -790,10 +992,26 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         image=sandbox_image if sandbox_requested else None,
     )
 
-    thinking = select_thinking(cfg, st)
+    attempt_num = max(1, int(st.get("attempts") or 1))
+    thinking = select_thinking(cfg, st, attempt=attempt_num)
+    model = select_model(cfg, st, attempt=attempt_num)
     timeout = int(worker_cfg.get("timeout_sec", 1800))
-    max_wall = float(worker_cfg.get("max_wall_sec") or 0)
-    max_tokens = int(worker_cfg.get("max_tokens_per_attempt") or 0)
+    sched_cfg = cfg.get("scheduling") or {}
+    budget_multiplier = worker_cfg.get(
+        "budget_multiplier_per_attempt",
+        sched_cfg.get("budget_multiplier_per_attempt", 1.0),
+    )
+    try:
+        budget_multiplier = float(budget_multiplier or 1.0)
+    except (TypeError, ValueError):
+        budget_multiplier = 1.0
+    if budget_multiplier <= 0:
+        budget_multiplier = 1.0
+    max_wall_base = float(worker_cfg.get("max_wall_sec") or 0)
+    # 0/None disables token budget; default is a 1M-token runaway guardrail.
+    max_tokens_base = int(worker_cfg.get("max_tokens_per_attempt", 1000000) or 0)
+    max_wall = effective_budget(max_wall_base, budget_multiplier, attempt_num)
+    max_tokens = int(effective_budget(max_tokens_base, budget_multiplier, attempt_num))
     start_timeout = float(sb_cfg.get("start_timeout_sec", 30))
     stop_timeout = float(sb_cfg.get("stop_timeout_sec", 10))
 
@@ -830,7 +1048,50 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         waiting_local = False
         returncode_local: int | None = None
         start_error: str | None = None
+        killed_by_worker_local = False
+        sandbox_diag_local: dict[str, Any] | None = None
+        diag_logged_local = False
         t0_local = time.monotonic()
+
+        def collect_sandbox_diag(observed: str) -> dict[str, Any] | None:
+            nonlocal sandbox_diag_local
+            if backend != "sandbox" or not sname:
+                return None
+            if sandbox_diag_local is None:
+                sandbox_diag_local = docker_inspect(cfg, sname, timeout=stop_timeout)
+                sandbox_diag_local["observed"] = observed
+                sandbox_diag_local["docker_run_returncode"] = returncode_local
+            return sandbox_diag_local
+
+        def log_sandbox_diag(observed: str) -> None:
+            nonlocal diag_logged_local
+            if diag_logged_local or not sandbox_diag_local:
+                return
+            diag = sandbox_diag_local
+            diag_logged_local = True
+            summary = (
+                f"sandbox exit diagnostics: run_rc={returncode_local} "
+                f"exit_code={diag.get('exit_code')} oom_killed={diag.get('oom_killed')} "
+                f"error={diag.get('error')}"
+            )
+            try:
+                log_event(
+                    cfg,
+                    "sandbox_exit_diagnostics",
+                    challenge_id=cid,
+                    container=sname,
+                    observed=observed,
+                    docker_run_rc=returncode_local,
+                    exit_code=diag.get("exit_code"),
+                    oom_killed=diag.get("oom_killed"),
+                    error=diag.get("error"),
+                    status=diag.get("status"),
+                    running=diag.get("running"),
+                    inspect_ok=diag.get("ok"),
+                )
+                append_activity(cfg, cid, "worker", summary)
+            except Exception:
+                pass
 
         with events_path.open("w", encoding="utf-8") as out_f, stderr_path.open("w", encoding="utf-8") as err_f:
             try:
@@ -852,11 +1113,16 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     "waiting_target_interrupted": False,
                     "start_error": f"failed to start {backend}: {exc}",
                     "duration": duration_local,
+                    "killed_by_worker": True,
+                    "sandbox_exit_diagnostics": None,
                 }
 
             def stop_pi(sig: int = signal.SIGKILL) -> None:
-                nonlocal returncode_local
+                nonlocal returncode_local, killed_by_worker_local
+                killed_by_worker_local = True
                 if backend == "sandbox":
+                    if proc.poll() is not None and proc.poll() != 0:
+                        collect_sandbox_diag("stop_before_rm")
                     docker_rm_force(cfg, sname or "", timeout=stop_timeout)
                     if proc.poll() is None:
                         try:
@@ -915,12 +1181,16 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         break
                     time.sleep(0.05)
                 if start_error:
+                    if sname:
+                        collect_sandbox_diag("start_error")
                     stop_pi()
                     try:
                         proc.wait(timeout=2)
                     except Exception:
                         pass
                     docker_rm_force(cfg, sname or "", timeout=stop_timeout)
+                    if sandbox_diag_local and returncode_local not in (None, 0):
+                        log_sandbox_diag("start_error")
                     duration_local = round(time.monotonic() - t0_local, 2)
                     return {
                         "parser": parser_obj,
@@ -930,6 +1200,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         "waiting_target_interrupted": False,
                         "start_error": start_error,
                         "duration": duration_local,
+                        "killed_by_worker": killed_by_worker_local,
+                        "sandbox_exit_diagnostics": sandbox_diag_local,
                     }
 
             try:
@@ -982,14 +1254,18 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                             stop_pi()
                             break
                         if max_wall > 0 and elapsed > max_wall:
-                            budget_local = f"wall budget exceeded: {elapsed:.0f}s > max_wall_sec={max_wall:g}s"
+                            budget_local = (
+                                f"wall budget exceeded: {elapsed:.0f}s > max_wall_sec={max_wall:g}s "
+                                f"(base={max_wall_base:g}s, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+                            )
                             append_activity(cfg, cid, "worker", budget_local)
                             stop_pi()
                             break
                         if max_tokens > 0 and parser_obj.attempt_tokens > max_tokens:
                             budget_local = (
                                 f"token budget exceeded: {parser_obj.attempt_tokens} "
-                                f"> max_tokens_per_attempt={max_tokens}"
+                                f"> max_tokens_per_attempt={max_tokens} "
+                                f"(base={max_tokens_base}, multiplier={budget_multiplier:g}, attempt={attempt_num})"
                             )
                             append_activity(cfg, cid, "worker", budget_local)
                             stop_pi()
@@ -1012,6 +1288,14 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     read_fh.close()
             finally:
                 if backend == "sandbox" and sname:
+                    if (
+                        sandbox_diag_local is None
+                        and returncode_local not in (None, 0)
+                        and not killed_by_worker_local
+                    ):
+                        collect_sandbox_diag("container_exit")
+                    if sandbox_diag_local is not None and returncode_local not in (None, 0):
+                        log_sandbox_diag(str(sandbox_diag_local.get("observed") or "container_exit"))
                     docker_rm_force(cfg, sname, timeout=stop_timeout)
         if returncode_local is None:
             try:
@@ -1027,6 +1311,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "waiting_target_interrupted": waiting_local,
             "start_error": None,
             "duration": duration_local,
+            "killed_by_worker": killed_by_worker_local,
+            "sandbox_exit_diagnostics": sandbox_diag_local,
         }
 
     cmd: list[str] = []
@@ -1075,6 +1361,14 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     if sandbox_requested:
         try:
             agent_dir_path = Path(tempfile.mkdtemp(prefix="ciscn-sbx-pi-"))
+            try:
+                update_status(
+                    cfg,
+                    cid,
+                    lambda s: s.__setitem__("sandbox_agent_dir", str(agent_dir_path)),
+                )
+            except FileNotFoundError:
+                pass
             rewrite_loopback = bool(
                 sb_cfg.get("add_host_gateway")
                 and str(sb_cfg.get("network") or "bridge") not in ("host", "none")
@@ -1088,6 +1382,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 st,
                 prompt,
                 thinking=thinking,
+                model=model,
                 agent_dir=agent_dir_path,
                 sandbox=sb_cfg,
             )
@@ -1103,7 +1398,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             sandbox_failure = f"sandbox setup failed: {exc}"
             cleanup_sandbox(cfg, cid, force=True)
     else:
-        cmd = build_pi_command(cfg, prompt, thinking=thinking)
+        cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
         outcome = execute("host", cmd)
         actual_backend = "host"
 
@@ -1132,7 +1427,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             cleanup_agent_dir()
             prompt, profile = render_prompt(False)
             prompt_path.write_text(prompt, encoding="utf-8")
-            cmd = build_pi_command(cfg, prompt, thinking=thinking)
+            cmd = build_pi_command(cfg, prompt, thinking=thinking, model=model)
             outcome = execute("host", cmd)
             actual_backend = "host"
         else:
@@ -1151,7 +1446,9 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "docker_command": (docker_cmd[:-1] + ["<prompt>"]) if docker_cmd else None,
                 "backend": "sandbox",
                 "prompt_profile": profile,
+                "attempt": attempt_num,
                 "thinking": thinking,
+                "model": model,
                 "duration_sec": 0.0,
                 "timed_out": False,
                 "budget_exceeded": None,
@@ -1169,6 +1466,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "final_text": "",
                 "structured_result": None,
                 "stderr_tail": stderr_tail,
+                "killed_by_worker": False,
+                "sandbox_exit_diagnostics": (outcome or {}).get("sandbox_exit_diagnostics") if isinstance(outcome, dict) else None,
                 "sandbox": {
                     "enabled": True,
                     "used": False,
@@ -1182,12 +1481,39 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
             def apply_sandbox_failure(s: dict[str, Any]) -> None:
                 s = normalize_status(s)
+                now_fail = now_iso()
                 s["status"] = "stuck"
                 s["last_error"] = f"sandbox error: {sandbox_failure[:300]}"
                 s["worker_pid"] = None
                 s["last_result_file"] = str(result_path)
-                s["finished_at"] = now_iso()
-                s["last_activity_at"] = now_iso()
+                s["finished_at"] = now_fail
+                s["last_activity_at"] = now_fail
+                s["last_failure_type"] = "sandbox_infra"
+                s.pop("sandbox_agent_dir", None)
+                s["sandbox_exit_diagnostics"] = result.get("sandbox_exit_diagnostics")
+                upsert_attempt_history(
+                    s,
+                    {
+                        "attempt": attempt_num,
+                        "started_at": s.get("started_at"),
+                        "finished_at": now_fail,
+                        "status": "stuck",
+                        "failure_type": "sandbox_infra",
+                        "last_error": s.get("last_error"),
+                        "summary": s.get("last_summary"),
+                        "next_steps": s.get("last_next_steps"),
+                        "flag_candidate": None,
+                        "rejected_flags": [],
+                        "tokens": 0,
+                        "tokens_total": int(s.get("tokens_total") or 0),
+                        "duration_sec": 0.0,
+                        "result_file": str(result_path),
+                        "exit_reason": "sandbox_failure",
+                        "thinking": thinking,
+                        "model": model,
+                        "sandbox_exit_diagnostics": result.get("sandbox_exit_diagnostics"),
+                    },
+                )
 
             updated = update_status(cfg, cid, apply_sandbox_failure)
             append_activity(
@@ -1218,10 +1544,14 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
     check_notes()
     if budget_reason is None and max_wall > 0 and duration > max_wall:
-        budget_reason = f"wall budget exceeded: {duration:.0f}s > max_wall_sec={max_wall:g}s"
+        budget_reason = (
+            f"wall budget exceeded: {duration:.0f}s > max_wall_sec={max_wall:g}s "
+            f"(base={max_wall_base:g}s, multiplier={budget_multiplier:g}, attempt={attempt_num})"
+        )
     if budget_reason is None and max_tokens > 0 and parser.attempt_tokens > max_tokens:
         budget_reason = (
-            f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens}"
+            f"token budget exceeded: {parser.attempt_tokens} > max_tokens_per_attempt={max_tokens} "
+            f"(base={max_tokens_base}, multiplier={budget_multiplier:g}, attempt={attempt_num})"
         )
     parsed = parser.as_dict()
     structured = extract_structured_result(parsed.get("final_text") or "")
@@ -1234,6 +1564,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     if returncode is None:
         returncode = None
 
+    sandbox_exit_diagnostics = outcome.get("sandbox_exit_diagnostics")
+    killed_by_worker = bool(outcome.get("killed_by_worker"))
     result = {
         "challenge_id": cid,
         "ts": now_iso(),
@@ -1241,12 +1573,23 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         "docker_command": (docker_cmd[:-1] + ["<prompt>"]) if docker_cmd else None,
         "backend": actual_backend,
         "prompt_profile": profile,
+        "attempt": attempt_num,
         "thinking": thinking,
+        "model": model,
         "duration_sec": duration,
         "timed_out": timed_out,
         "budget_exceeded": budget_reason,
+        "effective_budget": {
+            "max_tokens_per_attempt": max_tokens,
+            "max_wall_sec": max_wall,
+            "base_max_tokens": max_tokens_base,
+            "base_max_wall_sec": max_wall_base,
+            "budget_multiplier_per_attempt": budget_multiplier,
+        },
         "waiting_target_interrupted": waiting_target_interrupted,
         "returncode": returncode,
+        "killed_by_worker": killed_by_worker,
+        "sandbox_exit_diagnostics": sandbox_exit_diagnostics,
         "events_file": str(events_path),
         "stderr_file": str(stderr_path),
         "prompt_file": str(prompt_path),
@@ -1283,6 +1626,16 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     total_tokens = base_tokens + attempt_tokens
     candidate_flags: list[dict[str, Any]] = []
 
+    sandbox_infra_reason: str | None = None
+    if sandbox_used and not timed_out and not budget_reason and not killed_by_worker:
+        diag = sandbox_exit_diagnostics if isinstance(sandbox_exit_diagnostics, dict) else {}
+        if returncode not in (0, None) or diag.get("oom_killed") or diag.get("exit_code") in (137,) or diag.get("error"):
+            if returncode not in (0, None) or diag.get("oom_killed") or diag.get("exit_code") not in (None, 0):
+                sandbox_infra_reason = (
+                    f"container exited abnormally rc={returncode} exit_code={diag.get('exit_code')} "
+                    f"oom_killed={diag.get('oom_killed')} error={diag.get('error')}"
+                )
+
     def apply_result(s: dict[str, Any]) -> None:
         s = normalize_status(s)
         s["worker_pid"] = None
@@ -1292,6 +1645,9 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         s["last_stop_reason"] = parsed.get("stop_reason")
         s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_tokens)
         s["last_activity_at"] = now_iso()
+        if sandbox_exit_diagnostics:
+            s["sandbox_exit_diagnostics"] = sandbox_exit_diagnostics
+        s["last_budget"] = result.get("effective_budget")
 
         flags = normalize_flags(s)
         # Worker-side cannot self-certify verification; coordinator/ops decide.
@@ -1397,6 +1753,9 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             s["status"] = "stuck"
             summary = str((structured or {}).get("summary") or "worker reported stuck")
             s["last_error"] = summary[:300]
+        elif sandbox_infra_reason and not has_candidate:
+            s["status"] = "stuck"
+            s["last_error"] = f"sandbox error: {sandbox_infra_reason[:280]}"
         elif pi_error:
             reason = parsed.get("error_message") or (
                 "timed out" if timed_out else f"pi exit={returncode} stop={parsed.get('stop_reason')}"
@@ -1414,6 +1773,55 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             s["last_error"] = "worker ended without solved status"
         if s.get("status") in ("solved", "partial", "stuck", "waiting_target"):
             s["finished_at"] = now_iso()
+        s.pop("sandbox_agent_dir", None)
+        failure_type = classify_failure(
+            s,
+            result=result,
+            exit_code=returncode,
+            rejected_flags=extract_rejected_flags(s),
+        )
+        s["last_failure_type"] = None if s.get("status") == "solved" else failure_type
+        flags_now = normalize_flags(s)
+        flag_candidate = None
+        for it in flags_now:
+            if it.get("verified") and it.get("flag"):
+                flag_candidate = it.get("flag")
+                break
+        if not flag_candidate:
+            for it in flags_now:
+                if it.get("flag"):
+                    flag_candidate = it.get("flag")
+                    break
+        exit_reason = (
+            budget_reason
+            or (f"pi timeout after {timeout}s" if timed_out else None)
+            or (sandbox_infra_reason if sandbox_infra_reason else None)
+            or result.get("error_message")
+            or f"exit_code={returncode} stop={parsed.get('stop_reason')}"
+        )
+        upsert_attempt_history(
+            s,
+            {
+                "attempt": attempt_num,
+                "started_at": s.get("started_at"),
+                "finished_at": now_iso(),
+                "status": s.get("status"),
+                "failure_type": failure_type,
+                "last_error": s.get("last_error"),
+                "summary": s.get("last_summary"),
+                "next_steps": s.get("last_next_steps"),
+                "flag_candidate": flag_candidate,
+                "rejected_flags": extract_rejected_flags(s),
+                "tokens": attempt_tokens or _usage_total(parsed.get("usage")),
+                "tokens_total": int(s.get("tokens_total") or 0),
+                "duration_sec": duration,
+                "result_file": str(result_path),
+                "exit_reason": str(exit_reason)[:500] if exit_reason else failure_type,
+                "thinking": thinking,
+                "model": model,
+                "sandbox_exit_diagnostics": sandbox_exit_diagnostics,
+            },
+        )
 
     updated = update_status(cfg, cid, apply_result)
     cleanup_agent_dir()

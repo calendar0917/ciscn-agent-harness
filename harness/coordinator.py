@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -27,13 +28,18 @@ from typing import Any
 from common import (
     active_wave,
     append_activity,
+    append_human_note,
     append_jsonl,
     atomic_write_json,
     challenge_dir,
+    classify_failure,
+    cleanup_agent_dir_path,
     cleanup_orphan_sandboxes,
     cleanup_sandbox,
     compute_flag_progress,
+    effective_budget,
     ensure_runtime_dirs,
+    extract_rejected_flags,
     get_interaction,
     get_subquestions,
     inspect_activity,
@@ -49,16 +55,20 @@ from common import (
     path_cfg,
     read_jsonl,
     read_status_path,
+    select_attempt_model,
+    select_attempt_thinking,
     slug_of,
     sync_legacy_from_flags,
     target_present,
     update_status,
+    upsert_attempt_history,
     verify_flag_format,
     default_sub_id,
 )
 
 HARNESS_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = HARNESS_DIR / "worker.py"
+CONSULT_SCRIPT = HARNESS_DIR / "consult.py"
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -129,6 +139,533 @@ class Coordinator:
         self.children: dict[str, dict[str, Any]] = {}
         self._stop_requested = False
         self._init_db()
+
+    # ---------- retry / strategy / consult helpers ----------
+    def _sched_cfg(self) -> dict[str, Any]:
+        return self.cfg.get("scheduling") or {}
+
+    def auto_retry_enabled(self) -> bool:
+        return bool(self._sched_cfg().get("auto_retry", True))
+
+    def max_infra_retries(self) -> int:
+        try:
+            return max(0, int(self._sched_cfg().get("max_infra_retries", 2)))
+        except (TypeError, ValueError):
+            return 2
+
+    def consult_auto_enabled(self) -> bool:
+        c = self.cfg.get("consult") or {}
+        return bool(c.get("auto_on_exhausted", True))
+
+    def consult_extra_attempts(self) -> int:
+        c = self.cfg.get("consult") or {}
+        try:
+            return max(0, int(c.get("consult_extra_attempts", 1)))
+        except (TypeError, ValueError):
+            return 1
+
+    def _history_entries(self, st: dict[str, Any]) -> list[dict[str, Any]]:
+        hist = st.get("attempt_history")
+        if not isinstance(hist, list):
+            return []
+        out = []
+        for e in hist:
+            if isinstance(e, dict):
+                out.append(e)
+        return sorted(out, key=lambda e: int(e.get("attempt") or 0))
+
+    def _normal_attempt_failures(self, st: dict[str, Any]) -> int:
+        entries = [
+            e for e in self._history_entries(st)
+            if str(e.get("status") or "") != "running"
+            and not (not e.get("finished_at") and not e.get("failure_type"))
+        ]
+        if entries:
+            return sum(1 for e in entries if str(e.get("failure_type") or "") != "sandbox_infra")
+        return max(0, int(st.get("attempts") or 0) - int(st.get("infra_failures") or 0))
+
+    def _infra_failure_count(self, st: dict[str, Any]) -> int:
+        entries = [
+            e for e in self._history_entries(st)
+            if str(e.get("status") or "") != "running"
+        ]
+        if entries:
+            return sum(1 for e in entries if str(e.get("failure_type") or "") == "sandbox_infra")
+        try:
+            return int(st.get("infra_failures") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _last_attempt_failure_type(self, st: dict[str, Any]) -> str | None:
+        entries = [
+            e for e in self._history_entries(st)
+            if str(e.get("status") or "") != "running"
+        ]
+        if entries:
+            return entries[-1].get("failure_type")
+        return st.get("last_failure_type")
+
+    def _global_budget_reason(self, current_st: dict[str, Any] | None = None, current_cid: str | None = None) -> str | None:
+        sched = self._sched_cfg()
+        max_tokens = sched.get("global_max_tokens", sched.get("global_token_budget", 0))
+        try:
+            max_tokens = int(max_tokens or 0)
+        except (TypeError, ValueError):
+            max_tokens = 0
+        if max_tokens > 0:
+            total = 0
+            for st in self.all_statuses():
+                if current_cid and st.get("id") == current_cid:
+                    continue
+                total += int(st.get("tokens_total") or 0)
+            if current_st is not None:
+                total += int(current_st.get("tokens_total") or 0)
+            if total >= max_tokens:
+                return f"global token budget exhausted ({total} >= {max_tokens})"
+        max_wall = sched.get("global_max_wall_sec", sched.get("global_wall_budget_sec", 0))
+        try:
+            max_wall = float(max_wall or 0)
+        except (TypeError, ValueError):
+            max_wall = 0.0
+        if max_wall > 0:
+            comp = self.cfg.get("competition") or {}
+            start_ts = parse_iso(comp.get("start_time"))
+            if start_ts is not None:
+                elapsed = max(0.0, now_ts() - start_ts)
+            else:
+                elapsed = 0.0
+                for st in self.all_statuses():
+                    if current_cid and st.get("id") == current_cid:
+                        continue
+                    elapsed += float(st.get("total_elapsed_sec") or st.get("elapsed_sec") or 0)
+                if current_st is not None:
+                    elapsed += float(current_st.get("total_elapsed_sec") or current_st.get("elapsed_sec") or 0)
+            if elapsed >= max_wall:
+                return f"global wall budget exhausted ({elapsed:.0f}s >= {max_wall:g}s)"
+        return None
+
+    def _can_retry_status(self, cid: str, st: dict[str, Any]) -> tuple[bool, str]:
+        status = st.get("status")
+        if status not in ("stuck", "partial"):
+            return False, "not_retryable"
+        budget_reason = self._global_budget_reason(current_st=st, current_cid=cid)
+        if budget_reason:
+            return False, "global_budget"
+        max_att = self.effective_max_attempts(st)
+        normal_failed = self._normal_attempt_failures(st)
+        last_failure = self._last_attempt_failure_type(st)
+        infra_failures = self._infra_failure_count(st)
+        if normal_failed < max_att:
+            if last_failure == "sandbox_infra" and infra_failures > self.max_infra_retries():
+                return False, "max_infra_retries"
+            return True, "consult_retry" if st.get("retry_source") == "consult" else "auto_retry"
+        if int(st.get("consult_extra_attempts_left") or 0) > 0:
+            return True, "consult_retry"
+        return False, "max_attempts"
+
+    def _retry_backoff_seconds(self, st: dict[str, Any], attempt: int) -> float:
+        sched = self._sched_cfg()
+        try:
+            base = float(sched.get("retry_backoff_sec", 30) or 0)
+        except (TypeError, ValueError):
+            base = 30.0
+        mode = str(sched.get("retry_backoff_mode") or "linear").lower()
+        att = max(1, int(attempt or 1))
+        if base <= 0:
+            return 0.0
+        if mode == "exponential":
+            return max(0.0, base * (2 ** (att - 1)))
+        return max(0.0, base * att)
+
+    def _next_strategy_text(self, st: dict[str, Any]) -> str:
+        ft = str(st.get("last_failure_type") or self._last_attempt_failure_type(st) or "").lower()
+        if ft == "flag_format_rejected":
+            return "Previous flag candidates were rejected by format validation; do not resubmit them; re-read attachments and find the real flag source."
+        if ft == "stall":
+            return "Previous attempt stalled: wrap every script with timeout, never wait on stdin, update notes between tool calls."
+        if ft in ("budget", "wall_timeout"):
+            return "Previous attempt hit budget: persist intermediate results to notes/exp earlier and avoid repeated exploration."
+        if ft == "sandbox_infra":
+            return "Previous attempt failed due to sandbox infrastructure; retry in a fresh sandbox from saved artifacts."
+        if ft == "worker_reported_stuck":
+            return "Previous attempt reported stuck; follow next_steps but choose a genuinely new direction."
+        if ft in ("pi_error", "no_result"):
+            return "Previous attempt crashed or lacked a structured result; save findings incrementally and end with the required JSON block."
+        if ft == "partial_incomplete":
+            return "Previous attempt partially solved the challenge; focus on missing subquestions only."
+        return "Review prior attempt failures and notes; pick a new approach instead of repeating failed methods."
+
+    def _snapshot_attempt_artifacts(
+        self, cid: str, attempt: int, result_file: Path
+    ) -> tuple[Path | None, Path | None]:
+        cdir = challenge_dir(self.cfg, cid)
+        exp_dir = cdir / "exp"
+        exp_snap: Path | None = None
+        if exp_dir.is_dir():
+            try:
+                items = [p for p in exp_dir.iterdir() if not p.name.startswith("attempt-")]
+            except Exception:
+                items = []
+            if items:
+                exp_snap = exp_dir / f"attempt-{attempt}"
+                exp_snap.mkdir(parents=True, exist_ok=True)
+                try:
+                    shutil.copytree(
+                        exp_dir,
+                        exp_snap,
+                        dirs_exist_ok=True,
+                        ignore=lambda _dir, names: [n for n in names if n.startswith("attempt-")],
+                    )
+                except Exception:
+                    pass
+        archive_result: Path | None = None
+        if result_file.exists():
+            archive_result = path_cfg(self.cfg, "results_dir") / f"{slug_of(cid)}.attempt{attempt}.json"
+            try:
+                shutil.copy2(result_file, archive_result)
+            except Exception:
+                archive_result = None
+        return archive_result, exp_snap
+
+    def _collect_rejected(self, cid: str, st: dict[str, Any]) -> list[dict[str, Any]]:
+        ledger = [
+            r for r in read_jsonl(path_cfg(self.cfg, "flags_ledger"))
+            if r.get("challenge_id") == cid
+        ]
+        return extract_rejected_flags(st, ledger)
+
+    def write_kill_result(
+        self, cid: str, reason: str, *, returncode: int | None = None, extra: dict[str, Any] | None = None
+    ) -> tuple[Path, dict[str, Any]]:
+        results_dir = path_cfg(self.cfg, "results_dir")
+        results_dir.mkdir(parents=True, exist_ok=True)
+        result_file = results_dir / f"{slug_of(cid)}.json"
+        data: dict[str, Any] = {}
+        incoming_attempt = None
+        if isinstance(extra, dict) and extra.get("attempt") is not None:
+            try:
+                incoming_attempt = int(extra.get("attempt"))
+            except (TypeError, ValueError):
+                incoming_attempt = None
+        if result_file.exists():
+            try:
+                loaded = json.loads(result_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        if incoming_attempt is not None and data:
+            try:
+                prev_attempt = int(data.get("attempt")) if data.get("attempt") is not None else None
+            except (TypeError, ValueError):
+                prev_attempt = None
+            if prev_attempt is not None and prev_attempt != incoming_attempt:
+                data = {}
+        reason_low = str(reason or "").lower()
+        kind = "stall" if "stall" in reason_low else ("timeout" if "timeout" in reason_low else "killed")
+        data.update(
+            {
+                "challenge_id": cid,
+                "ts": now_iso(),
+                "reason": kind,
+                "kill_reason": reason,
+                "error_message": reason,
+                "killed": True,
+            }
+        )
+        if returncode is not None:
+            data["returncode"] = returncode
+        if kind == "stall":
+            data["stall_reason"] = reason
+            data["timed_out"] = False
+        elif kind == "timeout":
+            data["timed_out"] = True
+        if "budget" in reason_low:
+            data["budget_exceeded"] = reason
+        data.setdefault("events_file", str(path_cfg(self.cfg, "logs_dir") / f"{slug_of(cid)}.events.jsonl"))
+        data.setdefault("tool_counts", {})
+        data.setdefault("final_text", "")
+        data.setdefault("structured_result", None)
+        if extra:
+            data.update(extra)
+        atomic_write_json(result_file, data)
+        return result_file, data
+
+    def cleanup_agent_dir_for_status(self, cid: str, st: dict[str, Any] | None = None) -> bool:
+        if st is None:
+            st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        removed = False
+        for key in ("sandbox_agent_dir", "agent_dir"):
+            path = st.get(key)
+            if path and cleanup_agent_dir_path(path):
+                removed = True
+        if st.get("sandbox_agent_dir") or st.get("agent_dir"):
+            try:
+                update_status(
+                    self.cfg,
+                    cid,
+                    lambda s: (s.pop("sandbox_agent_dir", None), s.pop("agent_dir", None)),
+                )
+            except FileNotFoundError:
+                pass
+        return removed
+
+    def _cleanup_proc_agent_dirs(self, cid: str) -> bool:
+        """Best-effort cleanup of /tmp/ciscn-sbx-pi-* referenced by this challenge's processes."""
+        removed = False
+        try:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    raw = (entry / "cmdline").read_bytes()
+                except Exception:
+                    continue
+                joined = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
+                if cid not in joined and slug_of(cid) not in joined:
+                    continue
+                for m in re.findall(r"(/[A-Za-z0-9._/-]*ciscn-sbx-pi-[A-Za-z0-9_-]+)", joined):
+                    if cleanup_agent_dir_path(m):
+                        removed = True
+        except Exception:
+            pass
+        return removed
+
+    def _record_kill_attempt(self, cid: str, reason: str, result_path: Path) -> None:
+        result_data: dict[str, Any] = {}
+        try:
+            loaded = json.loads(result_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                result_data = loaded
+        except Exception:
+            pass
+
+        def mut(st: dict[str, Any]) -> None:
+            st = normalize_status(st)
+            failure_type = classify_failure(
+                st, result=result_data, kill_reason=reason, exit_code=result_data.get("returncode"),
+                rejected_flags=self._collect_rejected(cid, st),
+            )
+            st["last_failure_type"] = None if st.get("status") == "solved" else failure_type
+            attempt_no = max(1, int(st.get("attempts") or 1))
+            prev = next((e for e in st.get("attempt_history") or [] if isinstance(e, dict) and int(e.get("attempt") or 0) == attempt_no), {})
+            usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
+            tokens = int(usage.get("totalTokens") or 0) or int((st.get("last_usage") or {}).get("totalTokens") or 0)
+            entry = {
+                "attempt": attempt_no,
+                "started_at": st.get("started_at"),
+                "finished_at": now_iso(),
+                "status": st.get("status"),
+                "failure_type": failure_type,
+                "last_error": st.get("last_error"),
+                "summary": st.get("last_summary"),
+                "next_steps": st.get("last_next_steps"),
+                "flag_candidate": next((it.get("flag") for it in normalize_flags(st) if it.get("verified") and it.get("flag")), None),
+                "rejected_flags": self._collect_rejected(cid, st),
+                "tokens": tokens,
+                "tokens_total": int(st.get("tokens_total") or 0),
+                "duration_sec": result_data.get("duration_sec") or st.get("elapsed_sec") or 0,
+                "result_file": str(result_path),
+                "exit_reason": reason,
+                "thinking": prev.get("thinking") or select_attempt_thinking(self.cfg, st, attempt_no),
+                "model": prev.get("model") or select_attempt_model(self.cfg, st, attempt_no),
+                "sandbox_exit_diagnostics": result_data.get("sandbox_exit_diagnostics"),
+            }
+            upsert_attempt_history(st, entry)
+            hist = self._history_entries(st)
+            st["infra_failures"] = sum(1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra")
+            st["next_strategy"] = self._next_strategy_text(st)
+
+        try:
+            update_status(self.cfg, cid, mut)
+        except FileNotFoundError:
+            pass
+
+    def _maybe_auto_consult(self, cid: str, st: dict[str, Any]) -> bool:
+        """Escalate an exhausted non-solved challenge through the sanitized consult channel."""
+        if not self.auto_retry_enabled() or not self.consult_auto_enabled():
+            return False
+        if st.get("status") not in ("stuck", "partial"):
+            return False
+        if st.get("auto_retry_scheduled"):
+            return False
+        if st.get("consult_auto_attempted"):
+            return False
+        can, reason = self._can_retry_status(cid, st)
+        if can:
+            return False
+        if reason not in ("max_attempts", "max_infra_retries"):
+            return False
+        consult_cfg = self.cfg.get("consult") or {}
+        question = (
+            "I am solving an offline CTF challenge with repeated failed attempts. "
+            "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below. "
+            f"Last failure type: {st.get('last_failure_type') or reason}. "
+            f"Last error: {str(st.get('last_error') or '')[:300]}. "
+            f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
+        )
+        cfg_path = self.config_path or self.cfg.get("_config_path")
+        base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
+        if cfg_path:
+            base_cmd += ["--config", str(cfg_path)]
+        req_cmd = base_cmd + ["request", "--challenge", cid, "--question", question]
+        try:
+            req_res = subprocess.run(req_cmd, capture_output=True, text=True, timeout=60, cwd=str(HARNESS_DIR))
+        except Exception as exc:
+            log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"request failed: {exc}")
+            return False
+        if req_res.returncode != 0:
+            log_event(
+                self.cfg,
+                "consult_error",
+                challenge_id=cid,
+                reason=(req_res.stderr or req_res.stdout or "request failed")[-500:],
+            )
+            return False
+        # Reload consult_request written by consult.py.
+        current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+        cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
+        req_file = cr.get("request_file")
+        if not req_file:
+            for line in (req_res.stdout or "").splitlines():
+                if line.startswith("request saved:"):
+                    req_file = line.split(":", 1)[1].strip()
+                    break
+        model_configured = bool(str(consult_cfg.get("model") or "").strip())
+        if not model_configured:
+            try:
+                update_status(
+                    self.cfg,
+                    cid,
+                    lambda s: (
+                        s.__setitem__("consult_auto_attempted", True),
+                        s.__setitem__("auto_retry_scheduled", False),
+                        s.__setitem__("auto_retry_exhausted", True),
+                    ),
+                )
+            except FileNotFoundError:
+                pass
+            log_event(
+                self.cfg,
+                "consult_pending",
+                challenge_id=cid,
+                request_file=req_file,
+                reason="consult model not configured",
+            )
+            return False
+        ask_cmd = base_cmd + ["ask", "--request", str(req_file)]
+        try:
+            ask_res = subprocess.run(
+                ask_cmd,
+                capture_output=True,
+                text=True,
+                timeout=int(consult_cfg.get("timeout_sec", 300) or 300) + 30,
+                cwd=str(HARNESS_DIR),
+            )
+        except Exception as exc:
+            log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"ask failed: {exc}")
+            try:
+                update_status(self.cfg, cid, lambda s: s.__setitem__("consult_auto_attempted", True))
+            except FileNotFoundError:
+                pass
+            return False
+        current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+        cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
+        response_file = cr.get("response_file")
+        advice = ""
+        if ask_res.returncode == 0 and response_file:
+            try:
+                advice = Path(str(response_file)).read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                advice = (ask_res.stdout or "").strip()
+        if ask_res.returncode != 0 or not advice:
+            try:
+                update_status(self.cfg, cid, lambda s: s.__setitem__("consult_auto_attempted", True))
+            except FileNotFoundError:
+                pass
+            log_event(
+                self.cfg,
+                "consult_error",
+                challenge_id=cid,
+                reason=(ask_res.stderr or "consultant returned no advice")[-500:],
+                request_file=req_file,
+            )
+            return False
+        advice = advice[:4000]
+        append_human_note(self.cfg, cid, "consultant advice: " + advice, marker="[consult]")
+        extra = self.consult_extra_attempts()
+        scheduled = extra > 0
+        retry_at = now_iso() if scheduled else None
+
+        def apply_consult(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["consult_auto_attempted"] = True
+            s["consult_advice"] = advice
+            s["consult_extra_attempts_left"] = max(int(s.get("consult_extra_attempts_left") or 0), extra)
+            s["consult_retry"] = scheduled
+            if scheduled:
+                s["auto_retry_scheduled"] = True
+                s["next_retry_at"] = retry_at
+                s["retry_source"] = "consult"
+                s["auto_retry_exhausted"] = False
+                s["priority"] = s.get("priority") if s.get("priority") is not None else None
+                s["next_strategy"] = (
+                    "Consultant advice is available (see Consultant advice section / notes.md [consult]). "
+                    "Try the suggested new direction; do not repeat prior failed methods."
+                )
+            else:
+                s["auto_retry_exhausted"] = True
+            if isinstance(s.get("consult_request"), dict):
+                cr2 = dict(s["consult_request"])
+                cr2["status"] = "answered"
+                cr2["response_file"] = response_file
+                cr2["used_for_retry"] = scheduled
+                s["consult_request"] = cr2
+
+        try:
+            update_status(self.cfg, cid, apply_consult)
+        except FileNotFoundError:
+            pass
+        log_event(
+            self.cfg,
+            "consult_auto_answered",
+            challenge_id=cid,
+            request_file=req_file,
+            response_file=response_file,
+            extra_attempts=extra,
+            retry_scheduled=scheduled,
+        )
+        if scheduled:
+            log_event(
+                self.cfg,
+                "consult_extra_attempt_scheduled",
+                challenge_id=cid,
+                retry_at=retry_at,
+                extra_attempts=extra,
+            )
+        return scheduled
+
+    def next_retry_delay(self) -> float | None:
+        """Return seconds until the earliest scheduled auto-retry, or None if none."""
+        if not self.auto_retry_enabled():
+            return None
+        now = now_ts()
+        earliest: float | None = None
+        for st in self.all_statuses():
+            if st.get("status") not in ("stuck", "partial"):
+                continue
+            if st.get("status") in ("solved", "abandoned", "waiting_target", "running"):
+                continue
+            cid = st.get("id") or ""
+            can, _reason = self._can_retry_status(cid, st)
+            if not can:
+                continue
+            next_at = parse_iso(st.get("next_retry_at"))
+            if next_at is None:
+                return 0.0
+            delay = max(0.0, next_at - now)
+            earliest = delay if earliest is None else min(earliest, delay)
+        return earliest
 
     # ---------- SQLite target/container lease pool ----------
     def _conn(self) -> sqlite3.Connection:
@@ -393,11 +930,17 @@ class Coordinator:
         points = float(st.get("points") or 0)
         points_weight = float(sched.get("points_weight", 0.1))
         retry_penalty = float(sched.get("retry_penalty", 120))
+        retry_boost = float(sched.get("retry_priority_boost", 0) or 0)
+        consult_boost = float(sched.get("consult_priority_boost", 5000) or 5000)
         attempts = int(st.get("attempts") or 0)
         if fn == "points_first":
             score = points * 10.0 + wave_weight * 0.01 + diff_bonus - attempts * retry_penalty
         else:
             score = wave_weight + diff_bonus + points * points_weight - attempts * retry_penalty
+        if attempts > 0:
+            score += retry_boost
+        if st.get("retry_source") == "consult" or st.get("consult_retry"):
+            score += consult_boost
         if st.get("priority") is not None:
             try:
                 score += float(st["priority"])
@@ -408,7 +951,7 @@ class Coordinator:
     def effective_max_attempts(self, st: dict[str, Any]) -> int:
         if st.get("max_attempts"):
             return int(st["max_attempts"])
-        return int((self.cfg.get("scheduling") or {}).get("max_attempts", 2))
+        return int((self.cfg.get("scheduling") or {}).get("max_attempts", 4))
 
     def _pid_matches_worker(self, pid: int, cid: str) -> bool:
         cmdline = _proc_cmdline(pid)
@@ -476,6 +1019,8 @@ class Coordinator:
 
     def _mark_stuck(self, cid: str, reason: str) -> None:
         cleanup_sandbox(self.cfg, cid)
+        self.cleanup_agent_dir_for_status(cid)
+
         def mut(st: dict[str, Any]) -> None:
             if st.get("status") in ("abandoned", "waiting_target"):
                 st["last_error"] = reason
@@ -576,6 +1121,17 @@ class Coordinator:
     ) -> None:
         cdir = challenge_dir(self.cfg, cid)
         result_file = path_cfg(self.cfg, "results_dir") / f"{slug_of(cid)}.json"
+        pre_status = read_status_path(cdir / "status.json") or {}
+        pre_attempt = max(1, int(pre_status.get("attempts") or 1))
+        archive_result, exp_snapshot = self._snapshot_attempt_artifacts(cid, pre_attempt, result_file)
+        result_data: dict[str, Any] = {}
+        if result_file.exists():
+            try:
+                loaded = json.loads(result_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    result_data = loaded
+            except Exception:
+                result_data = {}
         outcome: dict[str, Any] = {}
 
         def mut(st: dict[str, Any]) -> None:
@@ -650,6 +1206,8 @@ class Coordinator:
                 st["status"] = "abandoned"
                 st["worker_pid"] = None
                 st["container"] = None
+                st["auto_retry_scheduled"] = False
+                st["next_retry_at"] = None
                 st["finished_at"] = st.get("finished_at") or now_iso()
                 outcome["status"] = "abandoned"
                 return
@@ -659,6 +1217,8 @@ class Coordinator:
                 st["last_error"] = st.get("last_error") or "waiting for target address"
                 st["worker_pid"] = None
                 st["container"] = None
+                st["auto_retry_scheduled"] = False
+                st["next_retry_at"] = None
                 st["finished_at"] = now_iso()
                 outcome["status"] = "waiting_target"
                 return
@@ -703,6 +1263,116 @@ class Coordinator:
                 st["total_elapsed_sec"] = round(float(st.get("total_elapsed_sec") or 0) + elapsed, 2)
             if result_file.exists():
                 st["last_result_file"] = str(result_file)
+            if archive_result and archive_result.exists():
+                st["last_attempt_result_file"] = str(archive_result)
+            if exp_snapshot and exp_snapshot.exists():
+                st["last_exp_snapshot"] = str(exp_snapshot)
+
+            rejected = self._collect_rejected(cid, st)
+            failure_type = classify_failure(
+                st,
+                result=result_data,
+                kill_reason=kill_reason,
+                exit_code=exit_code,
+                rejected_flags=rejected,
+            )
+            st["last_failure_type"] = None if st.get("status") == "solved" else failure_type
+            attempt_no = max(1, int(st.get("attempts") or 1))
+            prev_entry = next(
+                (
+                    e for e in st.get("attempt_history") or []
+                    if isinstance(e, dict) and int(e.get("attempt") or 0) == attempt_no
+                ),
+                {},
+            )
+            usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
+            tokens_attempt = int(usage.get("totalTokens") or 0)
+            if tokens_attempt <= 0 and isinstance(st.get("last_usage"), dict):
+                tokens_attempt = int((st.get("last_usage") or {}).get("totalTokens") or 0)
+            flag_candidate = None
+            for it in st.get("flags") or []:
+                if it.get("verified") and it.get("flag"):
+                    flag_candidate = it.get("flag")
+                    break
+            if not flag_candidate:
+                for it in st.get("flags") or []:
+                    if it.get("flag"):
+                        flag_candidate = it.get("flag")
+                        break
+            budget_reason = result_data.get("budget_exceeded") if isinstance(result_data, dict) else None
+            exit_reason = (
+                kill_reason
+                or budget_reason
+                or (result_data.get("error_message") if isinstance(result_data, dict) else None)
+                or (f"exit_code={exit_code}" if exit_code is not None else None)
+                or failure_type
+            )
+            result_for_history = (
+                str(archive_result)
+                if archive_result and archive_result.exists()
+                else str(result_file)
+            )
+            entry = {
+                "attempt": attempt_no,
+                "started_at": st.get("started_at"),
+                "finished_at": now,
+                "status": st.get("status"),
+                "failure_type": failure_type,
+                "last_error": st.get("last_error"),
+                "summary": st.get("last_summary"),
+                "next_steps": st.get("last_next_steps"),
+                "flag_candidate": flag_candidate,
+                "rejected_flags": rejected,
+                "tokens": tokens_attempt,
+                "tokens_total": int(st.get("tokens_total") or 0),
+                "duration_sec": result_data.get("duration_sec") if isinstance(result_data, dict) and result_data.get("duration_sec") is not None else st.get("elapsed_sec"),
+                "result_file": result_for_history,
+                "result_file_latest": str(result_file),
+                "exit_reason": str(exit_reason)[:500] if exit_reason else failure_type,
+                "thinking": prev_entry.get("thinking") or select_attempt_thinking(self.cfg, st, attempt_no),
+                "model": prev_entry.get("model") or select_attempt_model(self.cfg, st, attempt_no),
+                "sandbox_exit_diagnostics": (
+                    result_data.get("sandbox_exit_diagnostics") if isinstance(result_data, dict) else None
+                ),
+            }
+            if exp_snapshot and exp_snapshot.exists():
+                entry["exp_snapshot"] = str(exp_snapshot)
+            upsert_attempt_history(st, entry)
+            hist = self._history_entries(st)
+            st["infra_failures"] = sum(
+                1 for e in hist if str(e.get("failure_type") or "") == "sandbox_infra"
+            )
+
+            if st.get("status") in ("stuck", "partial"):
+                if self.auto_retry_enabled():
+                    can, retry_reason = self._can_retry_status(cid, st)
+                    if can:
+                        delay = self._retry_backoff_seconds(st, attempt_no)
+                        st["auto_retry_scheduled"] = True
+                        st["next_retry_at"] = _iso_from_ts(now_ts() + delay)
+                        st["retry_source"] = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                        st["auto_retry_exhausted"] = False
+                        st["last_retry_reason"] = retry_reason
+                    else:
+                        st["auto_retry_scheduled"] = False
+                        st["next_retry_at"] = None
+                        st["retry_source"] = None
+                        st["auto_retry_exhausted"] = retry_reason in (
+                            "max_attempts",
+                            "max_infra_retries",
+                            "global_budget",
+                        )
+                        st["last_retry_blocked_reason"] = retry_reason
+                else:
+                    st["auto_retry_scheduled"] = False
+                    st["next_retry_at"] = None
+                st["next_strategy"] = self._next_strategy_text(st)
+            else:
+                st["auto_retry_scheduled"] = False
+                st["next_retry_at"] = None
+                st["retry_source"] = None
+                if st.get("status") == "solved":
+                    st["auto_retry_exhausted"] = False
             outcome["status"] = st.get("status")
             outcome["progress"] = progress["progress"]
             outcome["last_error"] = st.get("last_error")
@@ -724,7 +1394,12 @@ class Coordinator:
             elapsed_sec=updated.get("elapsed_sec"),
             last_error=updated.get("last_error"),
             kill_reason=kill_reason,
+            failure_type=updated.get("last_failure_type"),
+            auto_retry_scheduled=updated.get("auto_retry_scheduled"),
+            next_retry_at=updated.get("next_retry_at"),
         )
+        if updated.get("status") in ("stuck", "partial") and not updated.get("auto_retry_scheduled"):
+            self._maybe_auto_consult(cid, updated)
 
     # ---------- scheduling ----------
     def schedule(self) -> int:
@@ -794,8 +1469,64 @@ class Coordinator:
                     status = "queued"
                 except FileNotFoundError:
                     pass
+            elif status in ("stuck", "partial") and self.auto_retry_enabled():
+                can, retry_reason = self._can_retry_status(cid, st)
+                if can:
+                    next_at = parse_iso(st.get("next_retry_at"))
+                    due = next_at is None or next_at <= now_ts()
+                    if due:
+                        if interaction == "remote" and not target_present(st):
+                            try:
+                                update_status(
+                                    self.cfg,
+                                    cid,
+                                    lambda s: (
+                                        s.__setitem__("status", "waiting_target"),
+                                        s.__setitem__("last_error", "waiting for target address"),
+                                        s.__setitem__("finished_at", None),
+                                        s.__setitem__("auto_retry_scheduled", False),
+                                        s.__setitem__("next_retry_at", None),
+                                    ),
+                                )
+                                st["status"] = "waiting_target"
+                                log_event(
+                                    self.cfg,
+                                    "waiting_target",
+                                    challenge_id=cid,
+                                    reason="auto-retry remote challenge needs target address",
+                                )
+                            except FileNotFoundError:
+                                pass
+                            continue
+                        retry_source = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                        try:
+                            def mut_retry(s: dict[str, Any], _src: str = retry_source) -> None:
+                                s["status"] = "queued"
+                                s["finished_at"] = None
+                                s["auto_retry_scheduled"] = False
+                                s["next_retry_at"] = None
+                                s["retry_source"] = _src
+
+                            update_status(self.cfg, cid, mut_retry)
+                            st["status"] = "queued"
+                            st["finished_at"] = None
+                            st["auto_retry_scheduled"] = False
+                            st["next_retry_at"] = None
+                            st["retry_source"] = retry_source
+                            log_event(
+                                self.cfg,
+                                "challenge_requeued",
+                                challenge_id=cid,
+                                reason=retry_reason,
+                                attempts=st.get("attempts"),
+                                failure_type=st.get("last_failure_type"),
+                                retry_source=retry_source,
+                            )
+                        except FileNotFoundError:
+                            pass
             elif (
                 status == "stuck"
+                and not self.auto_retry_enabled()
                 and retry_on_wave3
                 and (active is None or active >= 3)
                 and int(st.get("attempts") or 0) < self.effective_max_attempts(st)
@@ -877,13 +1608,49 @@ class Coordinator:
             return False
 
         def mut(st: dict[str, Any]) -> None:
+            st = normalize_status(st)
             st["status"] = "running"
             st["worker_pid"] = proc.pid
             st["attempts"] = int(st.get("attempts") or 0) + 1
+            attempt_no = st["attempts"]
             st["started_at"] = now_iso()
             st["dispatched_at"] = now_iso()
             st["finished_at"] = None
             st["container"] = None
+            st["auto_retry_scheduled"] = False
+            st["next_retry_at"] = None
+            st["failure_type"] = None
+            retry_source = st.get("retry_source")
+            if retry_source == "consult":
+                st["consult_extra_attempts_left"] = max(0, int(st.get("consult_extra_attempts_left") or 0) - 1)
+                st["consult_retry"] = False
+            st["last_attempt_source"] = retry_source or ("initial" if attempt_no == 1 else "auto_retry")
+            thinking = select_attempt_thinking(self.cfg, st, attempt_no)
+            model = select_attempt_model(self.cfg, st, attempt_no)
+            st["last_attempt_thinking"] = thinking
+            st["last_attempt_model"] = model
+            upsert_attempt_history(
+                st,
+                {
+                    "attempt": attempt_no,
+                    "started_at": st["started_at"],
+                    "finished_at": None,
+                    "status": "running",
+                    "failure_type": None,
+                    "last_error": None,
+                    "summary": None,
+                    "next_steps": None,
+                    "flag_candidate": None,
+                    "rejected_flags": [],
+                    "tokens": 0,
+                    "duration_sec": None,
+                    "result_file": None,
+                    "exit_reason": None,
+                    "thinking": thinking,
+                    "model": model,
+                    "source": st["last_attempt_source"],
+                },
+            )
 
         try:
             update_status(self.cfg, cid, mut)
@@ -904,28 +1671,62 @@ class Coordinator:
         child = self.children.get(cid)
         if not child:
             return
+        st_before = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
         proc = child["proc"]
         if proc.poll() is None:
             try:
                 pgid = os.getpgid(proc.pid)
                 if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGTERM)
                 else:
-                    os.kill(proc.pid, signal.SIGKILL)
+                    os.kill(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             except Exception:
                 try:
-                    proc.kill()
+                    proc.terminate()
                 except Exception:
                     pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
         cleanup_sandbox(self.cfg, cid)
-        log_event(self.cfg, "worker_killed", challenge_id=cid, reason=reason)
+        self.cleanup_agent_dir_for_status(cid, st_before)
+        self._cleanup_proc_agent_dirs(cid)
+        attempt_before = int(st_before.get("attempts") or 0)
+        result_path, result_data = self.write_kill_result(
+            cid,
+            reason,
+            returncode=proc.poll(),
+            extra={"attempt": attempt_before} if attempt_before > 0 else None,
+        )
+        log_event(
+            self.cfg,
+            "worker_killed",
+            challenge_id=cid,
+            reason=reason,
+            result_file=str(result_path),
+        )
         self._mark_stuck(cid, reason)
+        self._record_kill_attempt(cid, reason, result_path)
+        self.release_container(cid)
         child["kill_reason"] = reason
         child["hard_timeout"] = reason.startswith("worker hard timeout")
 
@@ -939,13 +1740,25 @@ class Coordinator:
         )
 
     def _check_stall(self, cid: str, st: dict[str, Any], child: dict[str, Any], now: float) -> str | None:
-        stall_sec = float((self.cfg.get("worker") or {}).get("stall_sec") or 0)
+        worker_cfg = self.cfg.get("worker") or {}
+        stall_sec = float(worker_cfg.get("stall_sec") or 0)
         if stall_sec <= 0:
             return None
+        try:
+            inflight_max = float(worker_cfg.get("inflight_tool_max_sec", 300) or 300)
+        except (TypeError, ValueError):
+            inflight_max = 300.0
         cdir = challenge_dir(self.cfg, cid)
         info = inspect_activity(cdir)
-        # An in-flight tool started event counts as activity: don't kill long bash calls.
         if info.get("in_flight"):
+            starts = info.get("open_tool_starts") or []
+            oldest_age = max(0.0, now - min(starts)) if starts else info.get("oldest_inflight_age")
+            if inflight_max > 0 and oldest_age is not None and oldest_age > inflight_max:
+                return (
+                    f"in-flight tool call started {int(oldest_age)}s ago "
+                    f"(> inflight_tool_max_sec={inflight_max:g}s)"
+                )
+            # Under the per-tool limit an active tool call counts as activity.
             return None
         started_epoch = parse_iso(st.get("started_at")) or child.get("started_epoch") or now
         activity_epoch = max(float(info.get("last_ts") or 0), float(started_epoch))
@@ -958,13 +1771,12 @@ class Coordinator:
         notes_epoch = max(notes_epoch, float(started_epoch))
         activity_age = now - activity_epoch
         notes_age = now - notes_epoch
-        reasons: list[str] = []
-        if activity_age > stall_sec:
-            reasons.append(f"no activity for {int(activity_age)}s (> {stall_sec:g}s)")
-        if notes_age > stall_sec:
-            reasons.append(f"notes.md not updated for {int(notes_age)}s (> {stall_sec:g}s)")
-        if reasons:
-            return "; ".join(reasons)
+        # Activity OR notes update keeps the worker alive; only kill when both are stale.
+        if activity_age > stall_sec and notes_age > stall_sec:
+            return (
+                f"no activity for {int(activity_age)}s (> {stall_sec:g}s); "
+                f"notes.md not updated for {int(notes_age)}s (> {stall_sec:g}s)"
+            )
         return None
 
     def monitor_children(self) -> None:
@@ -1048,6 +1860,10 @@ class Coordinator:
                 time.sleep(0.2)
                 continue
             if spawned == 0:
+                delay = self.next_retry_delay()
+                if delay is not None:
+                    time.sleep(max(0.02, min(delay, 1.0)))
+                    continue
                 break
         self.reap_containers()
         self.monitor_children()
@@ -1087,6 +1903,11 @@ class Coordinator:
         for st in statuses:
             counts[st.get("status", "?")] = counts.get(st.get("status", "?"), 0) + 1
             st["flag_progress"] = compute_flag_progress(st)
+            hist = st.get("attempt_history") if isinstance(st.get("attempt_history"), list) else []
+            st["attempt_history_count"] = len(hist)
+            st["last_attempt"] = hist[-1] if hist else None
+            st["next_retry_at"] = st.get("next_retry_at")
+            st["last_failure_type"] = st.get("last_failure_type")
         ledger = read_jsonl(path_cfg(self.cfg, "flags_ledger"))
         verified = [r for r in ledger if r.get("valid")]
         return {
@@ -1116,17 +1937,20 @@ class Coordinator:
                 f"hypothesis={c['hypothesis']!r}"
             )
         print(
-            f"{'ID':28s} {'STATUS':10s} {'W':2s} {'ATT':3s} {'PROGRESS':8s} "
-            f"{'ELAPSED':8s} {'FLAG':30s} ERROR"
+            f"{'ID':28s} {'STATUS':10s} {'W':2s} {'ATT':3s} {'HIST':4s} {'PROGRESS':8s} "
+            f"{'ELAPSED':8s} {'FAIL':24s} {'NEXT_RETRY':26s} {'FLAG':24s} ERROR"
         )
         for st in data["challenges"]:
             flag = st.get("flag") or ""
             err = (st.get("last_error") or "")[:60]
             progress = (st.get("flag_progress") or {}).get("progress") or ""
+            fail = str(st.get("last_failure_type") or "-")
+            next_retry = str(st.get("next_retry_at") or "-") if st.get("auto_retry_scheduled") else "-"
             print(
                 f"{st.get('id',''):28s} {st.get('status',''):10s} {str(st.get('wave','')):2s} "
-                f"{str(st.get('attempts',0)):3s} {progress:8s} "
-                f"{str(st.get('elapsed_sec') or '-'):8s} {flag[:30]:30s} {err}"
+                f"{str(st.get('attempts',0)):3s} {str(st.get('attempt_history_count',0)):4s} {progress:8s} "
+                f"{str(st.get('elapsed_sec') or '-'):8s} {fail[:24]:24s} {next_retry[:26]:26s} "
+                f"{flag[:24]:24s} {err}"
             )
 
 
