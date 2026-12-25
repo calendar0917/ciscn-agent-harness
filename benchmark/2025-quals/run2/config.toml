@@ -1,0 +1,218 @@
+# CISCN CTF agent harness configuration.
+# Relative paths are resolved relative to this harness/ directory.
+#
+# Terminology:
+#   sandbox — execution container running an agent/worker (Docker backend)
+#   target  — platform-issued live challenge instance (interaction = "remote" only)
+# Legacy "container" names/fields are retained as compatibility aliases.
+
+[paths]
+challenges_dir = "../challenges"
+state_dir = "../state"
+logs_dir = "../state/logs"
+results_dir = "../state/results"
+flags_ledger = "../state/flags.jsonl"
+events_log = "../state/events.jsonl"
+inbox_dir = "../state/inbox"
+prompts_dir = "prompts"
+consultant_dir = "../state/consult"
+
+[pi]
+# Pi CLI executable (must be on PATH or an absolute path).
+executable = "pi"
+# Model used by per-challenge workers. Override with --provider/--model if needed.
+provider = "magpie"
+model = "group/opgs"
+thinking = "low"
+# Extra CLI args appended to the worker's pi invocation.
+extra_args = []
+# Hard safety flags added by worker.py:
+#   --print/--mode json, --no-session, --no-extensions, --no-skills,
+#   --no-prompt-templates, --no-context-files, --no-mcp, --no-approve, --offline,
+#   --tools read,bash,edit,write,grep,find,ls
+
+[sandbox]
+# Run each per-challenge worker agent (pi) inside a Docker sandbox container
+# built from the category image instead of directly on the host.
+# enabled=false restores the exact legacy host-pi behavior (no docker calls).
+enabled = true
+# Failure policy when docker is unavailable, the image is missing, or the
+# sandbox container fails to start: "stuck" (default, fail loudly) or
+# "fallback_host" (log sandbox_failed + sandbox_fallback and run pi on host).
+# Never falls back silently.
+on_failure = "stuck"
+# Category -> Docker image mapping. Unknown categories use default_image.
+image_by_category = { pwn = "ciscn/pwn-rev:latest", rev = "ciscn/pwn-rev:latest", web = "ciscn/web:latest", crypto = "ciscn/crypto-ml-forensics:latest", ml = "ciscn/crypto-ml-forensics:latest", forensics = "ciscn/crypto-ml-forensics:latest", misc = "ciscn/crypto-ml-forensics:latest" }
+default_image = "ciscn/crypto-ml-forensics:latest"
+# Container network mode (default bridge). Outbound network is allowed so the
+# agent can look up CVEs, install packages, and connect to granted targets.
+# SECURITY: bridge containers can reach the network and (through host-gateway)
+# host services; never mount docker.sock or ~/.ssh into the sandbox. Use
+# "none" to force offline, or "host" only when explicitly required.
+network = "bridge"
+# Add host.docker.internal -> host-gateway so a provider/proxy bound to
+# 127.0.0.1 on the host (loopback URLs in the copied pi models.json are
+# rewritten to host.docker.internal) is reachable from a bridge container.
+add_host_gateway = true
+# Hard resource limits (docker run --cpus / --memory / --pids-limit).
+cpu = "2"
+memory = "4g"
+pids_limit = 512
+# Hard size cap for container /tmp (also HOME/TMPDIR) to protect the host disk.
+tmpfs_size = "1g"
+# Optional Docker storage-opt quota in MB (0 disables). Note: depending on the
+# storage driver (e.g. overlayfs without pquota) this may be ignored; tmpfs_size
+# is the reliable cap for /tmp.
+disk_limit_mb = 4096
+# Container name prefix: <prefix>-<category>__<name> (e.g. ciscn-sbx-pwn__c1).
+container_prefix = "ciscn-sbx"
+# Max seconds to wait for the container/pi to start producing output.
+start_timeout_sec = 30
+# Max seconds for docker rm -f / stopping a timed-out or killed worker.
+stop_timeout_sec = 10
+# Pass --rm to docker run so exited containers self-remove. Cleanup still runs
+# docker rm -f defensively on worker exit/kill/timeout/finalize/orphan recovery.
+remove_on_exit = true
+# "host" (default): image entrypoint drops privileges to the host uid:gid so
+# files written back to the challenge mount are owned by the host user, with
+# apt-get/pip/npm/sudo shims available for dependency installation.
+# "root" keeps root inside the container; an explicit "uid:gid" drops to that id.
+user = "host"
+# Pi executable name inside the image (same CLI flags/version as host pi).
+pi_executable = "pi"
+# Host pi agent config directory to source minimal provider config from. Only
+# the selected [pi].provider models/auth entries are copied to a per-container
+# temp dir (mounted read-only at /run/pi-agent); TODO: replace by ephemeral
+# per-run provider keys so the host models.json is never exposed at all.
+host_pi_config_dir = "~/.pi/agent"
+# Extra docker run arguments appended before the image (e.g.
+# ["--cap-add", "SYS_PTRACE"] for gdb debugging in pwn/rev).
+extra_args = []
+
+[supervisor]
+# Long-lived supervisor ("总管") agent over a persistent `pi --mode rpc` session.
+# enabled=true does NOT auto-start it; run `python3 supervisor.py` explicitly.
+# coordinator/workers do not depend on the supervisor at all.
+enabled = false
+# Empty provider/model/thinking inherit the corresponding [pi] values.
+executable = ""
+provider = ""
+model = ""
+thinking = "low"
+extra_args = []
+# Event-driven wakes + periodic patrol.
+patrol_interval_sec = 300
+max_events_per_wake = 50
+max_wake_retries = 1
+poll_interval_sec = 1.0
+heartbeat_interval_sec = 2.0
+# Per-wake RPC timeout and abort grace. On timeout the prompt is aborted and,
+# if necessary, the RPC child is restarted (session is resumed via session-id).
+timeout_sec = 240
+abort_grace_sec = 10
+restart_backoff_sec = 2
+restart_backoff_max_sec = 60
+# Persistent pi RPC session (resumed after crash/restart).
+session_id = "ciscn-supervisor"
+session_dir = "../state/supervisor/pi-sessions"
+# Supervisor runtime files (relative to harness/ unless absolute).
+inbox_path = "../state/supervisor/inbox.jsonl"
+chat_path = "../state/supervisor/chat.jsonl"
+decisions_path = "../state/supervisor/decisions.jsonl"
+# Event filter: if wake_events is non-empty only those events wake the
+# supervisor; ignore_events always wins. Empty wake_events uses the built-in
+# meaningful set (new/finished/stuck/waiting_target/flag/budget/human note...).
+wake_events = []
+ignore_events = []
+
+[worker]
+# Hard timeout enforced by worker.py for the pi child.
+timeout_sec = 1800
+# Used when coordinator enforces a hard kill on the worker wrapper.
+coordinator_grace_sec = 45
+# Notes context budget (long notes are compacted: head + key/summary lines + tail).
+notes_tail_chars = 6000
+# If true, every worker gets the short prompt profile regardless of challenge metadata.
+force_minimal_prompt = false
+# Soft stop-loss budgets per attempt (0 disables a budget). Exceeding either
+# kills the pi child and marks the challenge stuck with the budget reason.
+max_tokens_per_attempt = 250000
+max_wall_sec = 1800
+# Coordinator stall detection window (seconds). No new activity OR notes.md not
+# updated for this long (while no tool call is actively in flight) triggers a
+# worker_stalled event. Set 0 to disable.
+stall_sec = 600
+
+[competition]
+# ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
+# Empty means wave gating is disabled (all waves eligible immediately).
+start_time = ""
+wave_start_minutes = [0, 45, 180]
+
+[scheduling]
+max_workers = 8
+max_containers = 2
+container_ttl_sec = 900
+max_container_ttl_sec = 1800
+poll_interval_sec = 2.0
+# "wave_first" or "points_first".
+priority_fn = "wave_first"
+wave_weights = [0, 1000, 500, 100]
+points_weight = 0.1
+retry_penalty = 120
+difficulty_bonus = { triage = 120, easy = 80, medium = 40, hard = 0 }
+requeue_stuck_on_wave3 = false
+max_attempts = 1
+# On stall detection, terminate the current attempt and mark stuck. If false,
+# only log worker_stalled and leave the worker running.
+kill_on_stall = true
+# Per-attempt thinking override list (attempt 1 -> index 0, attempt 2 -> index 1,
+# clamped to the last entry). Empty list uses [pi].thinking for every attempt.
+attempt_thinking = ["low", "high"]
+
+[flag]
+# Generic default flag format. Per-challenge metadata may override with "flag_regex".
+regex = '[A-Za-z0-9_]{2,32}\{[^\r\n{}]{4,200}\}'
+# If non-empty, flags must also start with this prefix (case-sensitive).
+prefix = ""
+
+[intake]
+# Default wave per difficulty when metadata does not specify one.
+wave_by_difficulty = { triage = 1, easy = 1, medium = 2, hard = 3 }
+
+[consult]
+# Strong-model consultant channel. Intentionally empty until configured.
+# Set both provider and model (e.g. provider = "magpie", model = "<configured-model-id>")
+# before using `consult.py ask`.
+provider = ""
+model = ""
+thinking = "high"
+timeout_sec = 300
+# Terms stripped by the sanitizer (case-insensitive for ASCII words).
+keywords = [
+  "flag",
+  "ctf",
+  "capture the flag",
+  "flag format",
+  "flag{",
+  "submit",
+  "submission",
+  "题目",
+  "赛题",
+  "比赛",
+  "靶机",
+  "提交",
+  "flag格式",
+]
+
+[dashboard]
+# Optional dashboard tuning (defaults shown).
+chat_limit = 100
+chat_max_len = 4000
+chat_unanswered_sec = 20
+supervisor_stale_sec = 15
+
+[proxy]
+# Leave empty to inherit the current environment's HTTP(S)_PROXY.
+http = ""
+https = ""
