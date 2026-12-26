@@ -18,6 +18,7 @@ strings -n 6 dist/<bin> | head -200
 ```
 - Identify arch, PIE/NX/Canary/RELRO, libc version (`strings libc.so.6 | grep -i 'GNU C Library'` or provided `libc.so.6`/`ld-*.so`), seccomp (`seccomp-tools dump ./bin`), syscalls (`strace -f ./bin`).
 - Record mitigations + argv/input protocol in `notes.md` immediately.
+- **Remote libc is not guaranteed to match attached libc files.** Do not assume the live target runs the provided `libc.so.6`/`ld-*.so`; confirm the actual version through leak/offset behavior (e.g. leaked libc addresses, symbol/offset validation, allocator behavior differences). If the target version differs, adapt the exploit to the actual version or use libc-version-independent techniques (ret2dlresolve, binary-only ROP, GOT leak + existing libc functions, syscall-oriented chains) as appropriate.
 
 ## Static analysis
 ```bash

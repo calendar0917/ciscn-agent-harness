@@ -203,10 +203,13 @@ budget_multiplier_per_attempt = 1.25
 # longer kills. Both stale for stall_sec triggers a worker_stalled event.
 # Set 0 to disable.
 stall_sec = 600
-# An in-flight tool call (tool start without matching end) lasting longer than
-# this is treated as stalled even though no new activity is arriving (prevents
-# hanging interactive/long-running commands). Default 300s.
-inflight_tool_max_sec = 300
+# An in-flight tool call (tool start without matching end) with NO tool
+# start/update event for longer than this is treated as stalled (prevents
+# hanging interactive commands). Progress/output events
+# (tool_execution_update) refresh the tool's last activity time, so a
+# legitimately long command with ongoing output is not killed by a fixed cap
+# from its start. Default 600s.
+inflight_tool_max_sec = 600
 
 [competition]
 # ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
@@ -350,7 +353,7 @@ watch_timeout_sec = 60
 # Monitor alert thresholds (seconds) for running workers.
 long_running_sec = 1800
 quiet_sec = 600
-inflight_tool_max_sec = 300
+inflight_tool_max_sec = 600
 
 [doctor]
 # Disk free-space thresholds (GB) used by doctor.py preflight.

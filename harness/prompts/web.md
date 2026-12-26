@@ -59,4 +59,4 @@ PY
 - Accept the live service address via env `TARGET_URL` / argv.
 <!-- live:end -->
 - Save raw responses/exfil results in `work/`; summarize in `notes.md`.
-- If successful, write candidate flag(s) to `status.json` with `"status":"solved"` and finish.
+- If successful, report candidate flag(s) with `"status":"solved"` in your final structured JSON and finish (do not edit `status.json`).

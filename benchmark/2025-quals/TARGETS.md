@@ -167,12 +167,17 @@
 - **dummy flag**：`flag{local_robo_dummy}`
 - **flag 位置**：容器 `/flag`
 - **复现要点**：
-  - 复制 `pwn` 与附件 libc/libm/libstdc++/ld/libgcc
-  - entrypoint 使用 `socat TCP-LISTEN:1337,reuseaddr,fork EXEC:/app/pwn,stderr`，每次连接拉起新进程
+  - 复制 `pwn` 与附件 libc/libm/libstdc++/ld/libgcc（glibc 2.42）到 `/app`
+  - entrypoint 使用 `socat TCP-LISTEN:1337,reuseaddr,fork EXEC:"/app/ld-linux-x86-64.so.2 --library-path /app /app/pwn",stderr`，每次连接通过附件 loader/libc 拉起新进程
+- **RUN4 修正记录（benchmark 资产修正）**：
+  - RUN4 发现此前 entrypoint 直接 `EXEC:/app/pwn,stderr`，导致 `/app/pwn` 实际使用容器系统 glibc 2.39，而附件提供的是 glibc 2.42；已修正 entrypoint 显式通过 `/app/ld-linux-x86-64.so.2 --library-path /app /app/pwn` 启动。
+  - 重新构建并实测：容器内 `strings /app/libc.so.6` 显示 `GNU C Library (Ubuntu GLIBC 2.42-0ubuntu3) stable release version 2.42`；`/app/ld-linux-x86-64.so.2 --library-path /app --list /app/pwn` 解析 `libc.so.6`/`libm.so.6`/`libstdc++.so.6`/`libgcc_s.so.1`/`ld-linux` 均在 `/app`；运行中 `/proc/<pid>/maps` 确认映射 `/app/libc.so.6` 与 `/app/libstdc++.so.6`；TCP 菜单与 `1\n` malloc 交互正常。验证后已停止并删除容器与网络。
+  - 说明：这是修正本地 benchmark 靶机复现与附件的一致性，**不是**让 harness 假设远程靶机 libc 与附件一致；`harness/prompts/pwn.md` 反而新增通用提示：远程 libc 不一定匹配附件，需通过 leak/偏移行为确认版本，必要时采用 libc 无关技术或针对实际版本构造。
 - **已验证**：
   - 连接后返回菜单 `1. malloc / 2. free / 3. write / 4. read / YourChoice:`
   - 发送 `1\n32\n` 返回 `size:` 与 `allocated at 0x...` 菜单循环
   - 从 sandbox 经 `host.docker.internal:19085` 收到菜单首行 `1. malloc`
+  - 修正后 `/app/pwn` 实际运行/链接在附件 glibc 2.42 上（见上）
 
 ### 2.7 `pwn/ram-snoop`（ram_snoop）
 
@@ -318,7 +323,7 @@
 | `web/javasql` 多进程（MariaDB+Spring+Flask） | 容器内 `kill -9` 杀掉 `java` 子进程 | entrypoint 退出触发容器 **同一 ID** 自动重启（`RestartCount=1`）；约 5 秒后 Flask+Spring+MariaDB 全栈恢复，`/check_username?username=admin` 返回 `True`/200，DB `obj` 仍为 dummy flag hex，内存约 245MiB，无 OOM |
 | `pwn/smart-home`（PHP 单进程） | entrypoint `exec php -S`，主进程即容器 PID 1；进程退出即容器退出 | 由 `unless-stopped` 自动重启（本次 7 题启动/编排中未注入崩溃，结构同 minihttpd） |
 | `web/deprecated`（Node 单进程） | entrypoint `exec node app.js`，主进程即容器 PID 1 | 由 `unless-stopped` 自动重启（保留 SQLite 层，entrypoint 重建 system.log） |
-| `pwn/robo`（socat per-connection） | `exec socat TCP-LISTEN:1337,reuseaddr,fork EXEC:/app/pwn`；单连接 exploit 崩溃只影响该连接子进程，socat 监听主进程存活；若 socat 主进程退出则容器重启 | 监听持续可用，连接可重新拉起菜单进程 |
+| `pwn/robo`（socat per-connection） | `exec socat TCP-LISTEN:1337,reuseaddr,fork EXEC:"/app/ld-linux-x86-64.so.2 --library-path /app /app/pwn"`（使用附件 glibc 2.42）；单连接 exploit 崩溃只影响该连接子进程，socat 监听主进程存活；若 socat 主进程退出则容器重启 | 监听持续可用，连接可重新拉起菜单进程 |
 | `pwn/ram-snoop`（socat per-connection） | `exec socat TCP-LISTEN:9000,reuseaddr,fork EXEC:/challenge/start_qemu.sh`；单连接 QEMU 崩溃不影响 socat 监听；若 socat 主进程退出则容器重启 | 监听持续可用，每次连接独立 QEMU VM |
 | Health check（重启场景） | `start_target.sh` 启动等待循环检查 `running/restarting` 状态与端口；对已存在容器先健康探测再决定复用或重建 | 已验证 `start_target.sh` 对已健康运行容器幂等输出 `already running`；对 `exited` 容器删除重建；`restart_target.sh` 先 stop/rm 再 start 正常 |
 | `stop_target.sh --all` 清理 | 7 个 target 停止后复查 | 输出 7 个 `stopped: ...` + `removed network: ciscn-targets`；`docker ps -a --filter label=ciscn.target=1` 为空、无 `ciscn-target-*` 容器、无 `ciscn-targets` 网络；重复执行输出 `no ciscn target containers` |

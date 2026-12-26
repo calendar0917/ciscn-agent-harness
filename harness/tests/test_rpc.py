@@ -259,6 +259,86 @@ def run_turn(prompt_text):
         final = ctrl.get("final") or {"status": "solved", "flag": "flag{rpc_ok}", "summary": "rpc solved", "next_steps": ""}
         finish_with(final)
         return
+    if mode == "status_race":
+        flag_value = ctrl.get("race_flag") or "flag{race_ok}"
+        emit({"type": "tool_execution_start", "toolCallId": "race-tool", "toolName": "bash",
+              "args": {"command": "simulate direct status write"}})
+        # Simulate a legacy/old-session agent writing status.json directly while
+        # worker heartbeats are running concurrently.
+        def _write_business_status(direct=False):
+            sp = Path("status.json")
+            try:
+                data = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+            data.update({
+                "status": "solved",
+                "flag": flag_value,
+                "flags": [{
+                    "id": "main",
+                    "name": "main",
+                    "flag": flag_value,
+                    "verified": False,
+                    "verified_at": None,
+                    "flag_confidence": "high",
+                    "evidence": "legacy direct status write",
+                }],
+                "business_marker": "must_survive_heartbeat",
+            })
+            payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+            if direct:
+                sp.write_text(payload, encoding="utf-8")
+            else:
+                tmp = sp.with_name("status.json.tmp.agent")
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, sp)
+        _write_business_status(direct=False)
+        time.sleep(0.12)
+        _write_business_status(direct=True)
+        hold = float(ctrl.get("hold_sec", 0.7))
+        end = time.monotonic() + hold
+        n = 0
+        while time.monotonic() < end:
+            poll_input(0.02)
+            n += 1
+            emit({"type": "tool_execution_update", "toolCallId": "race-tool", "toolName": "bash",
+                  "delta": "progress %d" % n})
+            time.sleep(0.04)
+        emit({"type": "tool_execution_end", "toolCallId": "race-tool", "toolName": "bash",
+              "result": {"content": [{"type": "text", "text": "done"}]}, "isError": False, "durationMs": 500})
+        final = ctrl.get("final") or {"status": "solved", "flag": flag_value,
+                                      "summary": "status race preserved", "next_steps": ""}
+        finish_with(final)
+        return
+    if mode == "long_tool_updates":
+        emit({"type": "tool_execution_start", "toolCallId": "upd-tool", "toolName": "bash",
+              "args": {"command": "long command with progress output"}})
+        duration = float(ctrl.get("tool_duration", 0.9))
+        interval = max(0.02, float(ctrl.get("update_interval", 0.08)))
+        end = time.monotonic() + duration
+        n = 0
+        while time.monotonic() < end:
+            poll_input(0.02)
+            n += 1
+            emit({"type": "tool_execution_update", "toolCallId": "upd-tool", "toolName": "bash",
+                  "delta": "chunk %d" % n})
+            time.sleep(interval)
+        emit({"type": "tool_execution_end", "toolCallId": "upd-tool", "toolName": "bash",
+              "result": {"content": [{"type": "text", "text": "long command finished"}]},
+              "isError": False, "durationMs": int(duration * 1000)})
+        final = ctrl.get("final") or {"status": "solved", "flag": "flag{long_tool_ok}",
+                                      "summary": "long tool finished", "next_steps": ""}
+        finish_with(final)
+        return
+    if mode == "tool_hang":
+        emit({"type": "tool_execution_start", "toolCallId": "hang-tool", "toolName": "bash",
+              "args": {"command": "hung tool with no updates"}})
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            res = poll_input(0.05)
+            if res == "":
+                break
+        return
     if mode == "accepted_no_events":
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:

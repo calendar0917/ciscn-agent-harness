@@ -129,7 +129,7 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `common.py` | Config/path helpers, atomic status read-modify-write with file locks, metadata/flag normalization + legacy migration, activity/JSONL helpers, notes compaction, flag format verification. |
 | `intake.py` | Create challenge layout/status/notes from flags or `--scan-inbox`. Reads/writes `interaction`, `subquestions`, `python_env`; auto-detects `work/.venv/bin/python`. |
 | `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI. |
-| `worker.py` | Builds interaction-trimmed prompt, runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, phase/heartbeat status, graceful wrapup) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results, updates `status.json`. |
+| `worker.py` | Builds interaction-trimmed prompt (agent never edits `status.json` directly; outcomes come from the final structured JSON block), runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, runtime-only phase/heartbeat status via `common.update_status_runtime`, graceful wrapup with active-tool deadline extension) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results, merges final result into `status.json`. |
 | `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop`, `requeue`, `note`, `abandon`, `set`, `pending`). JSON-friendly stdout. |
 | `monitor.py` | Read-only situation monitor + alert digest (`watch --json/--once/--timeout/--follow`), cursor in `state/orchestrator/cursor.json`. |
 | `ctl.py` | Orchestrator control-plane CLI: dynamic policy, challenge actions, status/doctor/intake/target helper, sanitized consult, schema/help; audits to `state/control/actions.jsonl`. |
@@ -238,7 +238,7 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 ```
 
 - 所有命令输出 JSON；参数/未知 key 错误也返回 `{ok:false,error}`。写操作（policy set、retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant/target-release/consult/intake/target start/stop/prune）追加审计记录到 `state/control/actions.jsonl`：`{ts, command, args, result}`（`prune --dry-run` 只读不审计）。
-- 状态写入全部复用 `ops.py` / `common.update_status`（文件锁 + 原子替换）。`retry` 扩展了 `--model/--max-attempts/--max-wall-sec/--max-tokens/--wave`，分别写入 status override / metadata。
+- 状态写入全部复用 `ops.py` / `common.update_status`（文件锁 + 原子替换）；worker 运行期 heartbeat/phase 使用 `common.update_status_runtime`，只合并白名单 runtime 字段并保留磁盘最新 `status`/`flags`/`verified` 等业务字段（同时检测外部无锁并发写入并重试），旧 session/agent 仍直接写 `status.json` 也不会被心跳覆盖。`retry` 扩展了 `--model/--max-attempts/--max-wall-sec/--max-tokens/--wave`，分别写入 status override / metadata。
 
 #### 动态策略契约（`state/policy.json`）
 
@@ -285,7 +285,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -495,8 +495,12 @@ Worker emits compact tool call/result summaries (never full output), notes.md
 update events, candidate flag events, steer delivery events (`kind=steer`),
 throttled lightweight heartbeat events (`kind=heartbeat`, at most every
 `[worker].heartbeat_activity_sec`), status/lifecycle events, and final token
-usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
-`tokens_total` (cumulative across attempts), plus the RPC fields below.
+usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, `last_tool_event_at`,
+and `tokens_total` (cumulative across attempts), plus the RPC fields below.
+Worker heartbeat/phase writes use `common.update_status_runtime` (runtime-field
+whitelist, business fields preserved from latest disk state, concurrent
+external-edit retry); solver agents are instructed not to edit `status.json`
+directly and to report outcomes only through the final structured JSON block.
 
 ### RPC persistent session, phase/heartbeat, wrapup, steer
 
@@ -586,14 +590,24 @@ usage. `status.json` maintains `notes_updated_at`, `last_activity_at`, and
   `wrapping_up` is exempt (coordinator enforces the wrapup deadline instead).
   Existing activity/notes fallback and config knobs remain.
 - An in-flight tool call (`tool` `phase=start` without matching `end`) is active
-  while younger than `[worker].inflight_tool_max_sec` (default 300s). Once older
-  than that threshold it is treated as stalled even if notes changed, preventing
-  hanging interactive commands from burning the whole wall budget.
+  while it has emitted a start/update event within `[worker].inflight_tool_max_sec`
+  (default 600s). `tool_execution_update` progress/output events refresh that
+  tool's last activity timestamp (activity records `phase=update` plus status
+  `last_tool_event_at`), so a legitimately long command with ongoing output is
+  not killed by a fixed cap from its start. Only silence since the last
+  start/update event longer than `inflight_tool_max_sec` is treated as stalled
+  (even if notes changed), preventing hanging interactive commands from burning
+  the whole wall budget.
 - On stall with RPC+wrapup enabled, coordinator writes a wrapup request file
   `state/control/wrapup/<slug>.json` and waits `wrapup_grace_sec` (plus small
   slack) instead of immediate kill; if the worker solves during wrapup it goes
   through normal validation, otherwise worker records `stall` or coordinator
-  force-kills after the deadline. Force-kill path remains a complete cleanup:
+  force-kills after the deadline. While a tool call is still in flight, worker
+  and coordinator extend the wrapup deadline on each tool start/update/end event
+  (grace is measured from the last tool activity, bounded by wall/hard timeout)
+  so the queued wrap-up steer can be consumed as soon as the tool finishes;
+  `result.wrapup.deadline_extended` / `status.wrapup.deadline_extended` record
+  how many times the deadline was extended. Force-kill path remains a complete cleanup:
   worker/pi process group terminated, sandbox `docker rm -f`, orphan host RPC
   child killed, temporary `/tmp/ciscn-sbx-pi-*` config dir removed, result JSON
   written with `"reason":"stall"`, `status.json`/`attempt_history` updated with
@@ -1024,7 +1038,7 @@ new confidence/evidence fields are optional for old records).
   hard_timeout_grace_sec, coordinator_grace_sec, notes_tail_chars,
   force_minimal_prompt, max_tokens_per_attempt (default 1000000; 0/None unlimited),
   max_wall_sec, budget_multiplier_per_attempt (default 1.25),
-  stall_sec, inflight_tool_max_sec (default 300),
+  stall_sec, inflight_tool_max_sec (default 600),
   rpc_enabled (default true), session_dir (default `../state/sessions`),
   rpc_handshake_timeout_sec (default 30), wrapup_enabled (default true),
   wrapup_grace_sec (default 90), max_cumulative_tokens (default 0 disabled),
@@ -1079,7 +1093,7 @@ timeout_sec = 0              # auto: effective max_wall + hard_timeout_grace_sec
 hard_timeout_grace_sec = 45
 budget_multiplier_per_attempt = 1.25
 stall_sec = 600
-inflight_tool_max_sec = 300
+inflight_tool_max_sec = 600
 rpc_enabled = true
 session_dir = "../state/sessions"
 rpc_handshake_timeout_sec = 30

@@ -53,4 +53,4 @@ python3 /home/calendar/code/ciscn/harness/coordinator.py ctr-release --challenge
 - Keep heavy artifacts in `work/` and terse metric summaries in `notes.md`; update notes after each experiment.
 - Time-box large grid/cell enumerations: write partial results to `notes.md` every few minutes and stop if the required output cannot exist in the given artifacts.
 - Verify input shape/dtype/range and submission format locally before finalizing.
-- Final reproducible script goes in `exp/solve.py` (or `exp/attack.py`); write candidate flags to `status.json`.
+- Final reproducible script goes in `exp/solve.py` (or `exp/attack.py`); report candidate flags in your final structured JSON (do not edit `status.json`).

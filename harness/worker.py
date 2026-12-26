@@ -76,6 +76,7 @@ from common import (
     summarize_notes,
     sync_legacy_from_flags,
     update_status,
+    update_status_runtime,
     upsert_attempt_history,
 )
 
@@ -164,8 +165,9 @@ def _render_interaction_rules(interaction: str, st: dict[str, Any]) -> str:
             "`TARGET_WAITING ...` when no target has been granted yet.\n"
             "- **After requesting/acquiring, wait for the target address:** if you see `TARGET_WAITING`, "
             "do not retry in a loop and do not fabricate an address. The helper records "
-            "`target_request.json` and sets `status.json` to `waiting_target`; finish immediately with "
-            "`{\"status\":\"waiting_target\", ...}`. A human/operator will grant the target and requeue you.\n"
+            "`target_request.json` and marks the challenge waiting_target in status.json (do not edit "
+            "status.json yourself); finish immediately with `{\"status\":\"waiting_target\", ...}`. "
+            "A human/operator will grant the target and requeue you.\n"
             "- Target slots are globally limited (2). Release the slot immediately when done or when "
             "switching approach; never hold it while idle or doing offline analysis.\n"
         )
@@ -281,12 +283,11 @@ def build_minimal_prompt(
         "Use your tools now:\n"
         "1. Inspect files under dist/ (and work/) to solve the task and find the candidate flag string(s).\n"
         "2. Append a short progress/finding bullet to notes.md.\n"
-        "3. Edit status.json in place (keep valid JSON and all existing keys): "
-        'set "status" to "solved" and write candidate flags in "flags" '
-        '(and mirror the first into "flag"), including "flag_confidence" (high/medium/low) and "evidence" '
-        '(source file/command/derivation). Only add a flag{} wrapper if the statement/protocol explicitly '
-        'requires that format; otherwise report plaintext/passwords as low confidence for manual review. '
-        'If truly stuck, set "status" to "stuck" and a short "last_error".\n'
+        "3. Do NOT edit status.json directly (the harness maintains it). Instead report the outcome in "
+        "your final fenced JSON block below: status solved/stuck, candidate flags with flag_confidence "
+        "(high/medium/low) and evidence (source file/command/derivation). Only add a flag{} wrapper if "
+        "the statement/protocol explicitly requires that format; otherwise report plaintext/passwords as "
+        "low confidence for manual review. If truly stuck, report status stuck with summary/next_steps.\n"
         "4. End your final reply with exactly one fenced JSON block:\n"
         '```json\n{"status":"solved","flag":"<candidate>","flag_confidence":"high|medium|low",'
         '"evidence":"source file/command/derivation","summary":"one line","next_steps":""}\n```\n'
@@ -468,7 +469,8 @@ def _render_subquestion_progress(st: dict[str, Any]) -> str:
     if missing:
         lines.append(
             "- Focus this attempt on the missing subquestion(s) above; do not redo already verified subquestions. "
-            "Record verified flags in `status.json` flags[] and report all results."
+            "Report all results (including flags with these ids) in your final structured JSON block; "
+            "do not edit `status.json` directly."
         )
     lines.append("")
     return "\n".join(lines) + "\n\n"
@@ -874,6 +876,10 @@ class StreamParser:
         self.context_tokens = 0
         self._turn_usage = 0
         self._turn_active = False
+        # Last time a lightweight tool progress/update activity record was
+        # emitted per tool call (throttle to avoid activity.jsonl spam while
+        # still refreshing in-flight tool activity).
+        self._tool_update_emit_at: dict[str, float] = {}
 
     def _consider_usage(self, usage: Any) -> bool:
         """Keep the latest/highest non-zero usage so zero events cannot erase partial usage."""
@@ -971,6 +977,39 @@ class StreamParser:
                     },
                 )
             )
+        elif rtype == "tool_execution_update":
+            name = str(rec.get("toolName") or rec.get("tool") or "?")
+            call_id = rec.get("toolCallId")
+            key = str(call_id or "")
+            now_m = time.monotonic()
+            last_emit = float(self._tool_update_emit_at.get(key) or 0.0)
+            # Count every update as activity, but emit a compact activity line
+            # at most every 0.25s per tool call so long verbose commands do not
+            # flood activity.jsonl.
+            if now_m - last_emit >= 0.25 or key not in self._tool_update_emit_at:
+                self._tool_update_emit_at[key] = now_m
+                chunk = rec.get("delta")
+                if chunk is None:
+                    chunk = rec.get("output")
+                if chunk is None:
+                    chunk = rec.get("partialResult")
+                if chunk is None:
+                    chunk = rec.get("result")
+                if isinstance(chunk, dict):
+                    summary = f"{name} update: {_summarize_tool_result(chunk)}"
+                else:
+                    summary = f"{name} update: {str(chunk or '').replace(chr(10), ' ').strip()[:160]}"
+                events.append(
+                    (
+                        "tool",
+                        {
+                            "tool": name,
+                            "phase": "update",
+                            "tool_call_id": call_id,
+                            "summary": summary,
+                        },
+                    )
+                )
         elif rtype == "tool_execution_end":
             name = str(rec.get("toolName") or "?")
             result = rec.get("result")
@@ -1034,13 +1073,14 @@ def parse_events(events_path: Path) -> dict[str, Any]:
 
 WRAPUP_INSTRUCTION = (
     "WRAP-UP REQUEST (operator/coordinator control; this is NOT a new challenge or a new task): "
-    "stop starting new exploration now. Before ending this turn: "
+    "stop starting new exploration now. If a tool call is currently running, let that call finish and "
+    "then wrap up immediately without starting new work. Before ending this turn: "
     "(1) append your current intermediate conclusions, attempted directions, dead ends and concrete "
     "next_steps to notes.md; "
     "(2) make sure the current exploit/probe scripts are saved under exp/ (an exp/attempt snapshot "
     "is archived after this attempt); "
     "(3) end your reply with the required fenced JSON result block containing status, flags/candidate "
-    "flags (if any), summary and next_steps, then stop."
+    "flags (if any), summary and next_steps, then stop. Do not edit status.json directly."
 )
 
 STEER_PREFIX = (
@@ -1874,6 +1914,9 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         last_event_at = phase_since
         last_token_at: str | None = None
         last_tool: str | None = None
+        last_tool_event_at: str | None = None
+        last_tool_event_mono = 0.0
+        open_tool_calls: set[str] = set()
         heartbeat_at = phase_since
         last_activity_ts = phase_since
         last_status_write = 0.0
@@ -1902,6 +1945,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "send_mode": None,
             "send_error": None,
             "grace_sec": wrapup_grace_sec,
+            "deadline_extended": 0,
         }
         wrap_injected_flags = {"timed_out": False, "budget_reason": None, "stall_reason": None}
 
@@ -1945,6 +1989,41 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             except Exception:
                 pass
 
+        def extend_wrapup_deadline(now_m: float, *, tool_ended: bool = False) -> bool:
+            """Extend wrapup deadline while an in-flight tool is still active.
+
+            The wrap-up steer cannot be consumed until the current tool call
+            returns to the agent loop. Measuring grace from the last tool
+            start/update/end event avoids aborting a legitimately running tool
+            (bounded by wall/hard budgets) while still enforcing the grace
+            window once tool activity stops.
+            """
+            if not wrap_state.get("active"):
+                return False
+            if not open_tool_calls and not tool_ended:
+                return False
+            try:
+                grace = float(wrapup_grace_sec)
+            except Exception:
+                grace = 0.0
+            target = now_m + grace
+            old_deadline = float(wrap_state.get("deadline") or 0.0)
+            if target <= old_deadline + 0.05:
+                return False
+            wrap_state["deadline"] = target
+            wrap_state["deadline_extended"] = int(wrap_state.get("deadline_extended") or 0) + 1
+            try:
+                from datetime import datetime, timezone
+
+                wrap_state["deadline_iso"] = (
+                    datetime.fromtimestamp(time.time() + grace, timezone.utc)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+            except Exception:
+                wrap_state["deadline_iso"] = now_iso()
+            return True
+
         def live_status_flush(*, force: bool = False, activity_ts: str | None = None) -> None:
             nonlocal last_status_write, last_activity_ts
             now_m = time.monotonic()
@@ -1962,6 +2041,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 s["last_event_at"] = last_event_at
                 s["last_token_at"] = last_token_at
                 s["last_tool"] = last_tool
+                s["last_tool_event_at"] = last_tool_event_at
                 s["heartbeat_at"] = heartbeat_at
                 s["context_tokens"] = int(parser_obj.context_tokens)
                 s["cumulative_tokens"] = int(max(int(s.get("cumulative_tokens") or 0), cumulative_now))
@@ -1979,10 +2059,14 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         "started_at": wrap_state.get("started_at"),
                         "deadline": wrap_state.get("deadline_iso"),
                         "grace_sec": wrap_state.get("grace_sec"),
+                        "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
                     }
 
             try:
-                update_status(cfg, cid, mut)
+                # Heartbeat/phase writes only merge runtime fields and protect
+                # business fields (status/flags/verified) from being clobbered
+                # even if an old session/agent writes status.json concurrently.
+                update_status_runtime(cfg, cid, mut)
             except FileNotFoundError:
                 pass
 
@@ -1996,6 +2080,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
         def process_record(rec: dict[str, Any]) -> None:
             nonlocal last_event_at, last_token_at, last_tool, last_activity_ts
+            nonlocal last_tool_event_at, last_tool_event_mono
             nonlocal prompt_disposition, agent_settled, agent_aborted, closed_record, last_status_write
             if not isinstance(rec, dict):
                 return
@@ -2010,6 +2095,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             phase_changed = False
             token_event = False
             event_ts_dirty = False
+            wrap_deadline_extended = False
             rec_events = parser_obj.feed_record(rec)
             if rtype == "agent_start":
                 if not wrap_state.get("active"):
@@ -2049,17 +2135,42 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         phase_changed = set_phase("waiting_model") or phase_changed
             elif rtype == "tool_execution_start":
                 last_tool = str(rec.get("toolName") or rec.get("tool") or "?")
+                call_id = rec.get("toolCallId")
+                if call_id:
+                    open_tool_calls.add(str(call_id))
                 last_activity_ts = now_s
+                last_tool_event_at = now_s
+                last_tool_event_mono = time.monotonic()
                 event_ts_dirty = True
-                if not wrap_state.get("active"):
+                if wrap_state.get("active"):
+                    wrap_deadline_extended = extend_wrapup_deadline(last_tool_event_mono)
+                else:
                     phase_changed = set_phase("tool_running") or phase_changed
             elif rtype == "tool_execution_update":
+                call_id = rec.get("toolCallId")
+                if call_id:
+                    open_tool_calls.add(str(call_id))
+                if rec.get("toolName") or rec.get("tool"):
+                    last_tool = str(rec.get("toolName") or rec.get("tool"))
                 last_activity_ts = now_s
+                last_tool_event_at = now_s
+                last_tool_event_mono = time.monotonic()
                 event_ts_dirty = True
+                if wrap_state.get("active"):
+                    wrap_deadline_extended = extend_wrapup_deadline(last_tool_event_mono)
             elif rtype == "tool_execution_end":
+                call_id = rec.get("toolCallId")
+                if call_id:
+                    open_tool_calls.discard(str(call_id))
                 last_activity_ts = now_s
+                last_tool_event_at = now_s
+                last_tool_event_mono = time.monotonic()
                 event_ts_dirty = True
-                if not wrap_state.get("active"):
+                if wrap_state.get("active"):
+                    wrap_deadline_extended = extend_wrapup_deadline(
+                        last_tool_event_mono, tool_ended=True
+                    )
+                else:
                     phase_changed = set_phase("waiting_model") or phase_changed
             elif rtype in ("turn_start", "turn_end", "agent_end", "compaction_start", "compaction_end", "auto_retry_start", "auto_retry_end", "summarization_retry_scheduled"):
                 if not wrap_state.get("active"):
@@ -2087,7 +2198,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 event_ts_dirty = True
             if token_event or event_ts_dirty:
                 live_status_flush(
-                    force=phase_changed or token_event or rtype == "agent_settled",
+                    force=phase_changed
+                    or token_event
+                    or wrap_deadline_extended
+                    or rtype == "agent_settled",
                     activity_ts=now_s,
                 )
             else:
@@ -2235,6 +2349,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     "sent": False,
                     "send_mode": None,
                     "send_error": None,
+                    "deadline_extended": 0,
                 }
             )
             # Record the deadline as ISO for status/dashboard.
@@ -2314,7 +2429,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     update=False,
                 )
             try:
-                update_status(
+                update_status_runtime(
                     cfg,
                     cid,
                     lambda s: s.__setitem__(
@@ -2329,6 +2444,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                             "sent": bool(wrap_state.get("sent")),
                             "send_mode": wrap_state.get("send_mode"),
                             "send_error": wrap_state.get("send_error"),
+                            "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
                         },
                     ),
                 )
@@ -2767,6 +2883,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "grace_sec": wrapup_grace_sec,
                 "started_at": wrap_state.get("started_at"),
                 "deadline": wrap_state.get("deadline_iso"),
+                "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
                 "completed": bool(wrap_state.get("completed")),
                 "timed_out": bool(wrap_state.get("timed_out")),
                 "aborted": bool(agent_aborted),

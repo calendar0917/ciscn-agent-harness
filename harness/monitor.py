@@ -173,11 +173,11 @@ def _thresholds(cfg: dict[str, Any]) -> dict[str, float]:
     quiet_sec = _f("quiet_sec", 600.0)
     inflight_raw = orch.get("inflight_tool_max_sec")
     if inflight_raw is None:
-        inflight_raw = worker.get("inflight_tool_max_sec", 300)
+        inflight_raw = worker.get("inflight_tool_max_sec", 600)
     try:
-        inflight_sec = float(inflight_raw if inflight_raw is not None else 300)
+        inflight_sec = float(inflight_raw if inflight_raw is not None else 600)
     except (TypeError, ValueError):
-        inflight_sec = 300.0
+        inflight_sec = 600.0
     poll = _f("watch_poll_sec", 0.5)
     timeout_default = _f("watch_timeout_sec", 60.0)
     return {

@@ -63,3 +63,22 @@
 - **自然语言/安全边界**：强模型 consult 脱敏、dashboard 无鉴权、sandbox 共享 state 写入与原型 credentials 等既有风险未改变（见 README Known limitations）；赛前确保仅可信局域网访问 dashboard、不把宿主凭证/原题/flag/靶机地址发给外部模型。
 - **真实崩溃点**：SIGKILL 在 `atomic_write_json` 写入瞬间不会产生半截目标文件（临时文件 + `os.replace`），但极小概率留下 `.status.json.*` 临时文件，可在停机后人工清理；`state/locks` 下的锁文件残留是正常的，flock 释放后可自动再次加锁。
 - **比赛当天优先级**：先 `./run_tests.sh` + `ctl doctor` 全绿；只通过 `ctl`/`ops`/coordinator 改状态；出现异常先看 `monitor --once` 的 `alerts` 与 `board.resources`，再按 `TEST_PLAN.md` 表格处理。
+
+## 5. RUN4 后续修复记录（2026-12-26）
+
+针对 RUN4 暴露的问题做了三组修复（未跑真实题目/未调用真实模型，全部离线测试 + 临时靶机容器验证）：
+
+1. **status.json 写入竞态（通用 harness）**
+   - solver prompt (`base.md`、各 playbook、`worker.py` minimal/subquestion 提示) 改为明确禁止直接编辑 `status.json`；结果只通过最终结构化 JSON 上报（notes/exp/activity 仍由 agent 正常维护）。worker 解析逻辑仍兼容旧 `status.json` flags/status 候选与 `waiting_target`。
+   - 新增 `common.update_status_runtime`：worker heartbeat/phase/wrapup 更新只允许 runtime 字段白名单，写入前从磁盘最新状态恢复所有业务字段（`status`/`flags`/`flag`/`verified`/`attempt_history` 等），并检测外部无锁并发编辑重试；旧 session/agent 直接写 status 也不会被心跳覆盖。
+2. **in-flight tool 误杀长命令（通用 harness）**
+   - `tool_execution_update`（输出/进度事件）计为工具活动：worker 节流写 `activity.jsonl` `phase=update` 记录并刷新 status `last_tool_event_at`（activity 增加 `ts_epoch` 高精度时间）；`inspect_activity`/coordinator stall 以“距上次 start/update 的静默时长”判定，不再从工具 start 固定计时。
+   - 默认 `inflight_tool_max_sec` 由 300 提高到 600（`harness/config.toml` `[worker]`/`[orchestrator]` 及代码默认）。
+   - wrapup 期间若工具仍在运行/持续 update，worker 与 coordinator 按最后工具活动延长 wrapup deadline（`wrapup.deadline_extended` 记录次数），工具完成后可立即消费排队的 wrapup steer 收尾；无事件工具仍按超时 stall + grace 强杀。
+3. **robo 本地靶机 glibc 版本（benchmark 资产修正）**
+   - `benchmark/2025-quals/targets/robo/entrypoint.sh` 改为 `socat ... EXEC:"/app/ld-linux-x86-64.so.2 --library-path /app /app/pwn",stderr`；Dockerfile 确保复制附件 loader/libc 2.42/libstdc++/libm/libgcc。
+   - 重建并启动容器验证 `strings /app/libc.so.6` 显示 `GNU C Library (Ubuntu GLIBC 2.42-0ubuntu3)`、loader `--list` 与运行中 `/proc/<pid>/maps` 均指向 `/app/libc.so.6`、TCP 菜单正常；验证后已清理容器与网络。`TARGETS.md` 已记录，明确这是 benchmark 复现修正，不是 harness 假设远程 libc；`prompts/pwn.md` 新增通用提示：不要假设远程 libc 与附件一致，需通过 leak/偏移确认版本并考虑 libc 无关技术或按实际版本构造。
+
+新增测试 `harness/tests/test_run4_fixes.py`（11 个）：status 并发心跳保护与外部写入兼容、runtime 白名单、prompt 契约、默认配置、activity update 刷新、长工具 update 不误杀、无事件工具超时 stall、wrapup 工具运行中延后 deadline（worker + coordinator）、coordinator deadline 同步。
+
+最终结果：`./harness/run_tests.sh` **168 tests OK**（原 157 + 新增 11）；`python3 benchmark/2025-quals/import_2025.py --check` 仍通过。

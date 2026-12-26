@@ -2322,6 +2322,56 @@ class Coordinator:
             grace = 90.0
         return (rpc and wrap and grace > 0), grace
 
+    def _sync_wrapup_deadline(
+        self,
+        cid: str,
+        child: dict[str, Any],
+        st: dict[str, Any],
+        now_mono: float,
+        grace: float,
+    ) -> None:
+        """Extend coordinator wrapup deadline while a tool call is still active."""
+        if not child.get("wrapup_requested"):
+            return
+        current_deadline = float(child.get("wrapup_deadline") or 0.0)
+        # Respect a deadline extension reported by the worker itself.
+        w = st.get("wrapup") if isinstance(st.get("wrapup"), dict) else {}
+        wd_epoch = parse_iso(w.get("deadline"))
+        if wd_epoch is not None:
+            remaining = wd_epoch - now_ts()
+            if remaining > 0:
+                candidate = now_mono + remaining
+                if candidate > current_deadline:
+                    child["wrapup_deadline"] = candidate
+                    current_deadline = candidate
+        if grace <= 0:
+            return
+        # Fallback: if an in-flight tool is emitting bookkeeping activity but
+        # the status deadline has not been flushed yet, extend by the remaining
+        # grace after its last start/update event.
+        raw_started = child.get("started_epoch") or parse_iso(st.get("started_at")) or now_ts()
+        try:
+            started_epoch = float(int(float(raw_started)))
+        except (TypeError, ValueError):
+            started_epoch = float(now_ts())
+        try:
+            info = inspect_activity(challenge_dir(self.cfg, cid), since=started_epoch)
+        except Exception:
+            info = {}
+        if not info.get("in_flight"):
+            return
+        last_epoch = float(info.get("last_tool_activity_ts") or 0.0)
+        status_tool_epoch = parse_iso(st.get("last_tool_event_at")) or 0.0
+        if status_tool_epoch >= started_epoch:
+            last_epoch = max(last_epoch, float(status_tool_epoch))
+        if last_epoch < started_epoch:
+            return
+        silence = max(0.0, now_ts() - last_epoch)
+        if silence < grace:
+            candidate = now_mono + max(0.2, grace - silence) + 1.0
+            if candidate > current_deadline:
+                child["wrapup_deadline"] = candidate
+
     def _request_graceful_wrapup(
         self, cid: str, child: dict[str, Any], reason: str, *, trigger: str
     ) -> bool:
@@ -2386,9 +2436,9 @@ class Coordinator:
         if stall_sec <= 0:
             return None
         try:
-            inflight_max = float(worker_cfg.get("inflight_tool_max_sec", 300) or 300)
+            inflight_max = float(worker_cfg.get("inflight_tool_max_sec", 600) or 600)
         except (TypeError, ValueError):
-            inflight_max = 300.0
+            inflight_max = 600.0
         cdir = challenge_dir(self.cfg, cid)
         phase = str(st.get("phase") or "").strip()
         if phase in ("wrapping_up", "finished"):
@@ -2404,14 +2454,23 @@ class Coordinator:
         # tool starts may remain in activity.jsonl after a stall/kill/timeout.
         info = inspect_activity(cdir, since=started_epoch)
         if info.get("in_flight"):
-            starts = info.get("open_tool_starts") or []
-            oldest_age = max(0.0, now - min(starts)) if starts else info.get("oldest_inflight_age")
-            if inflight_max > 0 and oldest_age is not None and oldest_age > inflight_max:
+            # In-flight tool stall is based on silence since the last
+            # start/update event, not a fixed cap from tool start. Updates
+            # emitted as tool_execution_update count as tool activity.
+            last_tool_epoch = float(info.get("last_tool_activity_ts") or 0.0)
+            status_tool_epoch = parse_iso(st.get("last_tool_event_at")) or 0.0
+            if status_tool_epoch >= started_epoch:
+                last_tool_epoch = max(last_tool_epoch, float(status_tool_epoch))
+            if last_tool_epoch > 0:
+                silence_age: float | None = max(0.0, now - last_tool_epoch)
+            else:
+                silence_age = info.get("oldest_inflight_age")
+            if inflight_max > 0 and silence_age is not None and silence_age > inflight_max:
                 return (
-                    f"in-flight tool call started {int(oldest_age)}s ago "
+                    f"in-flight tool call no start/update event for {int(silence_age)}s "
                     f"(> inflight_tool_max_sec={inflight_max:g}s)"
                 )
-            # Under the per-tool limit an active tool call counts as activity.
+            # Under the per-tool silence limit an active tool call counts as activity.
             return None
         activity_epoch = max(float(info.get("last_ts") or 0), float(started_epoch))
         notes_epoch = float(parse_iso(st.get("notes_updated_at")) or 0)
@@ -2447,11 +2506,14 @@ class Coordinator:
                 )
             return None
         elif phase == "tool_running" and not info.get("in_flight"):
-            tool_epoch = phase_since_epoch or activity_epoch
+            status_tool_epoch = parse_iso(st.get("last_tool_event_at")) or 0.0
+            if status_tool_epoch < started_epoch:
+                status_tool_epoch = 0.0
+            tool_epoch = max(phase_since_epoch, activity_epoch, float(status_tool_epoch))
             age = now - tool_epoch
             if inflight_max > 0 and age > inflight_max:
                 return (
-                    f"phase=tool_running for {int(age)}s "
+                    f"phase=tool_running no tool activity for {int(age)}s "
                     f"(> inflight_tool_max_sec={inflight_max:g}s)"
                 )
             return None
@@ -2479,6 +2541,8 @@ class Coordinator:
             if rc is None:
                 now_mono = time.monotonic()
                 st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+                if st and child.get("wrapup_requested"):
+                    self._sync_wrapup_deadline(cid, child, st, now_mono, wrapup_grace)
                 elapsed = now_mono - float(child.get("started") or now_mono)
                 started_epoch = child.get("started_epoch")
                 if started_epoch:

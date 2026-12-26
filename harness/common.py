@@ -10,6 +10,7 @@ target lease pool and existing status/config data.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import json
 import os
@@ -1676,7 +1677,17 @@ def update_status(
     """Atomically read-modify-write one challenge status.json."""
     path = challenge_dir(cfg, cid) / "status.json"
     with file_lock(cfg, f"status_{slug_of(cid)}"):
-        st = read_status_path(path)
+        st = None
+        for attempt in range(5):
+            st = read_status_path(path)
+            if st is not None:
+                break
+            if not path.exists():
+                raise FileNotFoundError(f"status.json missing for {cid}: {path}")
+            # A concurrent non-atomic external writer may momentarily leave a
+            # partial file; retry briefly before failing.
+            if attempt < 4:
+                time.sleep(0.01)
         if st is None:
             raise FileNotFoundError(f"status.json missing for {cid}: {path}")
         if mutator is not None:
@@ -1684,6 +1695,90 @@ def update_status(
         st["updated_at"] = now_iso()
         atomic_write_json(path, st)
         return st
+
+
+# Runtime-only status fields maintained by worker heartbeats / phase updates.
+# Business fields (status, flags, verified, attempt_history, ...) are owned by
+# coordinator/ops (or final worker result merge) and must never be overwritten
+# by a heartbeat read-modify-write that raced with an external writer.
+RUNTIME_STATUS_KEYS = frozenset(
+    {
+        "phase",
+        "phase_since",
+        "last_event_at",
+        "last_token_at",
+        "last_tool",
+        "last_tool_event_at",
+        "heartbeat_at",
+        "context_tokens",
+        "cumulative_tokens",
+        "attempt_cumulative_tokens",
+        "tokens_total",
+        "last_activity_at",
+        "notes_updated_at",
+        "wrapup",
+        "wrapup_reason",
+    }
+)
+
+
+def update_status_runtime(
+    cfg: dict[str, Any],
+    cid: str,
+    mutator: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    max_retries: int = 8,
+) -> dict[str, Any]:
+    """Safely merge runtime-only status updates without clobbering business fields.
+
+    Unlike `update_status`, this helper snapshots all non-runtime keys from a
+    fresh on-disk read and restores them after applying `mutator`, so heartbeat
+    / phase updates can only touch runtime fields. It also detects concurrent
+    external edits (e.g. a legacy agent/session writing status.json directly
+    without the harness lock) and retries against the latest file content.
+    """
+    path = challenge_dir(cfg, cid) / "status.json"
+    with file_lock(cfg, f"status_{slug_of(cid)}"):
+        last_st: dict[str, Any] | None = None
+        for attempt in range(max(1, int(max_retries))):
+            try:
+                raw_before = path.read_bytes()
+            except FileNotFoundError:
+                raise
+            st = read_status_path(path)
+            if st is None:
+                if path.exists() and attempt < max(1, int(max_retries)) - 1:
+                    time.sleep(0.01)
+                    continue
+                raise FileNotFoundError(f"status.json missing for {cid}: {path}")
+            business = {
+                k: copy.deepcopy(v)
+                for k, v in st.items()
+                if k not in RUNTIME_STATUS_KEYS and k != "updated_at"
+            }
+            if mutator is not None:
+                mutator(st)
+            # Enforce runtime-only writes: restore all business fields from the
+            # latest snapshot and drop any newly introduced business keys.
+            for k in list(st.keys()):
+                if k not in RUNTIME_STATUS_KEYS and k != "updated_at" and k not in business:
+                    st.pop(k, None)
+            for k, v in business.items():
+                st[k] = v
+            st["updated_at"] = now_iso()
+            try:
+                raw_after = path.read_bytes()
+            except FileNotFoundError:
+                raw_after = None
+            last_st = st
+            if raw_after != raw_before and attempt < max(1, int(max_retries)) - 1:
+                time.sleep(0.005)
+                continue
+            atomic_write_json(path, st)
+            return st
+        assert last_st is not None
+        atomic_write_json(path, last_st)
+        return last_st
 
 
 def append_jsonl(path: Path, record: dict[str, Any], lock_name: str | None = None) -> None:
@@ -1738,6 +1833,9 @@ def append_activity(
     """Append one line to <challenge>/activity.jsonl (summary truncated to 200)."""
     record: dict[str, Any] = {
         "ts": now_iso(),
+        # High-resolution timestamp for precise in-flight tool/stall timing;
+        # `ts` remains the human/display ISO timestamp (second resolution).
+        "ts_epoch": time.time(),
         "kind": kind,
         "summary": str(summary or "").replace("\n", " ").strip()[:200],
     }
@@ -1788,10 +1886,15 @@ def inspect_activity(cdir: Path, since: float | None = None) -> dict[str, Any]:
     This scopes in-flight tool tracking to the current worker attempt so an
     open tool call left in activity.jsonl by a killed previous attempt does not
     immediately stall/kill its retry.
+
+    Tool `phase=update` records (from `tool_execution_update` progress/output
+    events) refresh that call's last activity timestamp. `oldest_inflight_age`
+    is therefore the age since the most recent start/update event of the
+    quietest open tool, not a fixed age since its start.
     """
     path = cdir / "activity.jsonl"
     last_ts: float | None = None
-    open_tools: dict[str, float | None] = {}
+    open_tools: dict[str, dict[str, float | None]] = {}
     if path.exists():
         try:
             with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -1805,7 +1908,11 @@ def inspect_activity(cdir: Path, since: float | None = None) -> dict[str, Any]:
                         continue
                     if not isinstance(rec, dict):
                         continue
-                    ts = parse_iso(rec.get("ts"))
+                    raw_ts_epoch = rec.get("ts_epoch")
+                    if isinstance(raw_ts_epoch, (int, float)):
+                        ts = float(raw_ts_epoch)
+                    else:
+                        ts = parse_iso(rec.get("ts"))
                     if since is not None and ts is not None and ts < since:
                         continue
                     if ts is not None:
@@ -1813,25 +1920,42 @@ def inspect_activity(cdir: Path, since: float | None = None) -> dict[str, Any]:
                     phase = rec.get("phase")
                     call_id = rec.get("tool_call_id")
                     if call_id:
-                        if phase == "start" or (phase is None and rec.get("kind") == "tool"):
-                            open_tools[str(call_id)] = ts
+                        key = str(call_id)
+                        if phase in ("start", "update", "progress") or (
+                            phase is None and rec.get("kind") == "tool"
+                        ):
+                            if key in open_tools:
+                                if ts is not None:
+                                    open_tools[key]["last"] = ts
+                            else:
+                                open_tools[key] = {"start": ts, "last": ts}
                         elif phase in ("end", "result"):
-                            open_tools.pop(str(call_id), None)
+                            open_tools.pop(key, None)
         except Exception:
             pass
     now = time.time()
-    open_starts = [ts for ts in open_tools.values() if ts is not None]
-    oldest_age = max(0.0, now - min(open_starts)) if open_starts else None
-    newest_age = max(0.0, now - max(open_starts)) if open_starts else None
+    starts = [v["start"] for v in open_tools.values() if v.get("start") is not None]
+    lasts = [
+        float(v["last"] if v.get("last") is not None else v["start"])
+        for v in open_tools.values()
+        if v.get("last") is not None or v.get("start") is not None
+    ]
+    oldest_start_age = max(0.0, now - min(starts)) if starts else None
+    silence_ages = [max(0.0, now - ts) for ts in lasts]
+    oldest_silence_age = max(silence_ages) if silence_ages else None
+    newest_age = max(0.0, now - max(starts)) if starts else None
     return {
         "last_ts": last_ts,
         "in_flight": bool(open_tools),
         "open_tools": len(open_tools),
-        "open_tool_starts": open_starts,
-        "oldest_inflight_age": oldest_age,
+        "open_tool_starts": starts,
+        "open_tool_last_activity": lasts,
+        "last_tool_activity_ts": max(lasts) if lasts else None,
+        "oldest_inflight_age": oldest_silence_age,
+        "oldest_inflight_start_age": oldest_start_age,
+        "oldest_inflight_silence_age": oldest_silence_age,
         "newest_inflight_age": newest_age,
     }
-
 
 def upsert_attempt_history(st: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
     """Insert or update one attempt_history entry keyed by `attempt`."""

@@ -5,7 +5,7 @@
 ## 0. 赛前必须执行的命令
 
 ```bash
-# 1) 离线全量回归（当前 156 tests；含原有 128 + 新增 28 个演练测试）
+# 1) 离线全量回归（当前 168 tests；含原有 128 + 演练 28 + RUN4 回归 11 + 其他新增）
 cd /home/calendar/code/ciscn/harness && ./run_tests.sh
 
 # 2) 环境预检（只读；重点确认 fail=0，warn 逐项理解）
@@ -48,7 +48,7 @@ python3 harness/ctl.py --json prune --dry-run
 
 ## 2. 演练步骤（比赛前建议在临时目录/测试配置做一遍）
 
-1. `cd harness && ./run_tests.sh` 必须全绿（当前 156 tests，约 60s）。
+1. `cd harness && ./run_tests.sh` 必须全绿（当前 168 tests，约 70s）。
 2. `python3 harness/ctl.py --json doctor`：确认 `fail=0`；`policy`/`docker_daemon`/`sandbox_images`/`memory`/`disk`/`pi_cli`/`worker_model`/`state_dirs` 全部按预期 pass。
 3. 用临时 config + 临时 state/challenges（不要碰真实 state）启动一次 coordinator 并尝试再开第二个：
    - 第二个应退出并报 lock；`state/events.jsonl` 出现 `coordinator_lock_denied`；
