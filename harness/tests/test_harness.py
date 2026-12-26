@@ -298,7 +298,22 @@ class HarnessTestBase(unittest.TestCase):
         ):
             if _k in consult_cfg:
                 consult_extra_lines.append(f"{_k} = {_toml_value(consult_cfg[_k])}")
+        if "guardrail_watch_terms" in consult_cfg:
+            consult_extra_lines.append(
+                f"guardrail_watch_terms = {_toml_value(consult_cfg['guardrail_watch_terms'])}"
+            )
         consult_extra_toml = "\n".join(consult_extra_lines)
+        guardrail_terms_toml = ""
+        if "guardrail_terms" in consult_cfg:
+            _gt = consult_cfg["guardrail_terms"]
+            if isinstance(_gt, dict):
+                _lines = ["[consult.guardrail_terms]"]
+                for _k, _v in _gt.items():
+                    _lines.append(f"{json.dumps(str(_k))} = {_toml_value(_v)}")
+                guardrail_terms_toml = "\n".join(_lines) + "\n"
+            else:
+                consult_extra_lines.append(f"guardrail_terms = {_toml_value(_gt)}")
+                consult_extra_toml = "\n".join(consult_extra_lines)
         worker_extra_lines = []
         if "wrapup_tool_extend_max_sec" in worker_cfg:
             worker_extra_lines.append(
@@ -474,7 +489,7 @@ auto_on_exhausted = {_toml_value(consult_cfg["auto_on_exhausted"])}
 consult_extra_attempts = {consult_cfg["consult_extra_attempts"]}
 {consult_extra_toml}
 keywords = {_toml_value(consult_cfg["keywords"])}
-
+{guardrail_terms_toml}
 [proxy]
 http = ""
 https = ""

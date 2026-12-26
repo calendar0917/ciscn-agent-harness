@@ -1237,8 +1237,9 @@ def schema_document() -> dict[str, Any]:
                 ],
                 "behavior": (
                     "ALWAYS goes through consult.py sanitizer/request. Only sanitized technical fragments + "
-                    "sanitized notes excerpt reach the strong model; raw statement/attachments/flags/target "
-                    "addresses are never accepted. Unconfigured consult model returns pending status."
+                    "sanitized notes excerpt reach the strong model; identifiers/secrets/keywords are redacted "
+                    "and guardrail-triggering terms are neutralized per [consult.guardrail_terms] (never raw "
+                    "statement/attachments/flags/target addresses). Unconfigured consult model returns pending status."
                 ),
             },
             "schema|help --json": {"args": [], "readonly": True, "behavior": "this capability description"},
@@ -1266,7 +1267,10 @@ def schema_document() -> dict[str, Any]:
             "consult": {
                 "request_file": "state/consult/requests/<slug>-<ts>.json",
                 "pending_queue": "state/consult/pending.jsonl",
-                "sanitizer_report": "redaction counts from consult.py sanitize_text",
+                "sanitizer_report": (
+                    "counts from consult.py sanitize_text: identifier/secret/keyword redactions plus "
+                    "guardrail_terms/guardrail_term_counts and guardrail_residual watch-list hits"
+                ),
                 "model_unconfigured_status": "pending",
             },
         },

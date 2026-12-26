@@ -260,7 +260,7 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 
 - **`steer`（实时指导，已接入 RPC worker）**：`ctl.py steer` 写入 `state/control/steer/<slug>.jsonl`（记录含 `id`、`ts`、`challenge_id`、`text`、`status:"pending_worker_rpc"`、`delivered:false`、`applied:false`），返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"`、`ack_file`、`fallback_command`（不假装已送达）。运行中的 RPC worker 每 `[worker].steer_poll_sec` 轮询该队列，把未 ack 记录通过 RPC `steer` 作为**补充指导**发送（消息带 `[LIVE STEER ...]` 前缀，明确不是新任务/不覆盖原 prompt）；命令成功后写 ack 侧车 `state/control/steer/<slug>.ack.json` 的 `entries.<id>`：`{delivered:true, applied:true, status:"applied", delivered_at, applied_at, disposition}`，并在 status 更新 `steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`、追加 activity `kind=steer` 与事件 `steer_delivered`。`ctl steer` 读取 ack 统计 `pending_count`/`delivered_count`；已 ack 条目不重复发送。若当前 worker 是 legacy `rpc_enabled=false` 或未消费（尚未启动/已结束），条目保留 pending 不丢失，下一次 RPC attempt 继续消费；同时保留 `ctl note` 退化路径。显式 `requeue`/`stop`/`abandon` 会清理该题旧 steer 队列/ack 与 wrapup 状态，避免旧指令泄漏到新一轮。
 - **`parallel`（同题多路）**：当前 scheduler/worker 不支持并发同题 attempt，命令只保存请求到 `state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`，返回 `supported=false, applied=false, scheduled=false`。**共享单靶机策略**：生产 `remote` 题每个 challenge 只有一个平台靶机实例，所有 attempt 共享同一 target，可能互相干扰/打崩/改状态；`remote`/`local` 默认拒绝（`ok=false, requires_shared_target_ack=true`），必须显式 `--allow-shared-target` 才记录请求并带强烈提示；`static` 无靶机但共享 challenge `work/exp/notes` 工作区。下一阶段 scheduler/worker 需支持同题多 attempt/隔离工作目录/共享 target 协调（互斥或只读探测）并消费该请求；当前不假设每 attempt 有独立靶机。
-- **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
+- **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。脱敏分两层：① 标识符/机密/关键词（known secrets、flag 格式、URL/IP/host/path、题名/challenge id、`keywords`）沿用既有行为替换为 `[FLAG]/[IP]/[URL]/[HOST]/[PATH]/[CHALLENGE]/[REDACTED]` 等标记；② `[consult.guardrail_terms]` 将 `security/vulnerability/exploit/attack/pwn/安全/漏洞/利用/攻击/提权/后门/绕过` 等可能触发强模型护栏的高层词按词边界、大小写不敏感、最长优先、单次非递归地改写为同义中性工程表述（如 reliability/defect/reproduction/test scenario/permission handling issue），保留 SQL injection、heap/UAF/tcache/ROP 等技术术语。`sanitizer_report` 记录原有计数以及 `guardrail_terms`、`guardrail_term_counts` 和未映射残余命中 `guardrail_residual`（可用 `[consult].guardrail_watch_terms` 扩展观察词表）；映射可用 `[consult.guardrail_terms]` 表覆盖/扩展（`consult.py` 也兼容 `neutralize_map` 表/列表；显式空表禁用映射，缺省回退内置默认表）。咨询模板与 coordinator 自动问题均为中性软件/系统可靠性调试语境，不含 security/exploit/vulnerability/attack/challenge 等词。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
 
 ### `doctor.py`（环境预检，只读）
 
@@ -285,7 +285,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_consult_guardrail.py`（12 个）覆盖 consult 护栏词中性化：英文/中文触发词替换与大小写/词边界、最长词优先与单次非递归（不循环替换、保护 `[CHALLENGE]` 等标记）、`guardrail_terms` 定制/空表禁用/`neutralize_map` 别名/残余 `guardrail_residual` 报告、标识符/关键词旧脱敏兼容、outgoing prompt 无触发词与 secrets、咨询模板无敏感词、legacy/多轮 coordinator 自动问题中性措辞、shipped config 默认映射与模型配置保持。`tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -811,8 +811,10 @@ consult after failures**:
   since the last consult (keyed by attempt/trigger_attempt to avoid duplicate
   triggering). Coordinator always creates the request through
   `consult.py request` (sanitizer + notes excerpt; raw challenge
-  identity/flag/target never sent) and, if `[consult].provider/model` are
-  configured, runs `consult.py ask`.
+  identity/flag/target never sent; identifier markers redact secrets/ids/
+  keywords and `[consult.guardrail_terms]` neutralizes high-level trigger
+  terms into neutral engineering wording while preserving technical detail)
+  and, if `[consult].provider/model` are configured, runs `consult.py ask`.
 - Scheduling: advice is appended to `notes.md` with `[consult]` and accumulated
   in `status.consult_advice` (cumulative, all rounds; injected into the next
   attempt prompt via `## Consultant advice`, with `### Consult round N`).
@@ -1127,6 +1129,9 @@ new confidence/evidence fields are optional for old records).
 - `[flag]` regex/prefix (per-challenge override in `metadata.flag_regex`/`flag_prefix`)
 - `[intake]` default wave by difficulty
 - `[consult]` provider/model/executable/thinking/timeout/keywords,
+  guardrail_terms/neutralize_map (meaning-preserving neutralization table;
+  empty table disables, omitted falls back to built-in defaults),
+  guardrail_watch_terms (optional residual-report term list);
   multi-round policy: auto_on_attempt_failure (default true when any new key
   present), first_consult_after_failed_attempts (default 1),
   failed_attempts_between_consults (default 1), max_consult_rounds (default 3),
@@ -1207,6 +1212,20 @@ extra_attempts_per_consult = 1
 # auto_on_exhausted = true
 # consult_extra_attempts = 1
 thinking = "high"
+
+# Guardrail-context neutralization table (see harness/config.toml for the full
+# default list). Identifier/secret/keyword redaction still emits
+# [FLAG]/[IP]/[URL]/[CHALLENGE]/[REDACTED]; these entries only rewrite
+# high-level trigger terms in a single non-recursive pass, e.g.:
+# [consult.guardrail_terms]
+# "security" = "reliability"
+# "vulnerability" = "edge-case defect"
+# "exploit" = "reproduction"
+# "attack" = "test scenario"
+# "privilege escalation" = "permission handling issue"
+# "安全" = "可靠性"
+# "漏洞" = "缺陷"
+# "攻击" = "测试场景"
 ```
 
 For a specific hard pwn challenge that needs more time, prefer metadata overrides

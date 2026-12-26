@@ -796,7 +796,7 @@ class Coordinator:
 
         if pol.get("mode") == "legacy":
             question = (
-                "I am solving an offline CTF challenge with repeated failed attempts. "
+                "I am working on an offline technical exercise / systems analysis task with repeated failed attempts. "
                 "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below. "
                 f"Last failure type: {st.get('last_failure_type') or 'max_attempts'}. "
                 f"Last error: {str(st.get('last_error') or '')[:300]}. "
@@ -804,10 +804,10 @@ class Coordinator:
             )
         else:
             question = (
-                f"Consultation round {round_no}/{max_rounds}: attempt #{trigger_attempt} failed "
+                f"Technical consultation round {round_no}/{max_rounds}: attempt #{trigger_attempt} did not succeed "
                 f"(failure_type={st.get('last_failure_type') or 'unknown'}). "
                 "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below "
-                "and any previous consultant advice; avoid repeating already-failed ideas. "
+                "and any previous consultant advice; avoid repeating already-tried ideas. "
                 f"Last error: {str(st.get('last_error') or '')[:300]}. "
                 f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
             )

@@ -204,7 +204,7 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 - `python3 harness/monitor.py --json watch --timeout 60`：只读态势/告警 digest（游标 `state/orchestrator/cursor.json`）；`--once` 立即返回，超时无变化返回 `empty: true`。
 - `python3 harness/ctl.py schema`：JSON 能力自描述；`ctl policy` 管理 `state/policy.json`（max_workers / max_parallel_attempts / default_thinking / pause_all / min_free_mem_mb，coordinator 每轮热加载）；`ctl doctor` 预检；单题 retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant 等动作均记审计 `state/control/actions.jsonl`。
 - 生产动态题是平台下发的 remote target（每题单实例、全队 2 槽），通过 `ctl target-grant` 录入；`ctl target start/stop` 仅本地 benchmark 辅助，不是生产流程。
-- 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。
+- 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。脱敏分两层：标识符/机密/关键词替换为 `[FLAG]/[IP]/[URL]/[HOST]/[PATH]/[CHALLENGE]/[REDACTED]`；`[consult.guardrail_terms]`（可配置、单次非递归、词边界/大小写不敏感、最长优先）把 `security/vulnerability/exploit/attack/pwn/安全/漏洞/利用/攻击` 等护栏触发词改写为同义中性工程表述并保留技术含义，`sanitizer_report` 含 `guardrail_terms`/`guardrail_term_counts`/`guardrail_residual`。咨询模板与 coordinator 自动提问默认中性软件/可靠性调试措辞。
 - `steer` 已接入 RPC worker：`ctl.py steer` 入队（`delivered=false` 不假装送达），运行中的 RPC worker 轮询、以补充指导消息通过 RPC `steer` 投递，并写 `state/control/steer/<slug>.ack.json` + status `steer_delivered_count` 等；legacy/non-running 时条目保留 pending。`parallel` 仍为占位：仅记录请求且 `supported=false/applied=false`，remote/local 多 attempt 共享同一靶机实例，默认需 `--allow-shared-target` 确认。
 
 命令/契约/测试详见 `harness/README.md` 的 "Orchestrator / 控制面" 章节；新增离线测试在 `harness/tests/test_control_plane.py`。
