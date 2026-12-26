@@ -74,6 +74,7 @@ from common import (
     prepare_pi_agent_dir,
     read_status_path,
     resolve_attempt_limits,
+    resolve_path,
     resolve_wrapup_limits,
     sandbox_container_name,
     sandbox_env_vars,
@@ -859,8 +860,24 @@ def build_sandbox_command(
     if harness != mount_dir:
         cmd += ["-v", f"{harness}:{harness}:ro"]
     state = path_cfg(cfg, "state_dir").resolve()
-    if state != mount_dir and state != harness:
+    mounted_state = state != mount_dir and state != harness
+    if mounted_state:
         cmd += ["-v", f"{state}:{state}:rw"]
+    # Host-only platform credentials/adapter/audit live under state/platform.
+    # The sandbox may mount state/ for helper CLIs, so mask the platform dir
+    # with an empty, inaccessible tmpfs inside the container (never expose
+    # cookies/tokens to workers).
+    plat_cfg = cfg.get("platform") if isinstance(cfg.get("platform"), dict) else {}
+    plat_dir = (
+        resolve_path(cfg, str(plat_cfg["dir"]))
+        if plat_cfg.get("dir")
+        else state / "platform"
+    )
+    with contextlib.suppress(OSError):
+        plat_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(plat_dir, 0o700)
+    if mounted_state and (plat_dir == state or state in plat_dir.parents):
+        cmd += ["--tmpfs", f"{plat_dir}:rw,size=1m,nosuid,nodev,mode=000"]
     cfg_path = cfg.get("_config_path")
     if cfg_path:
         cfg_abs = Path(cfg_path).resolve()

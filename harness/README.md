@@ -116,6 +116,9 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 - `harness.db` — SQLite target/container leases (`containers` table)
 - `flags.jsonl` — append-only local flag verification ledger (valid + rejected)
 - `submissions.jsonl` — append-only platform submission receipts written by `ops.py`
+- `platform/` — host-only platform-ops state (directory 0700): `cookies.json` / `adapter.json` /
+  `containers.json` / `submissions.json` / `challenges.json` / `actions.jsonl` / `discover/`;
+  credential files 0600, redacted, never exposed to sandbox/consult; masked out of worker sandbox
 - `events.jsonl` — coordinator lifecycle events
 - `logs/<cat>__<name>.prompt.md` — exact worker prompt
 - `logs/<cat>__<name>.events.jsonl` / `.stderr.log` / `.worker.log`
@@ -140,10 +143,12 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI; Phase 1 multi-model consult fan-out, static isolated parallel branch lifecycle/cancellation, shared knowledge auto-writes, branch recovery. |
 | `worker.py` | Builds interaction-trimmed prompt (branch strategy + compact shared-knowledge summary included; agent never edits `status.json` directly; outcomes come from the final structured JSON block), runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, runtime-only phase/heartbeat status via `common.update_status_runtime`, graceful wrapup with active-tool deadline extension) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results (including optional `confirmed_facts/dead_ends/open_ideas/artifacts`), merges final result into `status.json` (branch runs use branch-local layout/artifact slug and fresh branch session). |
 | `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop [--branch]`, `requeue`, `note`, `abandon`, `set`, `pending`). Branch-aware stop/requeue/abandon cleanup; `note` also writes shared `human_note` knowledge. JSON-friendly stdout. |
+| `platform_cli.py` | Host-only platform interaction/auto-submit CLI (JSON stdout, stdlib): cookie secure store (0700/0600 + redaction), configurable adapter (`state/platform/adapter.json`), probe HTML/JS/HAR discovery, challenges pull + intake, container request/status/release (2-slot limit + idempotent + `ops.py target-grant/target-release`), verified-flag submit with dry-run/`--apply` and `ops.py flag-result`, `sync`. Never prints cookie/token values; audits `state/platform/actions.jsonl`. |
 | `monitor.py` | Read-only situation monitor + alert digest (`watch --json/--once/--timeout/--follow`), cursor in `state/orchestrator/cursor.json`. |
 | `ctl.py` | Orchestrator control-plane CLI: dynamic policy, challenge actions, status/doctor/intake/target helper, sanitized consult, schema/help; audits to `state/control/actions.jsonl`. |
 | `doctor.py` | Read-only environment preflight (docker/images/memory/disk/pi+models/tests/state dirs/policy/local targets) with pass/warn/fail + suggestions. |
 | `ORCHESTRATOR.md` + `.pi/skills/ctf-orchestrator/SKILL.md` | Project skill for an ordinary pi session to take over and schedule the pipeline. |
+| `PLATFORM_OPS.md` + `.pi/skills/platform-ops/SKILL.md` | Platform-ops design/security/adapter reference + project skill for an ordinary pi session to discover platform APIs, manage cookies/HAR, pull challenges, request/release dynamic targets and submit verified flags. |
 | `supervisor.py` | Long-lived supervisor (总管) over a persistent pi RPC session: event/inbox/patrol wakes, merged summaries, RPC timeout/crash restart with session resume, chat/decisions/status files. Not started by coordinator. |
 | `dashboard.py` + `static/` | Zero-dependency web console + SSE, pending queue, challenge drawer (Phase 1 branch card + shared knowledge card + per-branch stop), events, and supervisor chat panel (`/api/chat`, `/api/chat/send`). |
 | `prompts/supervisor.md` | Supervisor system prompt: capability boundaries, allowed ops.py commands, forbidden actions, Chinese output format. |
@@ -152,6 +157,45 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `tests/` + `run_tests.sh` | Offline unit/integration tests using fake `pi`/consult executables (no tokens); `tests/test_parallel_attempts.py` covers Phase 1 fan-out/branches/knowledge. |
 | `PARALLEL_ATTEMPTS.md` | Phase 1 design/data contract: multi-model consult, static branch layout/state machine, shared knowledge, controls/dashboard, Phase 2 boundaries. |
 | `smoke_test.py` | End-to-end local smoke test (one short real pi call, resets gitignored runtime state). |
+
+## Platform Ops（平台自动交互 / 自动提交）
+
+比赛平台接口未公开且各平台不同，平台交互由 `platform_cli.py` + 常驻普通 pi 会话的
+`.pi/skills/platform-ops/SKILL.md` 负责（详见 **`PLATFORM_OPS.md`** 与 skill 文档）：
+
+```bash
+# 只读预检 / 状态（不打印 cookie 值，只显示存在/长度/过期/权限）
+python3 harness/platform_cli.py doctor
+# 安全导入 cookie（stdin/文件；目录 0700、文件 0600；输出/审计 redact）
+python3 harness/platform_cli.py cookie import --file - --format header < /tmp/cookies.txt
+# 发现接口（页面 HTML/JS 或浏览器 HAR；只抓同源脚本且不带 cookie）
+python3 harness/platform_cli.py probe --url 'https://platform.example/challenges'
+python3 harness/platform_cli.py probe --har /tmp/capture.har
+# 导入/查看 adapter（adapter 禁止包含 cookie 值）
+python3 harness/platform_cli.py adapter import --file /tmp/adapter.json
+python3 harness/platform_cli.py adapter show
+# 只读彩排：列表、拉题 dry-run、提交 dry-run
+python3 harness/platform_cli.py challenges list
+python3 harness/platform_cli.py challenges pull --no-intake
+python3 harness/platform_cli.py submit-pending --dry-run
+# 正式：拉题+intake、申请/释放容器（全队 2 槽，自动 target-grant/target-release）
+python3 harness/platform_cli.py challenges pull
+python3 harness/platform_cli.py container request --challenge web/demo
+python3 harness/platform_cli.py container status --challenge web/demo
+python3 harness/platform_cli.py container release --challenge web/demo
+# 提交（默认 dry-run；--apply/--confirm 或 adapter allow_auto_submit=true 才发送；
+# 回执自动 ops.py flag-result --ok/--fail；只挑 verified 且非 low/needs_review；幂等去重）
+python3 harness/platform_cli.py submit-pending --dry-run
+python3 harness/platform_cli.py submit-pending --apply
+python3 harness/platform_cli.py sync --dry-run
+```
+
+安全边界：cookie/token 仅存宿主机 `state/platform/`（0700/0600，gitignore），绝不进入
+sandbox worker / consult 强模型 / 日志 / 报告 / 事件 / adapter 明文；`worker.py` 的
+sandbox 命令在 `state/platform` 上叠加空 tmpfs 掩码（容器内不可访问）。CLI 输出/错误/
+审计/discover 对 cookie 与 CSRF token 做 redact；`actions.jsonl` 不含 cookie/token，
+平台提交跟踪仅存 flag hash。验证码/2FA/登录失效/接口变更会返回 `needs_human` 并需人工
+介入，不会误记为 flag 拒绝。
 
 ## Orchestrator / 控制面（普通 pi 会话 + skill）
 
@@ -299,7 +343,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_parallel_attempts.py`（20 个离线用例）覆盖 Phase 1：多模型配置与 legacy 回退、建议去重/拒绝检测、并行模型隔离（失败/超时/脱敏/独立 pending+request+response+sanitizer_report+duration）、静态分支布局/私有工作区/共享 dist symlink/独立分支 RPC session、first-verified winner 取消 `cancelled_winner`、低置信 needs_review 不取消其他分支、同分支重试复用 session 与 fanout 上限、policy max_parallel_attempts/max_workers/内存与磁盘守卫、RPC 优雅取消 wrapup、共享知识 append-only 锁/渲染/摘要上限/跨分支 prompt 注入/结构化字段/artifact/ctl note、全分支失败轮转到下轮 consult 与 fanout caps、remote/local 保持单路顺序、ctl consult skip/auto/fanout 审计、branch pause/resume/stop/requeue/abandon、board/monitor/dashboard 分支与知识展示及停止动作。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_consult_guardrail.py`（12 个）覆盖 consult 护栏词中性化：英文/中文触发词替换与大小写/词边界、最长词优先与单次非递归（不循环替换、保护 `[CHALLENGE]` 等标记）、`guardrail_terms` 定制/空表禁用/`neutralize_map` 别名/残余 `guardrail_residual` 报告、标识符/关键词旧脱敏兼容、outgoing prompt 无触发词与 secrets、咨询模板无敏感词、legacy/多轮 coordinator 自动问题中性措辞、shipped config 默认映射与模型配置保持。`tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_platform_ops.py`（23 个离线用例，本地 stdlib mock HTTP server，不访问外网/不调用模型）覆盖 platform_cli：cookie header/json/netscape 导入与 0700/0600 权限、状态只显示长度/过期且全链路 redact；adapter 校验/show/set 与拒绝 cookie 字段；probe 从 HTML/JS/HAR 提取候选 endpoint/params/CSRF/adapter 草稿（同源脚本不带 cookie、不泄露 HAR Cookie/postData/CSRF 值）；challenges list + pull `--no-intake`/调 intake 到隔离目录；container request/status/release 解析 host:port、幂等、2 槽冲突、自动 target-grant/target-release、错误处理；submit 只挑 verified 且非 low/needs_review、dry-run 不发送、--apply 解析成功/失败回执并调 ops flag-result、重复提交去重、CSRF 403 刷新一次重试、非 JSON/网络错误、cookie 回显脱敏；sync/别名与 worker sandbox 掩码 `state/platform`。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_parallel_attempts.py`（20 个离线用例）覆盖 Phase 1：多模型配置与 legacy 回退、建议去重/拒绝检测、并行模型隔离（失败/超时/脱敏/独立 pending+request+response+sanitizer_report+duration）、静态分支布局/私有工作区/共享 dist symlink/独立分支 RPC session、first-verified winner 取消 `cancelled_winner`、低置信 needs_review 不取消其他分支、同分支重试复用 session 与 fanout 上限、policy max_parallel_attempts/max_workers/内存与磁盘守卫、RPC 优雅取消 wrapup、共享知识 append-only 锁/渲染/摘要上限/跨分支 prompt 注入/结构化字段/artifact/ctl note、全分支失败轮转到下轮 consult 与 fanout caps、remote/local 保持单路顺序、ctl consult skip/auto/fanout 审计、branch pause/resume/stop/requeue/abandon、board/monitor/dashboard 分支与知识展示及停止动作。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_consult_guardrail.py`（12 个）覆盖 consult 护栏词中性化：英文/中文触发词替换与大小写/词边界、最长词优先与单次非递归（不循环替换、保护 `[CHALLENGE]` 等标记）、`guardrail_terms` 定制/空表禁用/`neutralize_map` 别名/残余 `guardrail_residual` 报告、标识符/关键词旧脱敏兼容、outgoing prompt 无触发词与 secrets、咨询模板无敏感词、legacy/多轮 coordinator 自动问题中性措辞、shipped config 默认映射与模型配置保持。`tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -1388,8 +1432,11 @@ RPC tests):
   limitations.
 - Sandbox provider credentials still come from a filtered copy of host
   `models.json`; TODO use ephemeral per-run keys.
-- No platform API integration: intake is inbox/manual; `ops.py flag-result` is
-  the manual scoreboard receipt entry point.
+- Platform interaction is adapter-driven (`platform_cli.py` + `platform-ops` skill):
+  no real platform is hardcoded. Live first-use requires read-only rehearsal and
+  manual adapter review (SPA/JS signature/captcha/2FA/interface changes need human
+  intervention or updated probe/HAR). Without an adapter, intake remains
+  inbox/manual and `ops.py flag-result` remains the manual scoreboard entry point.
 - Flag format verification is regex/prefix plus worker confidence/evidence and
   heuristic wrapper detection (previously rejected plaintext wrapped into a
   flag); novel formatting tricks still need human review via `needs_review`.
@@ -1441,8 +1488,11 @@ RPC tests):
 
 1. Wire target lease pool to actual Docker/instance provisioning and write
    host/port into `status.target` (plus health checks and TTL stops).
-2. Platform submission adapter consuming `ops.py pending` /
-   `pending_flag_submission` items and writing `flag-result`.
+2. Platform adapter live rehearsal: `platform_cli.py` + `platform-ops` skill cover
+   configurable platform API discovery/credentials/intake/containers/submission
+   and write `flag-result`; next step is live dry-run rehearsal against the real
+   competition platform (SPA/CSRF/captcha/2FA specifics) and tightening adapter
+   presets if needed.
 3. Auto-dispatch pending consult requests with rate limits and inject answers
    into `notes.md`.
 4. Phase 2 scheduling work: remote/local isolated parallel attempts with

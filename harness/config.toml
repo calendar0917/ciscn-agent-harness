@@ -630,3 +630,23 @@ supervisor_stale_sec = 15
 # Leave empty to inherit the current environment's HTTP(S)_PROXY.
 http = ""
 https = ""
+
+[platform]
+# Platform-ops (platform_cli.py) local state. Default when dir is omitted:
+# <state_dir>/platform (directory 0700, credential files 0600).
+# Cookies/tokens stay host-only and are masked out of worker sandboxes.
+# dir = "../state/platform"
+# HTTP timeout / finite retries for platform requests (network errors only).
+timeout_sec = 15
+retries = 0
+# Probe/discover saved response body cap (written under state/platform/discover).
+discover_max_body_chars = 200000
+# Same-origin script fetching during probe (cross-origin scripts are never fetched).
+probe_fetch_scripts = true
+probe_max_scripts = 8
+probe_max_script_chars = 200000
+# Attachment download/response size caps (bytes).
+max_attachment_bytes = 52428800
+max_response_bytes = 8388608
+# Truncated error/response excerpt length in JSON outputs / audit.
+response_excerpt_chars = 600
