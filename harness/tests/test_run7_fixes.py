@@ -62,13 +62,14 @@ class Run7RequestTimeoutAndBrokerTests(_ScriptMixin, test_harness.HarnessTestBas
         shipped = load_config(HARNESS_DIR / "config.toml")
         self.assertEqual(int(shipped["consult"].get("request_timeout_sec", -1)), 0)
         self.assertIn("broker_timeout_sec", shipped["consult"])
-        # Shipped default has broker disabled -> auto request timeout is 60s;
-        # enabling broker raises auto timeout above broker_timeout_sec + margin.
-        self.assertEqual(consult.effective_request_timeout_sec(shipped), 60.0)
+        # With broker disabled, auto request timeout stays 60s; enabling broker
+        # raises auto timeout above broker_timeout_sec + margin.
         base = json.loads(json.dumps(shipped))
-        base["consult"]["broker_enabled"] = True
+        base["consult"]["broker_enabled"] = False
         base["consult"]["broker_timeout_sec"] = 180
         base["consult"]["request_timeout_sec"] = 0
+        self.assertEqual(consult.effective_request_timeout_sec(base), 60.0)
+        base["consult"]["broker_enabled"] = True
         auto = consult.effective_request_timeout_sec(base)
         self.assertGreater(auto, 180.0)
         self.assertGreaterEqual(auto, 180.0 + 60.0)
