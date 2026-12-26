@@ -243,6 +243,9 @@ class HarnessTestBase(unittest.TestCase):
             "max_containers": 2,
             "container_ttl_sec": 900,
             "max_container_ttl_sec": 1800,
+            "target_lease_autorenew": True,
+            "target_lease_ttl_sec": 1200,
+            "max_target_lease_ttl_sec": 3600,
             "poll_interval_sec": 0.1,
             "priority_fn": "wave_first",
             "wave_weights": [0, 1000, 500, 100],
@@ -301,6 +304,15 @@ class HarnessTestBase(unittest.TestCase):
             "max_fanout_branches",
             "branch_attempts_per_branch",
             "max_fanout_total_attempts",
+            "refusal_retries",
+            "broker_enabled",
+            "broker_provider",
+            "broker_model",
+            "broker_thinking",
+            "broker_executable",
+            "broker_timeout_sec",
+            "worker_requests_enabled",
+            "worker_max_requests_per_attempt",
         ):
             if _k in consult_cfg:
                 consult_extra_lines.append(f"{_k} = {_toml_value(consult_cfg[_k])}")
@@ -466,6 +478,9 @@ max_workers = {sched_cfg["max_workers"]}
 max_containers = {sched_cfg["max_containers"]}
 container_ttl_sec = {sched_cfg["container_ttl_sec"]}
 max_container_ttl_sec = {sched_cfg["max_container_ttl_sec"]}
+target_lease_autorenew = {_toml_value(sched_cfg.get("target_lease_autorenew", True))}
+target_lease_ttl_sec = {sched_cfg.get("target_lease_ttl_sec", 1200)}
+max_target_lease_ttl_sec = {sched_cfg.get("max_target_lease_ttl_sec", 3600)}
 poll_interval_sec = {sched_cfg["poll_interval_sec"]}
 min_free_mem_mb = {sched_cfg.get("min_free_mem_mb", 0)}
 mem_check_interval_sec = {sched_cfg.get("mem_check_interval_sec", 5)}

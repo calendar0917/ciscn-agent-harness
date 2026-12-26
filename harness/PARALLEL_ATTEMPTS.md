@@ -329,3 +329,10 @@ Branch status/record fields (in root `status.json` `branches[]` and branch
   - Shared knowledge prompt summary is bounded/compacted; workers should read
     `knowledge.md` for full detail. Manual conflict/editing reconciliation is
     append-only (no record mutation/delete).
+
+## RUN6 additions relevant to parallel/fan-out consult
+
+- **Refusal handling per model**: each consultant model still runs isolated; `consult.py ask` now detects full/partial refusal/empty/disclaimer meta (`refusal_detected`, `partial_refusal`) and automatically retries with an abstracted sanitized rewrite up to `[consult] refusal_retries` (default 2). Retries are recorded in `request.refusal_retries` (with separate request/response files); after exhaustion the model result is `refused`/`failed`, never blocking sibling models/branches.
+- **Optional broker before strong models**: `[consult] broker_enabled` (default false; recommended true for guardrail-strict models) runs after deterministic sanitization and before the strong consultant template. Broker uses local `[pi]` model by default (never a guarded strong model), output is audited under `state/consult/broker/`, re-sanitized + leak-scanned, and any failure/leak falls back to deterministic sanitized text. Static branch strategy still derives only from accepted consultant advice.
+- **Blocked is not stuck**: a blocked branch/challenge has status `blocked` and is excluded from all-branch-failure consult/retry progression and fan-out triggering until an operator unblocks/requeues. `blocked_reason` is carried in branch/root status and attempt history.
+- **Active worker consult** is separate from auto fan-out rounds: coordinator consumes `worker_consult` requests via the same model list/sanitizer, writes knowledge/status, and steers the live RPC worker; caps per attempt and dedups pending requests.

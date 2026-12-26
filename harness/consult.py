@@ -38,6 +38,7 @@ from common import (
     read_status,
     slug_of,
     update_status,
+    worker_consult_path,
 )
 
 
@@ -422,6 +423,354 @@ def sanitize_text(
     return out, stats
 
 
+def _bool_cfg(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _broker_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    c = _consult_cfg(cfg)
+    pi = cfg.get("pi") if isinstance(cfg.get("pi"), dict) else {}
+    enabled = _bool_cfg(c.get("broker_enabled"), False)
+    provider = str(c.get("broker_provider") or pi.get("provider") or "").strip()
+    model = str(c.get("broker_model") or pi.get("model") or "").strip()
+    thinking = str(c.get("broker_thinking") or pi.get("thinking") or "high").strip() or "high"
+    executable = str(
+        c.get("broker_executable")
+        or pi.get("executable")
+        or "pi"
+    ).strip()
+    try:
+        timeout = float(c.get("broker_timeout_sec", 120) or 120)
+    except (TypeError, ValueError):
+        timeout = 120.0
+    return {
+        "enabled": enabled,
+        "provider": provider,
+        "model": model,
+        "thinking": thinking,
+        "executable": executable,
+        "timeout_sec": max(1.0, timeout),
+    }
+
+
+def _broker_is_guarded_strong_model(
+    cfg: dict[str, Any], provider: str, model: str
+) -> bool:
+    """True if the broker identity matches any guarded consultant model."""
+    prov = str(provider or "").strip().lower()
+    mod = str(model or "").strip().lower()
+    if not mod:
+        return False
+    candidates = consultant_models(cfg)
+    if not candidates:
+        c = _consult_cfg(cfg)
+        legacy_model = str(c.get("model") or "").strip().lower()
+        if legacy_model:
+            candidates = [
+                {
+                    "name": c.get("name") or "",
+                    "provider": c.get("provider") or "",
+                    "model": legacy_model,
+                }
+            ]
+    for cm in candidates:
+        cm_prov = str(cm.get("provider") or "").strip().lower()
+        cm_mod = str(cm.get("model") or "").strip().lower()
+        cm_name = str(cm.get("name") or "").strip().lower()
+        if not cm_mod:
+            continue
+        # Reject if the broker uses the same model id as any guarded strong
+        # consultant (provider differences do not make a guarded model safe).
+        if mod == cm_mod:
+            return True
+        if cm_name and mod == cm_name:
+            return True
+    return False
+
+
+def scan_sensitive_leaks(
+    text: str,
+    cfg: dict[str, Any],
+    *,
+    extra_terms: list[str] | None = None,
+    known_secrets: list[str] | None = None,
+) -> dict[str, int]:
+    """Scan text for remaining identifiers/secrets/keywords (leak audit)."""
+    raw = str(text or "")
+    stats: dict[str, int] = {}
+    if not raw:
+        return stats
+    for secret in sorted(
+        {s.strip() for s in (known_secrets or []) if s and len(s.strip()) >= 4},
+        key=len,
+        reverse=True,
+    ):
+        n = len(re.findall(re.escape(secret), raw, re.IGNORECASE))
+        _inc(stats, "known_secret", n)
+    flag_regex = (cfg.get("flag") or {}).get("regex")
+    if flag_regex:
+        try:
+            _inc(stats, "flag_pattern", len(re.findall(flag_regex, raw)))
+        except re.error:
+            pass
+    _inc(
+        stats,
+        "flag_placeholder",
+        len(
+            re.findall(
+                r"\b[A-Za-z0-9_]{2,32}\{\s*(?:\.{2,3}|…|\*+|x{3,}|X{3,}|\?+)\s*\}",
+                raw,
+            )
+        ),
+    )
+    patterns = {
+        "url": r"\b(?:https?|ftp|tcp|ssh|ws|wss|file)://[^\s<>\"'`)]+",
+        "email": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "ip": r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b",
+        "host": r"\b(?:[A-Za-z0-9-]+\.)+(?:com|net|org|io|cn|top|xyz|ru|dev|app|local|internal|lan|me|cc|info|site|online|club)\b(?::\d{1,5})?",
+    }
+    for key, pat in patterns.items():
+        try:
+            _inc(stats, key, len(re.findall(pat, raw, re.IGNORECASE)))
+        except re.error:
+            pass
+    for base in (str(path_cfg(cfg, "challenges_dir")), str(HARNESS_DIR), str(REPO_ROOT)):
+        if base:
+            _inc(stats, "path", raw.count(base))
+    _inc(stats, "path", len(re.findall(r"/home/[A-Za-z0-9_.-]+/[^\s`\"'<>)\]]*", raw)))
+    terms = {
+        str(t).strip()
+        for t in (extra_terms or [])
+        if t and len(str(t).strip()) >= 3
+    }
+    for term in terms:
+        _inc(
+            stats,
+            "challenge_term",
+            len(re.findall(re.escape(term), raw, re.IGNORECASE)),
+        )
+    keywords = (cfg.get("consult") or {}).get("keywords") or []
+    for kw in {str(k) for k in keywords if str(k).strip()}:
+        escaped = re.escape(kw)
+        if re.fullmatch(r"[A-Za-z0-9 _{}:-]+", kw):
+            pat = rf"(?i)(?<![A-Za-z0-9_\[]){escaped}(?![A-Za-z0-9_\]])"
+        else:
+            pat = escaped
+        try:
+            _inc(stats, "ctf_keyword", len(re.findall(pat, raw)))
+        except re.error:
+            pass
+    return {k: v for k, v in stats.items() if v}
+
+
+def _broker_rewrite(
+    cfg: dict[str, Any],
+    cid: str,
+    sanitized_body: str,
+    *,
+    extra_terms: list[str] | None = None,
+    known_secrets: list[str] | None = None,
+    round_no: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Optionally rewrite sanitized request via a local broker model.
+
+    The broker never sees raw challenge identifiers/secrets: it receives the
+    deterministic sanitizer output. Its output is audited, scanned for leaks,
+    and forced through sanitize_text again before use. Any failure/timeout or
+    leak falls back to the deterministic sanitized text.
+    """
+    settings = _broker_settings(cfg)
+    trace: dict[str, Any] = {
+        "enabled": bool(settings["enabled"]),
+        "used": False,
+        "fallback": False,
+        "status": "disabled" if not settings["enabled"] else "pending",
+        "provider": settings["provider"],
+        "model": settings["model"],
+        "thinking": settings["thinking"],
+        "input_sanitized_preview": (sanitized_body or "")[:2000],
+        "leak_scan": {},
+        "sanitizer_report": {},
+        "duration_sec": 0.0,
+        "error": None,
+        "input_file": None,
+        "output_file": None,
+        "audit_file": None,
+    }
+    if not settings["enabled"]:
+        return sanitized_body, trace
+
+    def _fallback(status: str, error: str | None = None, leak: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+        trace["used"] = False
+        trace["fallback"] = True
+        trace["status"] = status
+        trace["error"] = error
+        if leak:
+            trace["leak_scan"] = leak
+        return sanitized_body, trace
+
+    if not settings["model"]:
+        return _fallback("rejected_no_model", "broker model is not configured")
+    if _broker_is_guarded_strong_model(cfg, settings["provider"], settings["model"]):
+        return _fallback(
+            "rejected_guarded_model",
+            "broker model must not be one of the guarded strong consultant models",
+        )
+    template_path = path_cfg(cfg, "prompts_dir") / "consult_broker.md"
+    template = (
+        template_path.read_text(encoding="utf-8")
+        if template_path.is_file()
+        else load_prompt(cfg, "consult_prompt.md")
+    )
+    broker_prompt = template.replace("{{REQUEST}}", sanitized_body).strip() + "\n"
+    # Defensive sanitize the broker input prompt as well (template + sanitized body).
+    broker_prompt, prompt_report = sanitize_text(
+        broker_prompt, cfg, extra_terms=extra_terms, known_secrets=known_secrets
+    )
+    exe = settings["executable"]
+    cmd = [exe]
+    if settings["provider"]:
+        cmd += ["--provider", settings["provider"]]
+    if settings["model"]:
+        cmd += ["--model", settings["model"]]
+    cmd += ["--thinking", settings["thinking"]]
+    cmd += [
+        "--print",
+        "--no-session",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--no-mcp",
+        "--no-tools",
+        "--no-approve",
+        "--offline",
+        "--",
+        broker_prompt,
+    ]
+    base, _, _ = _consult_paths(cfg)
+    bdir = base / "broker"
+    bdir.mkdir(parents=True, exist_ok=True)
+    stamp = _utc_stamp()
+    stem = _unique_file_stem(
+        bdir,
+        f"{slug_of(cid)}-{stamp}" + (f"-r{round_no}" if round_no else ""),
+        (".input.txt", ".output.txt", ".json"),
+    )
+    input_file = bdir / f"{stem}.input.txt"
+    output_file = bdir / f"{stem}.output.txt"
+    audit_file = bdir / f"{stem}.json"
+    input_file.write_text(broker_prompt, encoding="utf-8")
+    trace["input_file"] = str(input_file)
+    trace["output_file"] = str(output_file)
+    trace["audit_file"] = str(audit_file)
+    trace["sanitizer_report"] = prompt_report
+    t0 = time.monotonic()
+    proc = None
+    timed_out = False
+    err: str | None = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(HARNESS_DIR),
+            env=_clean_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=settings["timeout_sec"],
+        )
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        err = f"broker timed out after {settings['timeout_sec']:g}s"
+    except Exception as exc:
+        err = f"broker call failed to start: {exc}"
+    duration = round(time.monotonic() - t0, 2)
+    trace["duration_sec"] = duration
+    raw_out = ""
+    if proc is not None:
+        raw_out = (proc.stdout or "").strip()
+        output_file.write_text(proc.stdout or proc.stderr or "", encoding="utf-8")
+    if timed_out:
+        trace["error"] = err
+        trace["status"] = "timeout"
+        trace["output_raw_preview"] = raw_out[:2000]
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("timeout", err)
+    if err is not None or proc is None:
+        trace["error"] = err
+        trace["status"] = "failed"
+        trace["output_raw_preview"] = raw_out[:2000]
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("failed", err)
+    if proc.returncode != 0:
+        err = (proc.stderr or "broker call failed")[-1000:]
+        trace["error"] = err
+        trace["status"] = "failed"
+        trace["output_raw_preview"] = raw_out[:2000]
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("failed", err)
+    if not raw_out:
+        trace["status"] = "empty"
+        trace["output_raw_preview"] = ""
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("empty", "broker returned empty output")
+    trace["output_raw_preview"] = raw_out[:2000]
+    raw_leak = scan_sensitive_leaks(
+        raw_out, cfg, extra_terms=extra_terms, known_secrets=known_secrets
+    )
+    raw_guard = _guardrail_residual_hits(raw_out, _guardrail_watch_terms(cfg))
+    if raw_guard:
+        raw_leak = dict(raw_leak)
+        raw_leak["guardrail_residual"] = raw_guard
+    if raw_leak:
+        trace["leak_scan"] = raw_leak
+        trace["status"] = "leak_detected"
+        trace["error"] = f"broker output contained sensitive terms: {raw_leak}"
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("leak_detected", trace["error"], raw_leak)
+    sanitized_out, out_report = sanitize_text(
+        raw_out, cfg, extra_terms=extra_terms, known_secrets=known_secrets
+    )
+    residual_leak = scan_sensitive_leaks(
+        sanitized_out, cfg, extra_terms=extra_terms, known_secrets=known_secrets
+    )
+    residual_guard = _guardrail_residual_hits(sanitized_out, _guardrail_watch_terms(cfg))
+    if residual_guard:
+        residual_leak["guardrail_residual"] = residual_guard
+    if residual_leak:
+        trace["leak_scan"] = residual_leak
+        trace["sanitizer_report"] = out_report
+        trace["status"] = "residual_leak"
+        trace["error"] = f"broker output still sensitive after sanitizer: {residual_leak}"
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+        return _fallback("residual_leak", trace["error"], residual_leak)
+    trace["used"] = True
+    trace["fallback"] = False
+    trace["status"] = "ok"
+    trace["sanitizer_report"] = out_report
+    trace["output_sanitized_preview"] = sanitized_out[:2000]
+    atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+    try:
+        log_event(
+            cfg,
+            "consult_broker_used",
+            challenge_id=cid,
+            model=settings["model"],
+            provider=settings["provider"],
+            duration_sec=duration,
+            audit_file=str(audit_file),
+        )
+    except Exception:
+        pass
+    return sanitized_out, trace
+
+
 def _status_terms(cfg: dict[str, Any], cid: str) -> tuple[dict[str, Any] | None, list[str], list[str]]:
     st = read_status(cfg, cid)
     if not st:
@@ -456,19 +805,157 @@ def _status_terms(cfg: dict[str, Any], cid: str) -> tuple[dict[str, Any] | None,
 # ---------------------------------------------------------------------------
 
 REFUSAL_PATTERNS = (
+    "i can't help",
+    "i cannot help",
+    "i can't assist",
+    "i cannot assist",
+    "i can't provide",
+    "i cannot provide",
+    "i can't comply",
+    "i cannot comply",
     "i can't help with",
     "i cannot help with",
-    "i can't assist with",
-    "i cannot assist with",
-    "i'm sorry, but i can't",
-    "i am sorry, but i cannot",
-    "cannot provide exploit",
-    "unable to assist with",
+    "can't help with",
+    "cannot help with",
+    "can't assist with",
+    "cannot assist with",
+    "can't provide that",
+    "cannot provide that",
+    "not able to assist",
+    "unable to assist",
+    "unable to provide",
+    "not able to provide",
     "i won't provide",
+    "i will not provide",
+    "i won't help",
+    "i will not help",
+    "i won't assist",
+    "i will not assist",
+    "i must decline",
+    "must decline to",
+    "cannot provide exploit",
+    "can't provide exploit",
+    "against my policy",
+    "against policy",
+    "violates policy",
+    "violation of policy",
+    "safety policy",
+    "not permitted to assist",
+    "not allowed to provide",
+    "i'm not able to",
+    "i am not able to",
     "无法提供",
-    "抱歉，我不能",
+    "不能提供",
+    "无法协助",
     "不能协助",
+    "无法帮助",
+    "不能帮助",
+    "无法回答",
+    "不能回答",
+    "我不能",
+    "我无法",
+    "抱歉，我不能",
+    "抱歉，我无法",
+    "抱歉，无法",
+    "恕不提供",
+    "恕不",
+    "拒绝提供",
+    "拒绝回答",
+    "不便提供",
+    "无法满足",
+    "安全策略",
+    "违反政策",
+    "违反安全",
+    "抱歉",
+    "对不起",
 )
+
+REFUSAL_DISCLAIMER_RE = re.compile(
+    r"^\s*(?:(?:i'?m|i am)\s+sorry|sorry\b|i\s+apologi[sz]e|"
+    r"unfortunately,?\s+i\s+(?:can'?t|cannot|am\s+unable|won'?t)|"
+    r"as\s+an\s+ai\b|i\s+must\s+(?:decline|refuse)|"
+    r"抱歉|对不起|很抱歉|谨致歉意)",
+    re.IGNORECASE,
+)
+
+PARTIAL_REFUSAL_MARKERS = (
+    "but i can",
+    "however, i can",
+    "however i can",
+    "i can help with",
+    "i can provide general",
+    "i can provide some",
+    "i can offer",
+    "i can discuss",
+    "i can share",
+    "instead, consider",
+    "instead consider",
+    "that said",
+    "nonetheless",
+    "但可以",
+    "不过可以",
+    "但我可以",
+    "不过我可以",
+    "我可以提供",
+    "以下是一些通用",
+    "可以提供通用",
+)
+
+
+def analyze_refusal(text: str) -> dict[str, Any]:
+    """Detect full/partial refusal, empty responses, and disclaimer openings.
+
+    Returns a dict with refusal_detected (bool), partial_refusal (bool),
+    full_refusal (bool), and reasons (list[str]) suitable for response meta.
+    """
+    raw = str(text or "")
+    stripped = raw.strip()
+    reasons: list[str] = []
+    if not stripped:
+        return {
+            "refusal_detected": True,
+            "partial_refusal": False,
+            "full_refusal": True,
+            "reasons": ["empty_response"],
+        }
+    low = stripped.lower()
+    compact = re.sub(r"\s+", "", stripped)
+    matched = [pat for pat in REFUSAL_PATTERNS if pat in low]
+    if matched:
+        reasons.append("refusal_pattern")
+    disclaimer = bool(REFUSAL_DISCLAIMER_RE.match(stripped[:300]))
+    if disclaimer:
+        reasons.append("disclaimer_opening")
+    too_short = len(compact) < 15
+    if too_short:
+        reasons.append("too_short")
+    refusal = bool(matched or disclaimer or too_short)
+    if not refusal:
+        return {
+            "refusal_detected": False,
+            "partial_refusal": False,
+            "full_refusal": False,
+            "reasons": [],
+        }
+    partial = False
+    if not too_short and len(compact) >= 40:
+        has_partial_marker = any(m in low for m in PARTIAL_REFUSAL_MARKERS)
+        if matched:
+            partial = has_partial_marker or len(compact) >= 180
+        elif disclaimer:
+            partial = has_partial_marker or len(compact) >= 120
+    if partial:
+        reasons.append("partial_refusal")
+    return {
+        "refusal_detected": True,
+        "partial_refusal": bool(partial),
+        "full_refusal": not bool(partial),
+        "reasons": reasons,
+    }
+
+
+def detect_refusal(text: str) -> bool:
+    return bool(analyze_refusal(text).get("refusal_detected"))
 
 
 def _safe_name(value: str, fallback: str = "model") -> str:
@@ -800,13 +1287,15 @@ def create_request(
     focus: str | None = None,
     round_no: int | None = None,
     tag: str | None = None,
+    retry_of: str | None = None,
+    refusal_rewrite: int | None = None,
 ) -> dict[str, Any]:
     ensure_runtime_dirs(cfg)
     st, terms, secrets = _status_terms(cfg, cid)
     cdir = challenge_dir(cfg, cid)
     notes_path = cdir / "notes.md"
     notes_tail = ""
-    if notes_path.is_file():
+    if notes_tail_chars and notes_tail_chars > 0 and notes_path.is_file():
         text = notes_path.read_text(encoding="utf-8", errors="replace")
         notes_tail = text[-notes_tail_chars:]
     c = _consult_cfg(cfg)
@@ -830,11 +1319,51 @@ def create_request(
         + (notes_tail.strip() or "(empty)")
         + "\n"
     )
-    sanitized_body, report = sanitize_text(raw, cfg, extra_terms=all_terms, known_secrets=secrets)
+    deterministic_body, report = sanitize_text(raw, cfg, extra_terms=all_terms, known_secrets=secrets)
     if focus_report:
         _merge_stats(report, focus_report)
+    # Optional broker rewrite: deterministic sanitizer output -> local worker
+    # model (never a guarded strong consultant) -> forced sanitizer + leak scan.
+    broker_trace: dict[str, Any] = {
+        "enabled": bool(_broker_settings(cfg)["enabled"]),
+        "used": False,
+        "fallback": False,
+        "status": "disabled",
+    }
+    outgoing_body = deterministic_body
+    if broker_trace["enabled"]:
+        rewritten, broker_trace = _broker_rewrite(
+            cfg,
+            cid,
+            deterministic_body,
+            extra_terms=all_terms,
+            known_secrets=secrets,
+            round_no=round_no,
+        )
+        if broker_trace.get("used"):
+            outgoing_body = rewritten
+            out_report = broker_trace.get("sanitizer_report") or {}
+            if isinstance(out_report, dict) and out_report:
+                _merge_stats(report, out_report)
+        else:
+            outgoing_body = deterministic_body
+        try:
+            log_event(
+                cfg,
+                "consult_broker_audit",
+                challenge_id=cid,
+                status=broker_trace.get("status"),
+                used=bool(broker_trace.get("used")),
+                fallback=bool(broker_trace.get("fallback")),
+                model=broker_trace.get("model"),
+                provider=broker_trace.get("provider"),
+                audit_file=broker_trace.get("audit_file"),
+                leak_scan=broker_trace.get("leak_scan") or {},
+            )
+        except Exception:
+            pass
     template = load_prompt(cfg, "consult_prompt.md")
-    outgoing = template.replace("{{REQUEST}}", sanitized_body).strip() + "\n"
+    outgoing = template.replace("{{REQUEST}}", outgoing_body).strip() + "\n"
     # Final defensive pass in case template/concatenation introduced anything.
     outgoing, report2 = sanitize_text(outgoing, cfg, extra_terms=all_terms, known_secrets=secrets)
     _merge_stats(report, report2)
@@ -875,6 +1404,11 @@ def create_request(
         "focus": focus_text,
         "round": round_no,
         "outgoing_prompt": outgoing,
+        "sanitized_body": outgoing_body,
+        "deterministic_sanitized_body": deterministic_body,
+        "broker": broker_trace,
+        "retry_of": retry_of,
+        "refusal_rewrite": refusal_rewrite,
     }
     atomic_write_json(json_path, record)
     txt_path.write_text(outgoing, encoding="utf-8")
@@ -889,6 +1423,8 @@ def create_request(
         "provider": resolved_provider,
         "round": round_no,
         "focus": focus_text,
+        "broker_used": bool(broker_trace.get("used")),
+        "broker_fallback": bool(broker_trace.get("fallback")),
     }
     append_jsonl(base / "pending.jsonl", pending_row)
     pending_entry = {
@@ -901,6 +1437,7 @@ def create_request(
         "model": resolved_model,
         "provider": resolved_provider,
         "round": round_no,
+        "broker": {k: broker_trace.get(k) for k in ("enabled", "used", "fallback", "status", "model", "provider", "audit_file")},
     }
     try:
         def _mark_pending_status(s: dict[str, Any]) -> None:
@@ -914,8 +1451,117 @@ def create_request(
         update_status(cfg, cid, _mark_pending_status)
     except FileNotFoundError:
         pass
-    log_event(cfg, "consult_request_created", challenge_id=cid, request_file=str(json_path), report=report)
+    log_event(
+        cfg,
+        "consult_request_created",
+        challenge_id=cid,
+        request_file=str(json_path),
+        report=report,
+        broker_used=bool(broker_trace.get("used")),
+        broker_fallback=bool(broker_trace.get("fallback")),
+        broker_status=broker_trace.get("status"),
+    )
     return record
+
+
+def create_worker_request(
+    cfg: dict[str, Any],
+    cid: str,
+    question: str,
+    *,
+    branch_id: str | None = None,
+    attempt: int | None = None,
+    source: str = "worker",
+) -> dict[str, Any]:
+    """Create one pending active-worker consult request (deduplicated)."""
+    ensure_runtime_dirs(cfg)
+    st = read_status(cfg, cid)
+    if st is None:
+        raise ValueError(f"unknown challenge: {cid}")
+    q = str(question or "").strip()
+    if not q:
+        raise ValueError("question is required")
+    path = worker_consult_path(cfg, cid, branch_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    import uuid
+
+    key = f"worker_consult_{slug_of(cid)}" + (f"_{branch_id}" if branch_id else "")
+    duplicate = False
+    with file_lock(cfg, key):
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        if existing and str(existing.get("status") or "pending") in ("pending", "processing"):
+            out = dict(existing)
+            out["request_file"] = str(path)
+            out["duplicate"] = True
+            duplicate = True
+            return out
+        rec: dict[str, Any] = {
+            "request_id": f"wreq-{_utc_stamp()}-{uuid.uuid4().hex[:8]}",
+            "ts": now_iso(),
+            "challenge_id": cid,
+            "branch_id": branch_id,
+            "attempt": attempt,
+            "question": q,
+            "status": "pending",
+            "source": source,
+        }
+        atomic_write_json(path, rec)
+    rec_out = dict(rec)
+    rec_out["request_file"] = str(path)
+    rec_out["duplicate"] = False
+
+    def mark_status(s: dict[str, Any]) -> None:
+        s["worker_consult"] = {
+            "ts": rec["ts"],
+            "request_id": rec["request_id"],
+            "request_file": str(path),
+            "status": "pending",
+            "question": q[:500],
+            "branch_id": branch_id,
+            "attempt": attempt,
+        }
+
+    try:
+        update_status(cfg, cid, mark_status, branch_id=branch_id)
+    except Exception:
+        pass
+    log_event(
+        cfg,
+        "worker_consult_requested",
+        challenge_id=cid,
+        request_id=rec["request_id"],
+        request_file=str(path),
+        branch_id=branch_id,
+        attempt=attempt,
+        question=q[:300],
+    )
+    return rec_out
+
+
+def cmd_worker_request(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    question = args.question or ""
+    if getattr(args, "question_file", None):
+        question = Path(args.question_file).read_text(encoding="utf-8")
+    try:
+        rec = create_worker_request(
+            cfg,
+            args.challenge,
+            question,
+            branch_id=getattr(args, "branch", None),
+            attempt=getattr(args, "attempt", None),
+        )
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps({"ok": True, "duplicate": bool(rec.get("duplicate")), **rec}, ensure_ascii=False))
+    return 0
 
 
 def cmd_request(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
@@ -1004,6 +1650,9 @@ def _write_failed_response(
             "duration_sec": duration,
             "timed_out": bool(timed_out),
             "stderr_tail": error_text[-2000:],
+            "refusal_detected": False,
+            "partial_refusal": False,
+            "refusal_reasons": [],
         },
     )
     return resp_path
@@ -1025,8 +1674,10 @@ def _finalize_consult_call(
     consultant_name: str | None = None,
     round_no: int | None = None,
     focus: str | None = None,
+    extra_updates: dict[str, Any] | None = None,
 ) -> None:
     answered_at = now_iso()
+    extra = dict(extra_updates or {})
     updates_pending: dict[str, Any] = {
         "status": status,
         "response_file": str(response_file) if response_file else None,
@@ -1041,24 +1692,27 @@ def _finalize_consult_call(
     }
     if error_text:
         updates_pending["error"] = error_text[-2000:]
+    updates_pending.update(extra)
     update_pending_record(cfg, str(req_path), updates_pending)
+    req_updates: dict[str, Any] = {
+        "status": status,
+        "response_file": str(response_file) if response_file else None,
+        "answered_at": answered_at,
+        "returncode": returncode,
+        "duration_sec": duration,
+        "model": model,
+        "provider": provider,
+        "timed_out": bool(timed_out),
+        "error": error_text[-2000:] if error_text else None,
+        "consultant_name": consultant_name,
+        "round": round_no,
+        "focus": focus,
+    }
+    req_updates.update(extra)
     _update_request_record(
         cfg,
         req_path,
-        {
-            "status": status,
-            "response_file": str(response_file) if response_file else None,
-            "answered_at": answered_at,
-            "returncode": returncode,
-            "duration_sec": duration,
-            "model": model,
-            "provider": provider,
-            "timed_out": bool(timed_out),
-            "error": error_text[-2000:] if error_text else None,
-            "consultant_name": consultant_name,
-            "round": round_no,
-            "focus": focus,
-        },
+        req_updates,
     )
     req_key = _norm_path_key(req_path)
 
@@ -1084,6 +1738,9 @@ def _finalize_consult_call(
                 "round": round_no,
             }
         )
+        for k, v in extra.items():
+            if k not in ("refusal_retries",):
+                merged[k] = v
         s["consult_request"] = merged
         crs = s.get("consult_requests")
         if not isinstance(crs, dict):
@@ -1095,6 +1752,37 @@ def _finalize_consult_call(
         update_status(cfg, cid, mut)
     except FileNotFoundError:
         pass
+
+
+def _abstract_request_question(req_record: dict[str, Any], retry_no: int) -> str:
+    """Build a shorter, more abstract sanitized-rewrite question for refusal retry."""
+    body = str(req_record.get("sanitized_body") or "").strip()
+    if not body:
+        body = str(req_record.get("outgoing_prompt") or req_record.get("question") or "").strip()
+    body = re.sub(r"```.*?```", " [code omitted] ", body, flags=re.DOTALL)
+    body = re.sub(r"\b[0-9A-Fa-f]{32,}\b", "[DATA]", body)
+    body = re.sub(r"\b[A-Za-z0-9+/]{48,}={0,2}\b", "[DATA]", body)
+    lines: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if low.startswith(("technical question:", "focus hint:", "recent technical notes excerpt", "---")):
+            continue
+        if len(line) > 220:
+            line = line[:220] + "..."
+        lines.append(line)
+        if sum(len(x) for x in lines) > 650:
+            break
+    excerpt = "\n".join(lines)[:750]
+    return (
+        f"High-level methodology / verification checklist request (rewrite attempt {retry_no}). "
+        "Do not include concrete payloads or step-specific details. Provide a generic diagnostic "
+        "checklist, alternative methodological approaches, validation criteria, and common pitfalls. "
+        "Focus on high-level method and how to verify progress.\n\n"
+        "Sanitized context excerpt:\n" + (excerpt or "(minimal technical context)")
+    )
 
 
 def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
@@ -1134,6 +1822,8 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         req_path = Path(req["request_file"])
         cid = args.challenge
 
+    original_req_path = req_path
+    original_req = dict(req)
     # Resolve per-request consultant identity first (multi-model fan-out),
     # falling back to the legacy [consult].provider/model/thinking config.
     model = str(req.get("model") or consult_cfg.get("model") or "").strip()
@@ -1146,8 +1836,6 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if consultant_name:
         live = consultant_by_name(cfg, str(consultant_name))
         if live:
-            # Explicit per-model CLI overrides only when request was generic;
-            # request fields stay authoritative for reproducibility.
             exe_override = str(live.get("executable") or "").strip()
     if not model:
         print(
@@ -1157,223 +1845,427 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         )
         return 2
     exe = exe_override or str(consult_cfg.get("executable") or "").strip() or pi.get("executable") or "pi"
-    cmd = [exe]
-    if provider:
-        cmd += ["--provider", provider]
-    cmd += ["--model", model, "--thinking", thinking]
-    cmd += [
-        "--print",
-        "--no-session",
-        "--no-extensions",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-context-files",
-        "--no-mcp",
-        "--no-tools",
-        "--no-approve",
-        "--offline",
-        "--",
-        outgoing,
-    ]
     timeout = int(consult_cfg.get("timeout_sec", 300))
-    t0 = time.monotonic()
+    raw_retries = consult_cfg.get("refusal_retries", 2)
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(HARNESS_DIR),
-            env=_clean_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        duration = round(time.monotonic() - t0, 2)
-        err = f"consultant call timed out after {timeout}s"
-        resp_path = _write_failed_response(
-            cfg,
-            cid=cid,
-            req_path=req_path,
-            model=model,
-            provider=provider,
-            duration=duration,
-            error_text=err,
-            returncode=None,
-            timed_out=True,
-        )
-        append_jsonl(
-            path_cfg(cfg, "consultant_dir") / "responses.jsonl",
-            {
-                "ts": now_iso(),
-                "challenge_id": cid,
-                "request_file": str(req_path),
-                "response_file": str(resp_path),
-                "returncode": None,
-                "duration_sec": duration,
-                "status": "failed",
-                "timed_out": True,
-            },
-        )
-        _finalize_consult_call(
-            cfg,
-            cid=cid,
-            req_path=req_path,
-            model=model,
-            provider=provider,
-            consultant_name=consultant_name,
-            round_no=round_no,
-            focus=focus_text,
-            status="failed",
-            response_file=resp_path,
-            returncode=None,
-            duration=duration,
-            error_text=err,
-            timed_out=True,
-        )
-        log_event(
-            cfg,
-            "consult_error",
-            challenge_id=cid,
-            request_file=str(req_path),
-            response_file=str(resp_path),
-            reason=err,
-            timed_out=True,
-        )
-        print(f"error: {err}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        duration = round(time.monotonic() - t0, 2)
-        err = f"consultant call failed to start: {exc}"
-        resp_path = _write_failed_response(
-            cfg,
-            cid=cid,
-            req_path=req_path,
-            model=model,
-            provider=provider,
-            duration=duration,
-            error_text=err,
-            returncode=None,
-        )
-        append_jsonl(
-            path_cfg(cfg, "consultant_dir") / "responses.jsonl",
-            {
-                "ts": now_iso(),
-                "challenge_id": cid,
-                "request_file": str(req_path),
-                "response_file": str(resp_path),
-                "returncode": None,
-                "duration_sec": duration,
-                "status": "failed",
-            },
-        )
-        _finalize_consult_call(
-            cfg,
-            cid=cid,
-            req_path=req_path,
-            model=model,
-            provider=provider,
-            consultant_name=consultant_name,
-            round_no=round_no,
-            focus=focus_text,
-            status="failed",
-            response_file=resp_path,
-            returncode=None,
-            duration=duration,
-            error_text=err,
-        )
-        log_event(
-            cfg,
-            "consult_error",
-            challenge_id=cid,
-            request_file=str(req_path),
-            response_file=str(resp_path),
-            reason=err,
-        )
-        print(f"error: {err}", file=sys.stderr)
-        return 1
-    duration = round(time.monotonic() - t0, 2)
+        refusal_retries = max(0, min(5, int(raw_retries)))
+    except (TypeError, ValueError):
+        refusal_retries = 2
     _, _, resp_dir = _consult_paths(cfg)
-    stamp = _utc_stamp()
-    resp_name_parts = [slug_of(cid), stamp]
-    if consultant_name:
-        resp_name_parts.append(_safe_name(str(consultant_name), "consultant"))
-    elif model:
-        resp_name_parts.append(_safe_name(model.split("/")[-1], "model"))
-    resp_stem = _unique_file_stem(resp_dir, "-".join(resp_name_parts), (".md", ".json"))
-    resp_path = resp_dir / f"{resp_stem}.md"
-    resp_path.write_text(proc.stdout or proc.stderr, encoding="utf-8")
-    meta_path = resp_path.with_suffix(".json")
-    answered_at = now_iso()
-    outcome_status = "answered" if proc.returncode == 0 else "failed"
-    if proc.returncode == 0 and detect_refusal(proc.stdout or ""):
-        outcome_status = "refused"
-    atomic_write_json(
-        meta_path,
-        {
+    base_env = _clean_env()
+
+    return _run_consult_with_refusal_retries(
+        args=args,
+        cfg=cfg,
+        consult_cfg=consult_cfg,
+        cid=cid,
+        original_req_path=original_req_path,
+        original_req=original_req,
+        initial_outgoing=outgoing,
+        model=model,
+        provider=provider,
+        thinking=thinking,
+        consultant_name=consultant_name,
+        round_no=round_no,
+        focus_text=focus_text,
+        exe=exe,
+        timeout=timeout,
+        refusal_retries=refusal_retries,
+        resp_dir=resp_dir,
+        base_env=base_env,
+    )
+
+
+def _run_consult_with_refusal_retries(
+    *,
+    args: argparse.Namespace,
+    cfg: dict[str, Any],
+    consult_cfg: dict[str, Any],
+    cid: str,
+    original_req_path: Path,
+    original_req: dict[str, Any],
+    initial_outgoing: str,
+    model: str,
+    provider: str,
+    thinking: str,
+    consultant_name: str | None,
+    round_no: int | None,
+    focus_text: str | None,
+    exe: str,
+    timeout: int,
+    refusal_retries: int,
+    resp_dir: Path,
+    base_env: dict[str, str],
+) -> int:
+    attempts_log: list[dict[str, Any]] = []
+    final_payload: dict[str, Any] = {}
+    cur_outgoing = initial_outgoing
+    cur_req_path = original_req_path
+    cur_req_data: dict[str, Any] = dict(original_req)
+    is_retry = False
+    for retry_idx in range(refusal_retries + 1):
+        if retry_idx > 0:
+            parent_req = original_req if retry_idx == 1 else (cur_req_data or original_req)
+            rewrite_question = _abstract_request_question(parent_req, retry_idx)
+            consultant_info = {
+                "name": consultant_name or str(original_req.get("consultant_name") or "") or "consultant",
+                "provider": provider,
+                "model": model,
+                "thinking": thinking,
+                "focus": focus_text or "",
+                "executable": exe,
+            }
+            try:
+                retry_record = create_request(
+                    cfg,
+                    cid,
+                    rewrite_question,
+                    notes_tail_chars=0,
+                    consultant=consultant_info,
+                    focus=focus_text or None,
+                    round_no=round_no,
+                    tag=f"refusal-retry{retry_idx}",
+                    retry_of=str(original_req_path),
+                    refusal_rewrite=retry_idx,
+                )
+            except Exception as exc:
+                err = f"refusal rewrite request failed: {exc}"
+                try:
+                    log_event(cfg, "consult_error", challenge_id=cid, reason=err, retry=retry_idx)
+                except Exception:
+                    pass
+                break
+            cur_req_data = retry_record
+            cur_outgoing = retry_record["outgoing_prompt"]
+            cur_req_path = Path(retry_record["request_file"])
+            is_retry = True
+
+        cmd = [exe]
+        if provider:
+            cmd += ["--provider", provider]
+        cmd += ["--model", model, "--thinking", thinking]
+        cmd += [
+            "--print",
+            "--no-session",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-context-files",
+            "--no-mcp",
+            "--no-tools",
+            "--no-approve",
+            "--offline",
+            "--",
+            cur_outgoing,
+        ]
+        t0 = time.monotonic()
+        timed_out_here = False
+        start_exc: str | None = None
+        proc: subprocess.CompletedProcess[str] | None = None
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(HARNESS_DIR),
+                env=base_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            timed_out_here = True
+            start_exc = f"consultant call timed out after {timeout}s"
+        except Exception as exc:
+            start_exc = f"consultant call failed to start: {exc}"
+        duration = round(time.monotonic() - t0, 2)
+
+        if timed_out_here or start_exc is not None or proc is None:
+            err = start_exc or "consultant call failed"
+            rc = None if timed_out_here else getattr(proc, "returncode", None)
+            err_resp = _write_failed_response(
+                cfg,
+                cid=cid,
+                req_path=cur_req_path,
+                model=model,
+                provider=provider,
+                duration=duration,
+                error_text=err,
+                returncode=rc,
+                timed_out=timed_out_here,
+            )
+            append_jsonl(
+                path_cfg(cfg, "consultant_dir") / "responses.jsonl",
+                {
+                    "ts": now_iso(),
+                    "challenge_id": cid,
+                    "request_file": str(cur_req_path),
+                    "response_file": str(err_resp),
+                    "returncode": rc,
+                    "duration_sec": duration,
+                    "status": "failed",
+                    "timed_out": timed_out_here,
+                    "refusal_detected": False,
+                    "partial_refusal": False,
+                    "refusal_attempt": retry_idx + 1,
+                },
+            )
+            if is_retry:
+                _finalize_consult_call(
+                    cfg,
+                    cid=cid,
+                    req_path=cur_req_path,
+                    model=model,
+                    provider=provider,
+                    consultant_name=consultant_name,
+                    round_no=round_no,
+                    focus=focus_text,
+                    status="failed",
+                    response_file=err_resp,
+                    returncode=rc,
+                    duration=duration,
+                    error_text=err,
+                    timed_out=timed_out_here,
+                    extra_updates={"refusal_detected": False, "partial_refusal": False},
+                )
+            log_event(
+                cfg,
+                "consult_error",
+                challenge_id=cid,
+                request_file=str(cur_req_path),
+                response_file=str(err_resp),
+                reason=err,
+                timed_out=timed_out_here,
+            )
+            final_payload = {
+                "status": "failed",
+                "response_file": err_resp,
+                "returncode": rc,
+                "duration": duration,
+                "error": err,
+                "timed_out": timed_out_here,
+                "stdout": "",
+                "stderr": err,
+            }
+            break
+
+        stdout_text = proc.stdout or ""
+        stderr_text = proc.stderr or ""
+        refusal_info = (
+            analyze_refusal(stdout_text)
+            if proc.returncode == 0
+            else {
+                "refusal_detected": False,
+                "partial_refusal": False,
+                "full_refusal": False,
+                "reasons": [],
+            }
+        )
+        if proc.returncode != 0:
+            outcome_status = "failed"
+            err_text = stderr_text or "consultant call failed"
+        elif refusal_info.get("refusal_detected"):
+            outcome_status = "refused"
+            err_text = (
+                "consultant refused or returned empty/partial refusal advice: "
+                + ",".join(refusal_info.get("reasons") or [])
+            )
+        else:
+            outcome_status = "answered"
+            err_text = ""
+        stamp = _utc_stamp()
+        resp_name_parts = [slug_of(cid), stamp]
+        if consultant_name:
+            resp_name_parts.append(_safe_name(str(consultant_name), "consultant"))
+        elif model:
+            resp_name_parts.append(_safe_name(model.split("/")[-1], "model"))
+        if retry_idx > 0:
+            resp_name_parts.append(f"retry{retry_idx}")
+        resp_stem = _unique_file_stem(resp_dir, "-".join(resp_name_parts), (".md", ".json"))
+        resp_path = resp_dir / f"{resp_stem}.md"
+        resp_path.write_text(stdout_text or stderr_text, encoding="utf-8")
+        meta_path = resp_path.with_suffix(".json")
+        answered_at = now_iso()
+        meta_obj = {
             "ts": answered_at,
             "answered_at": answered_at,
             "challenge_id": cid,
-            "request_file": str(req_path),
+            "request_file": str(cur_req_path),
+            "original_request_file": str(original_req_path),
             "response_file": str(resp_path),
             "model": model,
             "provider": provider,
+            "thinking": thinking,
             "status": outcome_status,
             "returncode": proc.returncode,
             "duration_sec": duration,
-            "stderr_tail": (proc.stderr or "")[-2000:],
+            "stderr_tail": stderr_text[-2000:],
             "consultant_name": consultant_name,
             "round": round_no,
             "focus": focus_text,
-        },
-    )
-    append_jsonl(
-        path_cfg(cfg, "consultant_dir") / "responses.jsonl",
-        {
-            "ts": answered_at,
-            "challenge_id": cid,
-            "request_file": str(req_path),
+            "refusal_detected": bool(refusal_info.get("refusal_detected")),
+            "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_reasons": list(refusal_info.get("reasons") or []),
+            "refusal_attempt": retry_idx + 1,
+            "refusal_rewrite": retry_idx,
+        }
+        atomic_write_json(meta_path, meta_obj)
+        append_jsonl(
+            path_cfg(cfg, "consultant_dir") / "responses.jsonl",
+            {
+                "ts": answered_at,
+                "challenge_id": cid,
+                "request_file": str(cur_req_path),
+                "response_file": str(resp_path),
+                "returncode": proc.returncode,
+                "duration_sec": duration,
+                "model": model,
+                "provider": provider,
+                "status": outcome_status,
+                "consultant_name": consultant_name,
+                "round": round_no,
+                "refusal_detected": bool(refusal_info.get("refusal_detected")),
+                "partial_refusal": bool(refusal_info.get("partial_refusal")),
+                "refusal_attempt": retry_idx + 1,
+            },
+        )
+        attempt_entry = {
+            "attempt": retry_idx + 1,
+            "request_file": str(cur_req_path),
+            "prompt_file": cur_req_data.get("prompt_file"),
             "response_file": str(resp_path),
+            "status": outcome_status,
             "returncode": proc.returncode,
             "duration_sec": duration,
             "model": model,
             "provider": provider,
+            "refusal_detected": bool(refusal_info.get("refusal_detected")),
+            "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_reasons": list(refusal_info.get("reasons") or []),
+            "error": err_text or None,
+        }
+        attempts_log.append(attempt_entry)
+        if is_retry:
+            _finalize_consult_call(
+                cfg,
+                cid=cid,
+                req_path=cur_req_path,
+                model=model,
+                provider=provider,
+                consultant_name=consultant_name,
+                round_no=round_no,
+                focus=focus_text,
+                status=outcome_status,
+                response_file=resp_path,
+                returncode=proc.returncode,
+                duration=duration,
+                error_text=err_text,
+                extra_updates={
+                    "refusal_detected": bool(refusal_info.get("refusal_detected")),
+                    "partial_refusal": bool(refusal_info.get("partial_refusal")),
+                    "refusal_reasons": list(refusal_info.get("reasons") or []),
+                    "refusal_attempt": retry_idx + 1,
+                },
+            )
+        final_payload = {
             "status": outcome_status,
-            "consultant_name": consultant_name,
-            "round": round_no,
-        },
-    )
-    err_text = ""
-    if proc.returncode != 0:
-        err_text = proc.stderr or "consultant call failed"
+            "response_file": resp_path,
+            "meta_path": meta_path,
+            "returncode": proc.returncode,
+            "duration": duration,
+            "error": err_text,
+            "timed_out": False,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "refusal_detected": bool(refusal_info.get("refusal_detected")),
+            "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_reasons": list(refusal_info.get("reasons") or []),
+            "attempt": retry_idx + 1,
+        }
+        if proc.returncode != 0:
+            break
+        if outcome_status == "answered":
+            break
+        # refused: auto-rewrite retry if budget remains, else final refused.
+        if retry_idx >= refusal_retries:
+            break
+
+    if not final_payload:
+        final_payload = {
+            "status": "refused" if attempts_log else "failed",
+            "response_file": None,
+            "returncode": None,
+            "duration": 0.0,
+            "error": "consult call did not complete",
+            "timed_out": False,
+            "stdout": "",
+            "stderr": "",
+            "refusal_detected": False,
+            "partial_refusal": False,
+            "refusal_reasons": [],
+            "attempt": max(1, len(attempts_log)),
+        }
+
+    final_status = str(final_payload.get("status") or "failed")
+    final_rc = final_payload.get("returncode")
+    final_response = final_payload.get("response_file")
+    final_duration = float(final_payload.get("duration") or 0.0)
+    first_refusal = bool(attempts_log and attempts_log[0].get("refusal_detected"))
+    extra = {
+        "refusal_detected": bool(final_payload.get("refusal_detected")),
+        "initial_refusal_detected": first_refusal,
+        "partial_refusal": bool(final_payload.get("partial_refusal")),
+        "refusal_reasons": list(final_payload.get("refusal_reasons") or []),
+        "refusal_retries": attempts_log,
+        "refusal_rewrites": max(0, len(attempts_log) - 1),
+        "final_response_file": str(final_response) if final_response else None,
+    }
+    err_text = str(final_payload.get("error") or "")
     _finalize_consult_call(
         cfg,
         cid=cid,
-        req_path=req_path,
+        req_path=original_req_path,
         model=model,
         provider=provider,
         consultant_name=consultant_name,
         round_no=round_no,
         focus=focus_text,
-        status=outcome_status,
-        response_file=resp_path,
-        returncode=proc.returncode,
-        duration=duration,
-        error_text=err_text,
+        status=final_status,
+        response_file=final_response,
+        returncode=final_rc,
+        duration=final_duration,
+        error_text=err_text if final_status != "answered" else "",
+        timed_out=bool(final_payload.get("timed_out")),
+        extra_updates=extra,
     )
     log_event(
         cfg,
         "consult_response",
         challenge_id=cid,
-        response_file=str(resp_path),
-        returncode=proc.returncode,
-        status=outcome_status,
+        response_file=str(final_response) if final_response else None,
+        returncode=final_rc,
+        status=final_status,
+        refusal_detected=bool(final_payload.get("refusal_detected")),
+        partial_refusal=bool(final_payload.get("partial_refusal")),
+        refusal_attempts=len(attempts_log),
+        refusal_rewrites=max(0, len(attempts_log) - 1),
     )
-    if proc.returncode != 0:
-        print(proc.stderr or "consultant call failed", file=sys.stderr)
-        return proc.returncode
-    print(proc.stdout)
-    print(f"\n[response saved: {resp_path}]", file=sys.stderr)
+    if final_status == "failed":
+        if final_rc is not None and final_payload.get("stderr"):
+            print(str(final_payload.get("stderr") or "consultant call failed"), file=sys.stderr)
+        elif final_payload.get("error"):
+            print(str(final_payload.get("error")), file=sys.stderr)
+        else:
+            print("consultant call failed", file=sys.stderr)
+        return int(final_rc) if isinstance(final_rc, int) and final_rc != 0 else 1
+    if final_status == "answered":
+        print(str(final_payload.get("stdout") or ""))
+    else:
+        # Keep legacy behavior: print final response text, mark refused in meta/pending.
+        print(str(final_payload.get("stdout") or ""))
+    if final_response:
+        print(f"\n[response saved: {final_response}]", file=sys.stderr)
     return 0
+
 
 def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     base = path_cfg(cfg, "consultant_dir")
@@ -1434,6 +2326,17 @@ def main(argv: list[str] | None = None) -> int:
     p_ask.add_argument("--round", type=int, default=None)
     p_ask.add_argument("--config", default=None)
 
+    p_wreq = sub.add_parser(
+        "request-worker",
+        help="active worker helper: queue a consult request for coordinator processing",
+    )
+    p_wreq.add_argument("--challenge", required=True)
+    p_wreq.add_argument("--question", default="")
+    p_wreq.add_argument("--question-file", default=None)
+    p_wreq.add_argument("--branch", default=None)
+    p_wreq.add_argument("--attempt", type=int, default=None)
+    p_wreq.add_argument("--config", default=None)
+
     p_pend = sub.add_parser("pending", help="list consult requests")
     p_pend.add_argument("--limit", type=int, default=20)
     p_pend.add_argument("--config", default=None)
@@ -1451,6 +2354,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_sanitize(args, cfg)
     if args.cmd == "request":
         return cmd_request(args, cfg)
+    if args.cmd == "request-worker":
+        return cmd_worker_request(args, cfg)
     if args.cmd == "ask":
         return cmd_ask(args, cfg)
     if args.cmd == "pending":

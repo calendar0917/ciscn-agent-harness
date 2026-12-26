@@ -52,6 +52,7 @@ from common import (
     resolve_path,
     target_present,
     verify_flag_format,
+    worker_consult_dir,
 )
 
 EVENT_CATEGORIES: dict[str, str] = {
@@ -70,6 +71,8 @@ EVENT_CATEGORIES: dict[str, str] = {
     "target_released_by_ops": "challenge",
     "target_acquire_denied": "challenge",
     "container_expired": "challenge",
+    "target_lease_renewed": "challenge",
+    "challenge_unblocked": "challenge",
     "worker_spawned": "worker",
     "worker_started": "worker",
     "worker_adopted": "worker",
@@ -86,6 +89,15 @@ EVENT_CATEGORIES: dict[str, str] = {
     "consult_response": "consult",
     "consult_extra_attempt_scheduled": "consult",
     "consult_error": "consult",
+    "consult_broker_used": "consult",
+    "consult_broker_fallback": "consult",
+    "consult_broker_audit": "consult",
+    "worker_consult_requested": "consult",
+    "worker_consult_answered": "consult",
+    "worker_consult_failed": "consult",
+    "worker_consult_rate_limited": "consult",
+    "worker_consult_steered": "consult",
+    "worker_consult_duplicate_skipped": "consult",
     "host_memory_low": "resource",
     "host_memory_recovered": "resource",
     "host_disk_low": "resource",
@@ -116,6 +128,7 @@ NOISE_EVENTS = {"worker_started", "coordinator_poll", "heartbeat", "patrol"}
 
 _ALERT_GROUPS = (
     "needs_review",
+    "blocked",
     "stuck",
     "waiting_target",
     "slow_workers",
@@ -595,6 +608,14 @@ def _build_challenge_info(
         "notes_excerpt": notes_excerpt,
         "last_error": str(last_error)[:240] if last_error else None,
         "last_failure_type": st.get("last_failure_type"),
+        "blocked_reason": st.get("blocked_reason"),
+        "blocked_at": st.get("blocked_at"),
+        "worker_consult_status": (
+            (st.get("worker_consult") or {}).get("status")
+            if isinstance(st.get("worker_consult"), dict)
+            else None
+        ),
+        "worker_consult": st.get("worker_consult") if isinstance(st.get("worker_consult"), dict) else None,
         "infra_failures": _safe_int(st.get("infra_failures"), 0),
         "auto_retry_scheduled": bool(st.get("auto_retry_scheduled")),
         "auto_retry_exhausted": bool(st.get("auto_retry_exhausted")),
@@ -758,6 +779,29 @@ def _build_alerts(
                     "reason": info.get("last_error"),
                     "suggestion": (
                         f"inspect flags/notes for {cid}; confirm with ctl flag-result --ok|--fail or requeue/abandon"
+                    ),
+                }
+            )
+
+        # Blocked by missing required runtime data/service/oracle/attachments.
+        if status == "blocked":
+            alerts["blocked"].append(
+                {
+                    "type": "blocked",
+                    "challenge_id": cid,
+                    "status": "blocked",
+                    "blocked_reason": info.get("blocked_reason") or st.get("blocked_reason"),
+                    "attempts": info["attempts"],
+                    "max_attempts": info["max_attempts"],
+                    "last_failure_type": info.get("last_failure_type"),
+                    "last_error": info.get("last_error"),
+                    "last_summary": info.get("last_summary"),
+                    "needs_human": True,
+                    "auto_retry_scheduled": False,
+                    "suggestion": (
+                        f"blocked by missing runtime data/service/oracle/attachment (no auto-retry/consult): "
+                        f"inspect notes/evidence, supply missing data or target, then ctl unblock {cid} "
+                        f"or ctl requeue {cid}; otherwise ctl abandon {cid}"
                     ),
                 }
             )
@@ -1025,6 +1069,45 @@ def _build_alerts(
             }
         )
         seen_consult.add(cid)
+
+    # Pending active-worker consult requests (coordinator auto-consumes).
+    try:
+        wc_dir = worker_consult_dir(cfg)
+        wc_files = sorted(wc_dir.glob("*.json")) if wc_dir.is_dir() else []
+    except Exception:
+        wc_files = []
+    seen_wc: set[str] = set()
+    for wc_path in wc_files:
+        try:
+            rec = json.loads(wc_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("status") or "pending") not in ("pending", "processing"):
+            continue
+        cid = rec.get("challenge_id")
+        if not cid:
+            continue
+        key = f"{cid}:{rec.get('branch_id') or ''}:{wc_path.stem}"
+        if key in seen_wc:
+            continue
+        seen_wc.add(key)
+        alerts["consult_pending"].append(
+            {
+                "type": "worker_consult_pending",
+                "challenge_id": cid,
+                "branch_id": rec.get("branch_id"),
+                "request_file": str(wc_path),
+                "status": rec.get("status") or "pending",
+                "question_excerpt": str(rec.get("question") or "")[:200],
+                "model_configured": consult_model_configured,
+                "suggestion": (
+                    "active worker consult request pending; coordinator auto-consumes through sanitized "
+                    "consult flow and steers the answer back while the worker runs"
+                ),
+            }
+        )
 
     # New challenge_created events.
     seen_created: set[str] = set()
@@ -1498,7 +1581,7 @@ def render_text(digest: dict[str, Any]) -> str:
         for item in items:
             cid = item.get("challenge_id") or item.get("type")
             extra_bits = []
-            for key in ("reasons", "last_failure_type", "attempts", "progress", "available_mb", "threshold_mb"):
+            for key in ("reasons", "last_failure_type", "blocked_reason", "attempts", "progress", "available_mb", "threshold_mb"):
                 if item.get(key) not in (None, "", []):
                     extra_bits.append(f"{key}={item.get(key)}")
             lines.append(f"  - {cid}: {item.get('type')} {' '.join(extra_bits)}".rstrip())

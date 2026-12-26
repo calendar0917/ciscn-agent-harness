@@ -676,6 +676,8 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         st["retry_source"] = None
         st["auto_retry_exhausted"] = False
         st["consult_retry"] = False
+        st["blocked_reason"] = None
+        st["blocked_at"] = None
         st["last_attempt_source"] = "manual_requeue"
         st["wrapup"] = None
         st["wrapup_reason"] = None
@@ -857,12 +859,50 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
 
 def cmd_set(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     cid = args.challenge
-    if args.wave is None and args.difficulty is None and args.priority is None:
-        return _error("set", "provide at least one of --wave/--difficulty/--priority")
+    max_wall_sec = getattr(args, "max_wall_sec", None)
+    timeout_sec = getattr(args, "timeout_sec", None)
+    max_tokens = getattr(args, "max_tokens_per_attempt", None)
+    if max_tokens is None:
+        max_tokens = getattr(args, "max_tokens", None)
+    max_attempts = getattr(args, "max_attempts", None)
+    thinking = getattr(args, "thinking", None)
+    model = getattr(args, "model", None)
+    provided = any(
+        v is not None
+        for v in (
+            args.wave,
+            args.difficulty,
+            args.priority,
+            max_wall_sec,
+            timeout_sec,
+            max_tokens,
+            max_attempts,
+            thinking,
+            model,
+        )
+    )
+    if not provided:
+        return _error(
+            "set",
+            "provide at least one of --wave/--difficulty/--priority/--max-wall-sec/"
+            "--timeout-sec/--max-tokens-per-attempt/--max-attempts/--thinking/--model",
+        )
     if args.wave is not None and args.wave not in (1, 2, 3):
         return _error("set", "--wave must be 1, 2 or 3")
     if args.difficulty is not None and args.difficulty not in DIFFICULTIES:
         return _error("set", f"--difficulty must be one of {DIFFICULTIES}")
+    if max_wall_sec is not None and float(max_wall_sec) < 0:
+        return _error("set", "--max-wall-sec must be >= 0")
+    if timeout_sec is not None and float(timeout_sec) < 0:
+        return _error("set", "--timeout-sec must be >= 0")
+    if max_tokens is not None and int(max_tokens) < 0:
+        return _error("set", "--max-tokens-per-attempt must be >= 0")
+    if max_attempts is not None and int(max_attempts) < 1:
+        return _error("set", "--max-attempts must be >= 1")
+    if thinking is not None and not str(thinking).strip():
+        return _error("set", "--thinking must be non-empty")
+    if model is not None and not str(model).strip():
+        return _error("set", "--model must be non-empty")
     outcome: dict[str, Any] = {}
 
     def mut(st: dict[str, Any]) -> None:
@@ -873,8 +913,33 @@ def cmd_set(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             st["difficulty"] = str(args.difficulty)
         if args.priority is not None:
             st["priority"] = int(args.priority)
+        if thinking is not None:
+            st["thinking"] = str(thinking).strip()
+        if model is not None:
+            st["model"] = str(model).strip()
+        meta = dict(st.get("metadata") or {}) if isinstance(st.get("metadata"), dict) else {}
+        if max_attempts is not None:
+            meta["max_attempts"] = int(max_attempts)
+            st["max_attempts"] = int(max_attempts)
+        if max_wall_sec is not None:
+            meta["max_wall_sec"] = float(max_wall_sec)
+        if timeout_sec is not None:
+            meta["timeout_sec"] = float(timeout_sec)
+        if max_tokens is not None:
+            meta["max_tokens_per_attempt"] = int(max_tokens)
+        st["metadata"] = meta
         outcome.update(
-            {"wave": st.get("wave"), "difficulty": st.get("difficulty"), "priority": st.get("priority")}
+            {
+                "wave": st.get("wave"),
+                "difficulty": st.get("difficulty"),
+                "priority": st.get("priority"),
+                "max_wall_sec": meta.get("max_wall_sec"),
+                "timeout_sec": meta.get("timeout_sec"),
+                "max_tokens_per_attempt": meta.get("max_tokens_per_attempt"),
+                "max_attempts": meta.get("max_attempts"),
+                "thinking": st.get("thinking"),
+                "model": st.get("model"),
+            }
         )
 
     try:
@@ -882,21 +947,104 @@ def cmd_set(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     except FileNotFoundError:
         return _error("set", f"unknown challenge: {cid}")
     log_event(cfg, "challenge_updated_by_ops", challenge_id=cid, **outcome)
-    append_activity(
-        cfg,
-        cid,
-        "status",
-        f"metadata updated wave={outcome.get('wave')} difficulty={outcome.get('difficulty')} priority={outcome.get('priority')}",
-    )
+    changed = ", ".join(f"{k}={v}" for k, v in outcome.items() if v is not None)
+    append_activity(cfg, cid, "status", f"metadata updated {changed}")
     return _emit(
         {
             "ok": True,
             "action": "set",
             "challenge": cid,
-            "wave": updated.get("wave"),
-            "difficulty": updated.get("difficulty"),
-            "priority": updated.get("priority"),
             "status": updated.get("status"),
+            **outcome,
+        }
+    )
+
+
+def cmd_unblock(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
+    """Operator/supervisor recovery: move a blocked challenge back to queued."""
+    cid = args.challenge
+    st_before = read_status_path(challenge_dir(cfg, cid) / "status.json")
+    if st_before is None:
+        return _error("unblock", f"unknown challenge: {cid}")
+    if str(st_before.get("status") or "") != "blocked" and not bool(getattr(args, "force", False)):
+        return _error(
+            "unblock",
+            f"challenge {cid} is not blocked (status={st_before.get('status')}); use requeue --force or unblock --force",
+        )
+    coord = Coordinator(cfg)
+    branch_ids = _active_branch_ids(st_before, include_queued=True)
+    for bid in branch_ids:
+        _stop_single_branch(cfg, coord, cid, bid, "cleared by operator unblock", terminal_status="cancelled")
+    previous: dict[str, Any] = {}
+    reason = getattr(args, "reason", None) or "operator unblock"
+
+    def mut(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
+        previous["status"] = s.get("status")
+        previous["blocked_reason"] = s.get("blocked_reason")
+        hist = [h for h in (s.get("blocked_history") or []) if isinstance(h, dict)]
+        if previous["status"] == "blocked" or previous.get("blocked_reason"):
+            hist.append(
+                {
+                    "ts": now_iso(),
+                    "blocked_reason": previous.get("blocked_reason"),
+                    "last_error": s.get("last_error"),
+                    "unblocked_by": "ops_unblock",
+                    "reason": reason,
+                }
+            )
+        s["blocked_history"] = hist[-20:]
+        s["status"] = "queued"
+        s["worker_pid"] = None
+        s["container"] = None
+        s["finished_at"] = None
+        s["auto_retry_scheduled"] = False
+        s["next_retry_at"] = None
+        s["retry_source"] = None
+        s["auto_retry_exhausted"] = False
+        s["consult_retry"] = False
+        s["blocked_reason"] = None
+        s["blocked_at"] = None
+        s["last_attempt_source"] = "manual_unblock"
+        s["last_error"] = None
+        s.pop("paused", None)
+        s.pop("paused_at", None)
+        for b in s.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("status") or "") in ("blocked", "queued", "running"):
+                b["status"] = "cancelled"
+                b["finished_at"] = now_iso()
+        s["branches"] = []
+        s["fanout_attempts_total"] = 0
+
+    try:
+        updated = update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        return _error("unblock", f"unknown challenge: {cid}")
+    clear_wrapup_request(cfg, cid)
+    try:
+        clear_steer_state(cfg, cid)
+    except Exception:
+        pass
+    append_activity(cfg, cid, "status", f"unblocked by operator reason={reason}")
+    log_event(
+        cfg,
+        "challenge_unblocked",
+        challenge_id=cid,
+        previous_status=previous.get("status"),
+        blocked_reason=previous.get("blocked_reason"),
+        reason=reason,
+    )
+    return _emit(
+        {
+            "ok": True,
+            "action": "unblock",
+            "challenge": cid,
+            "previous_status": previous.get("status"),
+            "previous_blocked_reason": previous.get("blocked_reason"),
+            "status": updated.get("status"),
+            "blocked_reason": updated.get("blocked_reason"),
+            "attempts": updated.get("attempts"),
+            "note": "blocked challenge requeued; operator may also add note/steer or adjust with ctl set",
         }
     )
 
@@ -978,6 +1126,28 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                         "needs_human": True,
                     }
                 )
+        if status == "blocked":
+            items.append(
+                {
+                    "type": "blocked",
+                    "challenge_id": cid,
+                    "title": st.get("title"),
+                    "blocked_reason": st.get("blocked_reason"),
+                    "last_error": st.get("last_error"),
+                    "last_summary": st.get("last_summary"),
+                    "last_next_steps": st.get("last_next_steps"),
+                    "attempts": st.get("attempts"),
+                    "finished_at": st.get("finished_at"),
+                    "interaction": get_interaction(st),
+                    "last_failure_type": st.get("last_failure_type"),
+                    "needs_human": True,
+                    "auto_retry_scheduled": False,
+                    "suggestion": (
+                        f"blocked by missing required runtime data/service/oracle; inspect evidence then "
+                        f"fix attachments/target and ctl unblock {cid} or ctl requeue {cid} (or abandon)"
+                    ),
+                }
+            )
         if status == "stuck":
             auto_scheduled = bool(st.get("auto_retry_scheduled"))
             items.append(
@@ -1066,11 +1236,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default=None)
     p.add_argument("--config", default=None)
 
-    p = sub.add_parser("set", help="update wave/difficulty/priority")
+    p = sub.add_parser("set", help="update challenge metadata/scheduling parameters")
     p.add_argument("--challenge", required=True)
     p.add_argument("--wave", type=int, default=None)
     p.add_argument("--difficulty", default=None)
     p.add_argument("--priority", type=int, default=None)
+    p.add_argument("--max-wall-sec", type=float, default=None)
+    p.add_argument("--timeout-sec", type=float, default=None)
+    p.add_argument("--max-tokens-per-attempt", "--max-tokens", dest="max_tokens_per_attempt", type=int, default=None)
+    p.add_argument("--max-attempts", type=int, default=None)
+    p.add_argument("--thinking", default=None)
+    p.add_argument("--model", default=None)
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser("unblock", help="recover a blocked challenge to queued")
+    p.add_argument("--challenge", required=True)
+    p.add_argument("--reason", default=None)
+    p.add_argument("--force", action="store_true", default=False)
     p.add_argument("--config", default=None)
 
     p = sub.add_parser("pending", help="list items needing operator attention (JSON list)")
@@ -1098,6 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
         "note": cmd_note,
         "abandon": cmd_abandon,
         "set": cmd_set,
+        "unblock": cmd_unblock,
         "pending": cmd_pending,
     }
     handler = handlers.get(args.cmd)

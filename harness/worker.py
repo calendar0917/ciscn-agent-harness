@@ -63,6 +63,7 @@ from common import (
     reset_active_branch,
     log_event,
     match_subquestion_id,
+    normalize_blocked_reason,
     normalize_evidence,
     normalize_flag_confidence,
     normalize_flags,
@@ -208,8 +209,16 @@ def _render_helper_commands(
             f"- Release target slot:\n"
             f"  `{py} {coordinator}{cfg_arg} ctr-release --challenge {cid}`\n",
         ]
+    branch = st.get("branch_id")
+    branch_arg = f" --branch {shlex.quote(str(branch))}" if branch else ""
     lines.append(
-        f"- Sanitized consultant request:\n"
+        f"- Active consult request while running (auto-answered and steered back if still running):\n"
+        f"  `{py} {consult}{cfg_arg} request-worker --challenge {cid}{branch_arg} --question \"<neutral technical question>\"`\n"
+        f"  You may also write `consult_request.json` in the workspace root with "
+        f'`{{"question":"<neutral technical question>"}}`; the coordinator consumes it through the sanitizer.\n'
+    )
+    lines.append(
+        f"- Legacy sanitized consultant request (saved pending):\n"
         f"  `{py} {consult}{cfg_arg} request --challenge {cid} --question \"<neutral technical question>\"`\n"
     )
     return "".join(lines)
@@ -291,10 +300,10 @@ def build_minimal_prompt(
         "1. Inspect files under dist/ (and work/) to solve the task and find the candidate flag string(s).\n"
         "2. Append a short progress/finding bullet to notes.md.\n"
         "3. Do NOT edit status.json directly (the harness maintains it). Instead report the outcome in "
-        "your final fenced JSON block below: status solved/stuck, candidate flags with flag_confidence "
+        "your final fenced JSON block below: status solved/stuck/blocked, candidate flags with flag_confidence "
         "(high/medium/low) and evidence (source file/command/derivation). Only add a flag{} wrapper if "
         "the statement/protocol explicitly requires that format; otherwise report plaintext/passwords as "
-        "low confidence for manual review. If truly stuck, report status stuck with summary/next_steps.\n"
+        "low confidence for manual review. If required runtime data/service/oracle/attachments are genuinely missing, report status blocked with blocked_reason; if truly stuck, report status stuck with summary/next_steps.\n"
         "4. End your final reply with exactly one fenced JSON block:\n"
         '```json\n{"status":"solved","flag":"<candidate>","flag_confidence":"high|medium|low",'
         '"evidence":"source file/command/derivation","summary":"one line","next_steps":""}\n```\n'
@@ -484,15 +493,26 @@ def _render_subquestion_progress(st: dict[str, Any]) -> str:
 
 
 def _render_consult_block(st: dict[str, Any]) -> str:
+    parts: list[str] = []
     advice = str(st.get("consult_advice") or "").strip()
-    if not advice:
+    if advice:
+        parts.append(
+            "## Consultant advice (sanitized, cumulative across consult rounds)\n\n"
+            + advice[:16000]
+            + "\n\nUse the latest advice as a new hypothesis/direction for this attempt; "
+            "do not ignore still-valid guidance from earlier rounds."
+        )
+    worker_advice = str(st.get("worker_consult_advice") or "").strip()
+    if worker_advice:
+        parts.append(
+            "## Active worker consult advice (sanitized)\n\n"
+            + worker_advice[:8000]
+            + "\n\nThis answers a consult request raised during a worker attempt; "
+            "use it as supplemental guidance."
+        )
+    if not parts:
         return ""
-    return (
-        "## Consultant advice (sanitized, cumulative across consult rounds)\n\n"
-        + advice[:16000]
-        + "\n\nUse the latest advice as a new hypothesis/direction for this attempt; "
-        "do not ignore still-valid guidance from earlier rounds.\n\n"
-    )
+    return "\n\n".join(parts) + "\n\n"
 
 
 def _render_branch_section(st: dict[str, Any]) -> str:
@@ -584,6 +604,9 @@ def build_full_prompt(
     playbook = playbook_path.read_text(encoding="utf-8") if playbook_path.is_file() else ""
     if interaction != "remote":
         playbook = LIVE_BLOCK_RE.sub("", playbook)
+        # Keep static/local prompts free of live-target wording/helpers.
+        base = base.replace("needs_live_target", "needs_live_service")
+        playbook = playbook.replace("needs_live_target", "needs_live_service")
 
     notes_path = cdir / "notes.md"
     notes_section = "(empty)"
@@ -3684,6 +3707,24 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
             str(structured.get("status") or "").lower() if isinstance(structured, dict) else ""
         )
         has_candidate = bool(candidate_flags)
+        blocked_reason = None
+        if isinstance(structured, dict):
+            raw_blocked = (
+                structured.get("blocked_reason")
+                or structured.get("block_reason")
+                or (structured.get("reason") if status_struct == "blocked" else None)
+            )
+            blocked_reason = normalize_blocked_reason(raw_blocked)
+        if status_struct == "blocked" and not blocked_reason:
+            blocked_reason = "unspecified"
+        if blocked_reason and status_struct in ("", "blocked", "stuck"):
+            status_struct = "blocked"
+        if status_struct == "blocked" and blocked_reason:
+            s["blocked_reason"] = blocked_reason
+            s["blocked_at"] = now_iso()
+        elif str(s.get("status") or "") != "blocked":
+            if s.get("blocked_reason") and status_struct not in ("blocked",):
+                s["blocked_reason"] = None
 
         if (
             waiting_target_interrupted
@@ -3708,7 +3749,12 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
             if structured.get("next_steps"):
                 s["last_next_steps"] = str(structured.get("next_steps"))[:500]
 
-        if rpc_failure:
+        if status_struct == "blocked" and not has_candidate:
+            s["status"] = "blocked"
+            s["blocked_reason"] = blocked_reason or "unspecified"
+            summary = str((structured or {}).get("summary") or "worker reported blocked")
+            s["last_error"] = f"blocked ({s['blocked_reason']}): {summary}"[:300]
+        elif rpc_failure:
             s["status"] = "stuck"
             s["last_error"] = str(rpc_failure)[:300]
         elif stall_reason:
@@ -3773,7 +3819,7 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
                     "flag candidate needs manual review (low confidence); "
                     "confirm with ops.py flag-result --ok/--fail"
                 )
-        if s.get("status") in ("solved", "partial", "stuck", "waiting_target", "needs_review"):
+        if s.get("status") in ("solved", "partial", "stuck", "blocked", "waiting_target", "needs_review"):
             s["finished_at"] = now_iso()
         s.pop("sandbox_agent_dir", None)
         failure_type = classify_failure(
@@ -3815,6 +3861,7 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
                 "status": s.get("status"),
                 "failure_type": failure_type,
                 "last_error": s.get("last_error"),
+                "blocked_reason": s.get("blocked_reason") if s.get("status") == "blocked" else None,
                 "summary": s.get("last_summary"),
                 "next_steps": s.get("last_next_steps"),
                 "flag_candidate": flag_candidate,
@@ -3878,6 +3925,7 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
         budget_exceeded=budget_reason,
         waiting_target=waiting_target_interrupted,
         status=updated.get("status"),
+        blocked_reason=updated.get("blocked_reason"),
         sandbox=sandbox_used,
         sandbox_fallback=sandbox_fallback,
         rpc=bool(rpc_enabled),

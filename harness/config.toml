@@ -207,7 +207,8 @@ force_minimal_prompt = false
 max_tokens_per_attempt = 1000000
 # Soft per-attempt wall budget (base; multiplied per attempt). Hard pwn tasks
 # are recommended at max_wall_sec=2400 with timeout_sec=0 (auto) or explicit
-# timeout 3000-3600 so the soft budget stops first.
+# timeout 3000-3600 so the soft budget stops first. RUN6 hard tasks ran 1200s;
+# if a single attempt needs more, raise this or use `ctl set --max-wall-sec N`.
 max_wall_sec = 1800
 # Per-attempt budget multiplier: effective budget = base * multiplier^(attempt-1)
 # (e.g. 1.25 relaxes token/wall budget on later attempts; 1.0 disables).
@@ -236,8 +237,17 @@ wave_start_minutes = [0, 45, 180]
 # should use max_workers=4 with [sandbox].memory="2g".
 max_workers = 6
 max_containers = 2
+# Legacy container/target lease aliases (kept for compatibility).
 container_ttl_sec = 900
 max_container_ttl_sec = 1800
+# Target lease TTL alignment + auto-renew (RUN6 fix). When a lease belongs to
+# a challenge with an active worker/branch, coordinator renews it before expiry;
+# default acquire TTL also covers effective max_wall + hard grace (+ wrapup grace)
+# so a normal attempt no longer hits container_expired mid-run. Expired leases
+# for inactive challenges are still reclaimed.
+target_lease_autorenew = true
+target_lease_ttl_sec = 1200
+max_target_lease_ttl_sec = 3600
 poll_interval_sec = 2.0
 # Host memory protection: before spawning new workers, read MemAvailable from
 # /proc/meminfo and pause spawns when below min_free_mem_mb (0 disables).
@@ -273,6 +283,8 @@ requeue_stuck_on_wave3 = true
 # worker-reported stuck, timeout, stall, budget, rejected flag format, abnormal
 # exit). Stop only on solved, max_attempts, abandoned, or global budget.
 auto_retry = true
+# Blocked status (missing runtime data/service/oracle/attachments) is NOT
+# auto-retried or auto-consulted; operator recovers with `ctl unblock`/`ctl requeue`.
 # Normal attempt cap. sandbox_infra failures are tracked separately and do NOT
 # consume this quota (see max_infra_retries).
 max_attempts = 4
@@ -337,6 +349,37 @@ first_consult_after_failed_attempts = 1
 failed_attempts_between_consults = 1
 max_consult_rounds = 3
 extra_attempts_per_consult = 1
+# --- Refusal detection + automatic rewrite retry (RUN6 fix) ----------------
+# Detect full/partial refusals, empty/very-short answers, and disclaimer
+# openings; response meta records refusal_detected/partial_refusal. On refusal,
+# consult.py automatically rewrites a more abstract high-level methodology/
+# checklist request (still sanitized) and retries up to refusal_retries times;
+# still-refused marks the model failed/refused without blocking other fan-out
+# models. Retry requests/responses are recorded in request.refusal_retries.
+refusal_retries = 2
+# --- Optional local broker rewrite (semantic sanitization) ------------------
+# Recommended true when using guardrail-strict strong models. Broker must use
+# the local worker model ([pi] provider/model/thinking by default) and must NOT
+# be one of the guarded strong consultant models. Flow: raw question+notes are
+# deterministically sanitized first -> broker rewrites into a neutral abstract
+# technical brief -> forced sanitizer + leak scan -> strong model. Any broker
+# failure/timeout/leak falls back to the deterministic sanitized text. Audit
+# trace is stored under state/consult/broker/ and in request.broker.
+broker_enabled = false
+# Empty broker_provider/broker_model/broker_thinking inherit [pi] values.
+broker_provider = ""
+broker_model = ""
+broker_thinking = ""
+broker_executable = ""
+broker_timeout_sec = 120
+# --- Active worker consult requests (RUN6 fix) ------------------------------
+# Workers may call `consult.py request-worker` or write consult_request.json;
+# coordinator consumes pending state/control/worker_consult/<slug>.json through
+# the sanitized request/model list flow, writes advice to notes/knowledge/status,
+# and queues an RPC steer to the still-running worker. Duplicate pending requests
+# are deduplicated; per-attempt requests are capped.
+worker_requests_enabled = true
+worker_max_requests_per_attempt = 3
 # Legacy compatibility: only used when NONE of the new keys above are present
 # in a config. Then the old behavior applies: one escalation only after normal
 # attempts are exhausted (auto_on_exhausted), granting consult_extra_attempts

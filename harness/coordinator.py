@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import re
 import shutil
@@ -49,6 +50,7 @@ from common import (
     effective_budget,
     effective_max_attempts,
     ensure_runtime_dirs,
+    file_lock,
     extract_rejected_flags,
     get_interaction,
     get_subquestions,
@@ -61,6 +63,7 @@ from common import (
     load_config,
     log_event,
     match_subquestion_id,
+    normalize_blocked_reason,
     normalize_evidence,
     normalize_flag_confidence,
     normalize_flags,
@@ -81,6 +84,9 @@ from common import (
     slug_of,
     sync_legacy_from_flags,
     target_present,
+    worker_consult_dir,
+    worker_consult_path,
+    steer_queue_path,
     update_status,
     upsert_attempt_history,
     usage_total,
@@ -1069,9 +1075,9 @@ class Coordinator:
                 continue
             if not e.get("finished_at") and not ft:
                 continue
-            if status in ("solved", "abandoned", "needs_review", "waiting_target"):
+            if status in ("solved", "abandoned", "needs_review", "waiting_target", "blocked"):
                 continue
-            if ft in ("solved", "abandoned", "needs_review", "waiting_target"):
+            if ft in ("solved", "abandoned", "needs_review", "waiting_target", "blocked"):
                 continue
             if status in ("stuck", "partial") or ft:
                 failed.append(att)
@@ -1306,6 +1312,10 @@ class Coordinator:
                 "returncode": rc,
                 "timed_out": bool(req_after.get("timed_out") or meta.get("timed_out")),
                 "sanitizer_report": req_after.get("sanitizer_report") or result.get("sanitizer_report"),
+                "refusal_detected": bool(meta.get("refusal_detected")),
+                "partial_refusal": bool(meta.get("partial_refusal")),
+                "refusal_retries": req_after.get("refusal_retries") or [],
+                "refusal_rewrites": req_after.get("refusal_rewrites") or 0,
             }
         )
         return result
@@ -2661,13 +2671,94 @@ class Coordinator:
     def _max_containers(self) -> int:
         return int((self.cfg.get("scheduling") or {}).get("max_containers", 2))
 
+    def _target_lease_autorenew(self) -> bool:
+        sched = self.cfg.get("scheduling") or {}
+        raw = sched.get("target_lease_autorenew", True)
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+        return bool(raw)
+
     def _default_ttl(self) -> int:
         sched = self.cfg.get("scheduling") or {}
-        return int(sched.get("container_ttl_sec", 900))
+        raw = sched.get("target_lease_ttl_sec")
+        if raw is None:
+            raw = sched.get("container_ttl_sec", 900)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 900
 
     def _max_ttl(self) -> int:
         sched = self.cfg.get("scheduling") or {}
-        return int(sched.get("max_container_ttl_sec", 1800))
+        raw = sched.get("max_target_lease_ttl_sec")
+        if raw is None:
+            raw = sched.get("max_container_ttl_sec", 1800)
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 1800
+
+    def _lease_required_ttl(self, st: dict[str, Any] | None) -> float:
+        """Minimum lease TTL covering effective max_wall + hard-timeout grace."""
+        try:
+            attempt = max(1, int((st or {}).get("attempts") or 1))
+        except (TypeError, ValueError):
+            attempt = 1
+        limits = resolve_attempt_limits(self.cfg, st or {}, attempt)
+        required = float(limits.get("max_wall_sec") or 0.0) + float(
+            limits.get("hard_timeout_grace_sec") or 0.0
+        )
+        try:
+            timeout_val = float(limits.get("timeout_sec") or 0.0)
+        except (TypeError, ValueError):
+            timeout_val = 0.0
+        if timeout_val > required:
+            required = timeout_val
+        try:
+            wrap_grace = float((self.cfg.get("worker") or {}).get("wrapup_grace_sec", 90) or 0)
+        except (TypeError, ValueError):
+            wrap_grace = 90.0
+        if bool((self.cfg.get("worker") or {}).get("wrapup_enabled", True)):
+            required += max(0.0, wrap_grace)
+        return required
+
+    def _lease_ttl_for_status(
+        self, st: dict[str, Any] | None, *, dynamic: bool = True
+    ) -> int:
+        base = self._default_ttl()
+        max_ttl = self._max_ttl()
+        if not dynamic:
+            return max(30, min(int(base), int(max_ttl)))
+        required = self._lease_required_ttl(st)
+        ttl = max(float(base), required)
+        # Never let the configured max cap force a lease shorter than the
+        # active attempt wall budget + grace (prevents mid-attempt expiry).
+        cap = max(float(max_ttl), required) if required > 0 else float(max_ttl)
+        ttl = min(ttl, cap)
+        return max(30, int(math.ceil(ttl)))
+
+    def _active_lease_cids(self) -> set[str]:
+        active: set[str] = set()
+        for key, child in self.children.items():
+            cid = str(child.get("cid") or key.split("::", 1)[0])
+            if cid:
+                active.add(cid)
+        try:
+            statuses = self.all_statuses()
+        except Exception:
+            statuses = []
+        for st in statuses:
+            cid = str(st.get("id") or "")
+            if not cid:
+                continue
+            if str(st.get("status") or "") == "running":
+                active.add(cid)
+                continue
+            for b in st.get("branches") or []:
+                if isinstance(b, dict) and str(b.get("status") or "") == "running":
+                    active.add(cid)
+                    break
+        return active
 
     def _expire_leases_in_tx(self, conn: sqlite3.Connection, now: float) -> list[str]:
         rows = conn.execute(
@@ -2678,6 +2769,94 @@ class Coordinator:
             conn.execute("DELETE FROM containers WHERE expires_at <= ?", (now,))
         return expired
 
+    def _update_container_lease_status(
+        self, cid: str, expires_at: float, ttl_sec: int, *, acquired_at_iso: str | None = None
+    ) -> None:
+        def mut(st: dict[str, Any]) -> None:
+            cur = st.get("container") if isinstance(st.get("container"), dict) else {}
+            lease = dict(cur)
+            if acquired_at_iso and not lease.get("acquired_at_iso"):
+                lease["acquired_at_iso"] = acquired_at_iso
+            lease.update(
+                {
+                    "challenge_id": cid,
+                    "expires_at": expires_at,
+                    "expires_at_iso": _iso_from_ts(expires_at),
+                    "ttl_sec": int(ttl_sec),
+                    "renewed_at": now_iso(),
+                    "renewed_at_epoch": now_ts(),
+                }
+            )
+            st["container"] = lease
+        try:
+            update_status(self.cfg, cid, mut)
+        except FileNotFoundError:
+            pass
+
+    def renew_containers(self, *, force: bool = False) -> list[dict[str, Any]]:
+        """Renew leases whose challenge still has an active worker/branch."""
+        if not self._target_lease_autorenew():
+            return []
+        now = now_ts()
+        active = self._active_lease_cids()
+        if not active:
+            return []
+        statuses = {st.get("id"): st for st in self.all_statuses() if st.get("id")}
+        renewed: list[dict[str, Any]] = []
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT challenge_id, acquired_at_iso, expires_at, ttl_sec, hypothesis FROM containers"
+            ).fetchall()
+            for row in rows:
+                cid = str(row[0])
+                if cid not in active:
+                    continue
+                old_exp = float(row[2])
+                desired_ttl = self._lease_ttl_for_status(statuses.get(cid), dynamic=True)
+                remaining = old_exp - now
+                margin = max(30.0, min(float(desired_ttl) * 0.25, 300.0))
+                if not force and remaining > margin:
+                    continue
+                new_exp = max(old_exp, now + desired_ttl)
+                if new_exp <= old_exp + 0.5:
+                    continue
+                conn.execute(
+                    "UPDATE containers SET expires_at = ?, ttl_sec = ? WHERE challenge_id = ?",
+                    (new_exp, desired_ttl, cid),
+                )
+                renewed.append(
+                    {
+                        "challenge_id": cid,
+                        "old_expires_at": old_exp,
+                        "expires_at": new_exp,
+                        "expires_at_iso": _iso_from_ts(new_exp),
+                        "ttl_sec": desired_ttl,
+                        "hypothesis": row[4],
+                    }
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        for item in renewed:
+            self._update_container_lease_status(
+                item["challenge_id"], item["expires_at"], item["ttl_sec"]
+            )
+            log_event(
+                self.cfg,
+                "target_lease_renewed",
+                challenge_id=item["challenge_id"],
+                old_expires_at=item["old_expires_at"],
+                expires_at=item["expires_at"],
+                ttl_sec=item["ttl_sec"],
+                reason="active_worker_or_branch",
+            )
+        return renewed
+
     def _clear_status_container(self, cids: list[str], reason: str) -> None:
         for cid in cids:
             try:
@@ -2687,6 +2866,13 @@ class Coordinator:
             log_event(self.cfg, "container_expired", challenge_id=cid, reason=reason)
 
     def reap_containers(self) -> list[str]:
+        # Active workers/branches renew their leases first; only inactive
+        # expired leases are reclaimed.
+        if self._target_lease_autorenew():
+            try:
+                self.renew_containers(force=False)
+            except Exception:
+                pass
         now = now_ts()
         conn = self._conn()
         try:
@@ -2760,8 +2946,15 @@ class Coordinator:
                 None,
             )
 
-        ttl = int(ttl or self._default_ttl())
-        ttl = max(30, min(ttl, self._max_ttl()))
+        dynamic_ttl = ttl is None
+        if dynamic_ttl:
+            ttl = self._lease_ttl_for_status(st, dynamic=True)
+        else:
+            ttl = int(ttl)
+        max_ttl = self._max_ttl()
+        if dynamic_ttl and int(ttl) > max_ttl:
+            max_ttl = int(ttl)
+        ttl = max(30, min(int(ttl), max_ttl))
         max_slots = self._max_containers()
         now = now_ts()
         expires = now + ttl
@@ -3614,6 +3807,23 @@ class Coordinator:
                 "progress": progress["progress"],
             }
 
+            structured_block = result_data.get("structured_result") if isinstance(result_data.get("structured_result"), dict) else {}
+            blocked_reason = normalize_blocked_reason(
+                st.get("blocked_reason")
+                or structured_block.get("blocked_reason")
+                or structured_block.get("block_reason")
+                or (
+                    structured_block.get("reason")
+                    if str(structured_block.get("status") or "").lower() == "blocked"
+                    else None
+                )
+            )
+            is_blocked_result = (
+                prev_status == "blocked"
+                or str(st.get("status") or "") == "blocked"
+                or blocked_reason is not None
+                or str(structured_block.get("status") or "").lower() == "blocked"
+            )
             if prev_status == "abandoned" or str(st.get("status")) == "abandoned":
                 st["status"] = "abandoned"
                 st["worker_pid"] = None
@@ -3692,6 +3902,23 @@ class Coordinator:
                     else:
                         st["last_error"] = reason_msg
 
+            if is_blocked_result and not progress["complete"] and not progress["partial"]:
+                st["status"] = "blocked"
+                st["blocked_reason"] = blocked_reason or st.get("blocked_reason") or "unspecified"
+                st["blocked_at"] = st.get("blocked_at") or now_iso()
+                summary = str(st.get("last_summary") or structured_block.get("summary") or "")
+                if not st.get("last_error") or st.get("last_error") in ("worker reported stuck",):
+                    st["last_error"] = (
+                        f"blocked ({st['blocked_reason']}): {summary}" if summary else f"blocked ({st['blocked_reason']})"
+                    )[:300]
+                st["auto_retry_scheduled"] = False
+                st["next_retry_at"] = None
+                st["retry_source"] = None
+                st["retry_uses_extra_attempt"] = False
+                st["auto_retry_exhausted"] = False
+                st["last_retry_blocked_reason"] = "blocked"
+            elif st.get("status") != "blocked":
+                st["blocked_reason"] = None
             now = now_iso()
             st["finished_at"] = now
             st["worker_pid"] = None
@@ -3768,6 +3995,7 @@ class Coordinator:
                 "status": st.get("status"),
                 "failure_type": failure_type,
                 "last_error": st.get("last_error"),
+                "blocked_reason": st.get("blocked_reason") if st.get("status") == "blocked" else None,
                 "summary": st.get("last_summary"),
                 "next_steps": st.get("last_next_steps"),
                 "flag_candidate": flag_candidate,
@@ -3843,6 +4071,7 @@ class Coordinator:
             "challenge_finalized",
             challenge_id=cid,
             status=updated.get("status"),
+            blocked_reason=updated.get("blocked_reason"),
             progress=outcome.get("progress"),
             exit_code=exit_code,
             elapsed_sec=updated.get("elapsed_sec"),
@@ -3866,9 +4095,528 @@ class Coordinator:
         if updated.get("status") in ("stuck", "partial"):
             self._maybe_auto_consult(cid, updated)
 
+    # ---------- active worker consult requests ----------
+    def _worker_consult_enabled(self) -> bool:
+        c = self._consult_cfg()
+        raw = c.get("worker_requests_enabled", True)
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+        return bool(raw)
+
+    def _worker_consult_max_per_attempt(self) -> int:
+        c = self._consult_cfg()
+        raw = c.get("worker_max_requests_per_attempt", c.get("worker_max_requests", 3))
+        try:
+            return max(1, int(raw or 3))
+        except (TypeError, ValueError):
+            return 3
+
+    def _worker_consult_current_attempt(self, cid: str, branch_id: str | None) -> int:
+        st = read_status_path(challenge_dir(self.cfg, cid, branch_id or None) / "status.json")
+        if not st:
+            st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+        try:
+            return max(1, int((st or {}).get("attempts") or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def _worker_consult_count_for_attempt(
+        self, st: dict[str, Any], branch_id: str | None, attempt: int
+    ) -> int:
+        count = 0
+        for h in st.get("worker_consult_history") or []:
+            if not isinstance(h, dict):
+                continue
+            if str(h.get("branch_id") or "") != str(branch_id or ""):
+                continue
+            try:
+                att = int(h.get("attempt") or 0)
+            except (TypeError, ValueError):
+                att = 0
+            if att == attempt and str(h.get("status") or "") not in ("rate_limited",):
+                count += 1
+        return count
+
+    def _save_worker_consult_file(self, path: Path, patch: dict[str, Any]) -> dict[str, Any]:
+        rec: dict[str, Any] = {}
+        try:
+            if path.is_file():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    rec = loaded
+        except Exception:
+            rec = {}
+        rec.update(patch)
+        atomic_write_json(path, rec)
+        return rec
+
+    def _collect_worker_consult_candidates(self) -> list[dict[str, Any]]:
+        candidates: list[dict[str, Any]] = []
+        wdir = worker_consult_dir(self.cfg)
+        if wdir.is_dir():
+            for path in sorted(wdir.glob("*.json")):
+                try:
+                    rec = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if str(rec.get("status") or "pending") != "pending":
+                    continue
+                cid = str(rec.get("challenge_id") or "")
+                if not cid:
+                    continue
+                rec = dict(rec)
+                rec["_source_file"] = str(path)
+                rec["_raw"] = False
+                rec["cid"] = cid
+                rec["branch_id"] = rec.get("branch_id") or None
+                candidates.append(rec)
+        # Backward/direct fallback: consult_request.json in root/branch workspace.
+        for st in self.all_statuses():
+            cid = str(st.get("id") or "")
+            if not cid:
+                continue
+            dirs: list[tuple[str | None, Path]] = [(None, challenge_dir(self.cfg, cid))]
+            for b in st.get("branches") or []:
+                if isinstance(b, dict) and b.get("branch_id"):
+                    bid = str(b.get("branch_id"))
+                    dirs.append((bid, challenge_dir(self.cfg, cid, bid)))
+            for bid, cdir in dirs:
+                rpath = cdir / "consult_request.json"
+                if not rpath.is_file():
+                    continue
+                try:
+                    rec = json.loads(rpath.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                status_raw = str(rec.get("status") or "pending")
+                if status_raw != "pending":
+                    continue
+                q = str(rec.get("question") or rec.get("request") or rec.get("prompt") or "").strip()
+                if not q:
+                    continue
+                rec = dict(rec)
+                rec.setdefault("challenge_id", cid)
+                rec.setdefault("branch_id", bid)
+                rec.setdefault("ts", now_iso())
+                rec.setdefault("request_id", f"wreq-raw-{slug_of(cid)}")
+                rec["_source_file"] = str(rpath)
+                rec["_raw"] = True
+                rec["cid"] = cid
+                rec["branch_id"] = rec.get("branch_id") or None
+                candidates.append(rec)
+        # Avoid duplicate pending requests for the same challenge/branch.
+        seen: set[tuple[str, str]] = set()
+        out: list[dict[str, Any]] = []
+        for cand in candidates:
+            key = (str(cand["cid"]), str(cand.get("branch_id") or ""))
+            if key in seen:
+                try:
+                    self._save_worker_consult_file(
+                        Path(str(cand["_source_file"])),
+                        {
+                            "status": "duplicate",
+                            "updated_at": now_iso(),
+                            "duplicate_of_key": key[0],
+                        },
+                    )
+                    log_event(
+                        self.cfg,
+                        "worker_consult_duplicate_skipped",
+                        challenge_id=cand["cid"],
+                        request_file=str(cand.get("_source_file")),
+                    )
+                except Exception:
+                    pass
+                continue
+            seen.add(key)
+            out.append(cand)
+        return out
+
+    def process_worker_consult_requests(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Consume active worker consult requests with sanitized multi-model ask.
+
+        Resolved advice is written to notes/knowledge/status and queued as an
+        RPC steer for the still-running worker (if any). Each attempt is capped
+        by [consult].worker_max_requests_per_attempt and duplicate pending
+        requests are deduplicated.
+        """
+        if not self._worker_consult_enabled():
+            return []
+        if not self.consult_model_configured():
+            return []
+        candidates = self._collect_worker_consult_candidates()
+        if limit is not None:
+            candidates = candidates[: max(0, int(limit))]
+        processed: list[dict[str, Any]] = []
+        consult_cfg = self._consult_cfg()
+        cfg_path = self.config_path or self.cfg.get("_config_path")
+        base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
+        if cfg_path:
+            base_cmd += ["--config", str(cfg_path)]
+        try:
+            base_timeout = int(consult_cfg.get("timeout_sec", 300) or 300)
+        except (TypeError, ValueError):
+            base_timeout = 300
+        ask_timeout = float(base_timeout + 30)
+        for cand in candidates:
+            cid = str(cand.get("cid") or "")
+            branch_id = cand.get("branch_id") or None
+            src_file = Path(str(cand.get("_source_file")))
+            st_root = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+            if st_root is None:
+                self._save_worker_consult_file(
+                    src_file,
+                    {
+                        "status": "failed",
+                        "error": f"unknown challenge: {cid}",
+                        "updated_at": now_iso(),
+                    },
+                )
+                continue
+            attempt = self._worker_consult_current_attempt(cid, branch_id)
+            max_req = self._worker_consult_max_per_attempt()
+            used_count = self._worker_consult_count_for_attempt(st_root, branch_id, attempt)
+            if used_count >= max_req:
+                patch = {
+                    "status": "rate_limited",
+                    "error": f"worker consult limit {max_req} reached for attempt {attempt}",
+                    "attempt": attempt,
+                    "updated_at": now_iso(),
+                }
+                self._save_worker_consult_file(src_file, patch)
+                log_event(
+                    self.cfg,
+                    "worker_consult_rate_limited",
+                    challenge_id=cid,
+                    branch_id=branch_id,
+                    attempt=attempt,
+                    limit=max_req,
+                    request_file=str(src_file),
+                )
+                processed.append({"challenge_id": cid, "status": "rate_limited", "attempt": attempt})
+                continue
+            question = str(cand.get("question") or "").strip()
+            if not question:
+                self._save_worker_consult_file(
+                    src_file,
+                    {"status": "failed", "error": "empty worker consult question", "updated_at": now_iso()},
+                )
+                continue
+            started_at = now_iso()
+            patch_pending = {
+                "ts": cand.get("ts") or started_at,
+                "status": "processing",
+                "processing_started_at": started_at,
+                "attempt": attempt,
+            }
+            self._save_worker_consult_file(src_file, patch_pending)
+            models = self.consult_models()
+            results: list[dict[str, Any]] = []
+            if models:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(1, min(len(models), 8))
+                ) as ex:
+                    future_map = {
+                        ex.submit(
+                            self._ask_one_consultant,
+                            cid,
+                            m,
+                            question,
+                            0,
+                            base_cmd,
+                            ask_timeout,
+                        ): idx
+                        for idx, m in enumerate(models)
+                    }
+                    by_idx: dict[int, dict[str, Any]] = {}
+                    for fut in concurrent.futures.as_completed(future_map):
+                        idx = future_map[fut]
+                        m = models[idx]
+                        try:
+                            by_idx[idx] = fut.result()
+                        except Exception as exc:
+                            by_idx[idx] = {
+                                "name": m.get("name"),
+                                "consultant": m.get("name"),
+                                "provider": m.get("provider"),
+                                "model": m.get("model"),
+                                "thinking": m.get("thinking"),
+                                "round": 0,
+                                "status": "failed",
+                                "request_file": None,
+                                "prompt_file": None,
+                                "response_file": None,
+                                "sanitizer_report": None,
+                                "duration_sec": 0.0,
+                                "error": str(exc),
+                                "advice": "",
+                                "duplicate_of": None,
+                            }
+                    results = [by_idx[i] for i in sorted(by_idx)]
+            answered = [
+                r for r in results
+                if str(r.get("status") or "").lower() == "answered"
+                and str(r.get("advice") or "").strip()
+                and not self._consult_refused(str(r.get("advice") or ""))
+            ]
+            refused = [r for r in results if str(r.get("status") or "").lower() == "refused"]
+            if answered:
+                outcome_status = "answered"
+                sections = [
+                    f"### Worker consult answer from {r.get('name')} (model {r.get('model')})\n"
+                    + str(r.get("advice") or "").strip()[:4000]
+                    for r in answered
+                ]
+                combined = "\n\n".join(sections)
+                err_text = None
+            else:
+                combined = ""
+                outcome_status = "refused" if refused else "failed"
+                err_text = "; ".join(
+                    f"{r.get('name')}={r.get('status')}:{str(r.get('error') or '')[:120]}"
+                    for r in results
+                )[:900] or "worker consult failed"
+            answered_at = now_iso()
+            model_summaries = [
+                {
+                    "name": r.get("name"),
+                    "model": r.get("model"),
+                    "provider": r.get("provider"),
+                    "status": r.get("status"),
+                    "request_file": r.get("request_file"),
+                    "prompt_file": r.get("prompt_file"),
+                    "response_file": r.get("response_file"),
+                    "refusal_detected": bool(r.get("refusal_detected")),
+                    "partial_refusal": bool(r.get("partial_refusal")),
+                    "duration_sec": r.get("duration_sec"),
+                    "error": r.get("error"),
+                }
+                for r in results
+            ]
+            rec_update = {
+                "status": outcome_status,
+                "answered_at": answered_at,
+                "attempt": attempt,
+                "models": model_summaries,
+                "advice": combined,
+                "error": err_text,
+                "request_id": cand.get("request_id"),
+                "challenge_id": cid,
+                "branch_id": branch_id,
+                "question": question,
+                "updated_at": answered_at,
+            }
+            self._save_worker_consult_file(src_file, rec_update)
+            history_entry = {
+                "ts": cand.get("ts") or started_at,
+                "request_id": cand.get("request_id"),
+                "request_file": str(src_file),
+                "status": outcome_status,
+                "attempt": attempt,
+                "branch_id": branch_id,
+                "question_excerpt": question[:300],
+                "models": model_summaries,
+                "advice_excerpt": combined[:500],
+                "error": err_text,
+                "answered_at": answered_at,
+            }
+            if answered:
+                try:
+                    append_human_note(
+                        self.cfg,
+                        cid,
+                        f"worker consult answer ({','.join(str(r.get('name')) for r in answered)}): {combined}",
+                        marker="[consult-worker]",
+                    )
+                except Exception:
+                    pass
+                if branch_id:
+                    try:
+                        bnotes = challenge_dir(self.cfg, cid, branch_id) / "notes.md"
+                        line = f"- [{answered_at}] [consult-worker] worker consult answer: {combined}\n"
+                        with file_lock(self.cfg, f"notes_{artifact_slug(cid, branch_id)}"):
+                            existing = bnotes.read_text(encoding="utf-8", errors="replace") if bnotes.exists() else ""
+                            if existing and not existing.endswith("\n"):
+                                existing += "\n"
+                            bnotes.write_text(existing + line, encoding="utf-8")
+                    except Exception:
+                        pass
+                try:
+                    append_knowledge(
+                        self.cfg,
+                        cid,
+                        "consult_advice",
+                        combined[:2400],
+                        summary=combined[:360],
+                        source=f"worker_consult:{','.join(str(r.get('name')) for r in answered)}",
+                        branch_id=branch_id,
+                        worker_consult=True,
+                        request_id=cand.get("request_id"),
+                        attempt=attempt,
+                        request_file=str(src_file),
+                    )
+                except Exception:
+                    pass
+            # Determine whether the target worker is still actively running.
+            key = self._child_key(cid, branch_id) if branch_id else cid
+            child = self.children.get(key)
+            if child is None and branch_id:
+                for k, ch in self.children.items():
+                    if ch.get("cid") == cid and str(ch.get("branch_id") or "") == str(branch_id):
+                        child = ch
+                        break
+            child_running = bool(
+                child is not None
+                and child.get("proc") is not None
+                and child["proc"].poll() is None
+            )
+            steer_id = None
+            steer_queue_file = None
+            steered = False
+            if outcome_status == "answered" and child_running:
+                import uuid
+
+                steer_id = f"steer-wc-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
+                qpath = steer_queue_path(self.cfg, cid, branch_id)
+                qpath.parent.mkdir(parents=True, exist_ok=True)
+                steer_text = (
+                    "Answer to your active consult request (sanitized consultant guidance):\n"
+                    + combined[:3500]
+                    + "\nUse this as supplemental technical guidance; continue the current task."
+                )
+                record = {
+                    "id": steer_id,
+                    "ts": now_iso(),
+                    "challenge_id": cid,
+                    "branch_id": branch_id,
+                    "text": steer_text,
+                    "status": "pending_worker_rpc",
+                    "delivered": False,
+                    "applied": False,
+                    "consumer": "worker_rpc",
+                    "source": "worker_consult",
+                    "request_id": cand.get("request_id"),
+                }
+                append_jsonl(qpath, record)
+                steered = True
+                steer_queue_file = str(qpath)
+                try:
+                    append_activity(
+                        self.cfg,
+                        cid,
+                        "steer",
+                        f"worker consult steer queued (pending RPC delivery): {combined[:120]}",
+                        update=False,
+                    )
+                except Exception:
+                    pass
+                log_event(
+                    self.cfg,
+                    "worker_consult_steered",
+                    challenge_id=cid,
+                    branch_id=branch_id,
+                    steer_id=steer_id,
+                    queue_file=str(qpath),
+                    request_id=cand.get("request_id"),
+                )
+            history_entry["steered"] = steered
+            history_entry["steer_id"] = steer_id
+            history_entry["steer_queue_file"] = steer_queue_file
+            log_event(
+                self.cfg,
+                "worker_consult_answered" if outcome_status == "answered" else "worker_consult_failed",
+                challenge_id=cid,
+                branch_id=branch_id,
+                request_id=cand.get("request_id"),
+                request_file=str(src_file),
+                status=outcome_status,
+                attempt=attempt,
+                steered=steered,
+                error=err_text,
+                models=model_summaries,
+            )
+
+            def apply_worker_consult(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                hist = [h for h in (s.get("worker_consult_history") or []) if isinstance(h, dict)]
+                hist.append(history_entry)
+                s["worker_consult_history"] = hist[-50:]
+                s["worker_consult"] = {
+                    "ts": cand.get("ts") or started_at,
+                    "answered_at": answered_at,
+                    "request_id": cand.get("request_id"),
+                    "request_file": str(src_file),
+                    "status": outcome_status,
+                    "attempt": attempt,
+                    "branch_id": branch_id,
+                    "steered": steered,
+                    "steer_id": steer_id,
+                    "error": err_text,
+                }
+                if outcome_status == "answered":
+                    existing = str(s.get("worker_consult_advice") or "").strip()
+                    chunk = f"### Worker consult request {cand.get('request_id') or ''}\n{combined}"
+                    s["worker_consult_advice"] = (
+                        existing + "\n\n" + chunk if existing else chunk
+                    )[:20000]
+                s["worker_consult_last_error"] = None if outcome_status == "answered" else err_text
+
+            try:
+                update_status(self.cfg, cid, apply_worker_consult)
+            except FileNotFoundError:
+                pass
+            if branch_id:
+                try:
+                    def apply_branch_opts(sb: dict[str, Any]) -> None:
+                        sb = normalize_status(sb)
+                        sb["worker_consult"] = {
+                            "ts": cand.get("ts") or started_at,
+                            "answered_at": answered_at,
+                            "request_id": cand.get("request_id"),
+                            "request_file": str(src_file),
+                            "status": outcome_status,
+                            "attempt": attempt,
+                            "steered": steered,
+                            "steer_id": steer_id,
+                            "error": err_text,
+                        }
+                        if outcome_status == "answered":
+                            existing_b = str(sb.get("worker_consult_advice") or "").strip()
+                            chunk_b = f"### Worker consult request {cand.get('request_id') or ''}\n{combined}"
+                            sb["worker_consult_advice"] = (
+                                existing_b + "\n\n" + chunk_b if existing_b else chunk_b
+                            )[:20000]
+                    update_status(self.cfg, cid, apply_branch_opts, branch_id=branch_id)
+                except Exception:
+                    pass
+            processed.append(
+                {
+                    "challenge_id": cid,
+                    "branch_id": branch_id,
+                    "status": outcome_status,
+                    "attempt": attempt,
+                    "steered": steered,
+                    "steer_id": steer_id,
+                    "request_file": str(src_file),
+                    "models": len(models),
+                }
+            )
+        return processed
+
     # ---------- scheduling ----------
     def schedule(self) -> int:
         self.refresh_policy(log_change=True)
+        try:
+            self.process_worker_consult_requests()
+        except Exception as exc:
+            try:
+                log_event(self.cfg, "worker_consult_error", reason=str(exc)[:500])
+            except Exception:
+                pass
         active = active_wave(self.cfg)
         retry_on_wave3 = bool((self.cfg.get("scheduling") or {}).get("requeue_stuck_on_wave3", True))
         statuses = self.all_statuses()
@@ -4188,6 +4936,8 @@ class Coordinator:
             # shows stale errors/results; attempt_history preserves history.
             st["failure_type"] = None
             st["last_failure_type"] = None
+            st["blocked_reason"] = None
+            st["blocked_at"] = None
             st["last_error"] = None
             st["last_summary"] = None
             st["last_next_steps"] = None
@@ -4792,6 +5542,16 @@ class Coordinator:
             st["finished_at"] = st.get("finished_at") or now_iso()
             return "partial"
         if branches:
+            if all(str(b.get("status") or "") == "blocked" for b in branches):
+                st["status"] = "blocked"
+                reasons = [
+                    str(b.get("blocked_reason") or b.get("failure_type") or "blocked")
+                    for b in branches
+                    if b.get("blocked_reason") or b.get("failure_type")
+                ]
+                st["blocked_reason"] = st.get("blocked_reason") or (reasons[0] if reasons else "unspecified")
+                st["finished_at"] = st.get("finished_at") or now_iso()
+                return "blocked"
             st["status"] = "stuck"
             st["finished_at"] = st.get("finished_at") or now_iso()
             return "stuck"
@@ -5103,6 +5863,8 @@ class Coordinator:
                     branch_status = "partial"
                 elif branch_review:
                     branch_status = "needs_review"
+                elif str(bst.get("status") or "") == "blocked" or failure_type == "blocked" or bst.get("blocked_reason"):
+                    branch_status = "blocked"
                 else:
                     branch_status = "failed"
             if branch_status in ("failed", "needs_review") and failure_type in ("solved", "unknown", None):
@@ -5162,6 +5924,7 @@ class Coordinator:
                             ],
                             "last_error": cancel_reason or bst.get("last_error") or kill_reason,
                             "failure_type": failure_type,
+                            "blocked_reason": bst.get("blocked_reason") if branch_status == "blocked" else None,
                             "summary": bst.get("last_summary"),
                             "next_steps": bst.get("last_next_steps"),
                             "result_file": str(result_file) if result_file.exists() else bst.get("last_result_file"),
@@ -5190,6 +5953,7 @@ class Coordinator:
                         "status": branch_status,
                         "failure_type": failure_type,
                         "last_error": cancel_reason or bst.get("last_error") or kill_reason,
+                        "blocked_reason": bst.get("blocked_reason") if branch_status == "blocked" else None,
                         "summary": bst.get("last_summary"),
                         "next_steps": bst.get("last_next_steps"),
                         "flag_candidate": flag_candidate,
@@ -5222,7 +5986,7 @@ class Coordinator:
                     s["status"] = "solved"
                     s["last_error"] = None
                     s["finished_at"] = now
-            if s.get("status") in ("stuck", "partial", "needs_review", "solved"):
+            if s.get("status") in ("stuck", "partial", "needs_review", "solved", "blocked"):
                 s["finished_at"] = s.get("finished_at") or now
                 s["auto_retry_scheduled"] = False
                 s["next_retry_at"] = None
@@ -5248,6 +6012,8 @@ class Coordinator:
                 now = now_iso()
                 s["status"] = branch_status
                 s["branch_status"] = branch_status
+                if branch_status == "blocked" and bst.get("blocked_reason"):
+                    s["blocked_reason"] = bst.get("blocked_reason")
                 s["phase"] = "finished"
                 s["phase_since"] = now
                 s["heartbeat_at"] = now
@@ -5333,7 +6099,7 @@ class Coordinator:
             return
         if self._children_for_cid(cid) or self._has_active_branches(st):
             return
-        if str(st.get("status") or "") in ("abandoned", "waiting_target", "solved"):
+        if str(st.get("status") or "") in ("abandoned", "waiting_target", "solved", "blocked"):
             return
         now = now_iso()
         progress = compute_flag_progress(st)
@@ -6315,6 +7081,8 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["worker_pid"] = None
         s["container"] = None
         s["finished_at"] = None
+        s["blocked_reason"] = None
+        s["blocked_at"] = None
 
     st = update_status(cfg, cid, mut)
     log_event(cfg, "challenge_requeued", challenge_id=cid, reason="manual")

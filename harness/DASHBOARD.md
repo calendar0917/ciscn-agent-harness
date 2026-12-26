@@ -265,3 +265,11 @@ tmux attach -t ciscn
   `branches`/`knowledge` 旧数据返回空列表/`{exists:false,count:0,text:""}`。
   `state/sessions/<slug>/<branch_id>/` 为分支独立 session 目录（Phase 1 新
   RPC session 隔离）。
+
+## RUN6 新增状态/告警/控制面字段
+
+- `status` 新增 `blocked`：带 `blocked_reason`、`blocked_at`（不自动重试/咨询）；monitor digest 新增 `alerts.blocked` 分组并在 `challenges[]` 透传 `blocked_reason`/`blocked_at`；`ops pending` 含 `type=blocked`；`ctl unblock` 记录 `blocked_history` 后恢复 queued。
+- **Target lease 续租**：`status.container` 在续租时更新 `expires_at`/`ttl_sec`/`renewed_at`/`renewed_at_epoch`，事件 `target_lease_renewed`；monitor board `leases` 仍读 SQLite 最新 `expires_at`，过期回收行为仅对无活跃 worker/branch 的租约执行。配置 `[scheduling] target_lease_autorenew/target_lease_ttl_sec/max_target_lease_ttl_sec`。
+- **Active worker consult**：`status.worker_consult`（latest request/status/steered/steer_id）、`worker_consult_advice`（注入下次 prompt 与 `_render_consult_block`）、`worker_consult_history[]`；worker 端 steer 复用既有 `steer` 队列/ack 与 `steer_delivered_count`。monitor `consult_pending` 里 `type=worker_consult_pending` 表示等待 coordinator 处理。
+- **Consult 拒答/broker 审计**：response `.json` meta 含 `refusal_detected`/`partial_refusal`/`refusal_reasons`/`refusal_attempt`；request JSON 含 `refusal_retries[]`、`broker.{enabled,used,fallback,status,model,provider,audit_file,input_file,output_file,leak_scan}`；审计 trace 文件在 `state/consult/broker/`。
+- **`ctl set` / `unblock`**：`ctl set` 可调 priority/wave/difficulty/max_wall_sec/timeout_sec/max_tokens_per_attempt/max_attempts/thinking/model 并写审计；`ctl unblock` 恢复 blocked；dashboard 既有 `POST /api/ops/set` 旧字段兼容不变。

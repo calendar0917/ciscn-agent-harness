@@ -279,6 +279,33 @@ def cmd_retry(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, 
     return payload, 0 if payload.get("ok") else code
 
 
+def cmd_set(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    ns = argparse.Namespace(
+        challenge=args.challenge,
+        wave=getattr(args, "wave", None),
+        difficulty=getattr(args, "difficulty", None),
+        priority=getattr(args, "priority", None),
+        max_wall_sec=getattr(args, "max_wall_sec", None),
+        timeout_sec=getattr(args, "timeout_sec", None),
+        max_tokens_per_attempt=getattr(args, "max_tokens_per_attempt", None),
+        max_attempts=getattr(args, "max_attempts", None),
+        thinking=getattr(args, "thinking", None),
+        model=getattr(args, "model", None),
+    )
+    code, payload = _call_ops(ops.cmd_set, ns, cfg)
+    return payload, 0 if payload.get("ok") else code
+
+
+def cmd_unblock(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    ns = argparse.Namespace(
+        challenge=args.challenge,
+        reason=getattr(args, "reason", None),
+        force=bool(getattr(args, "force", False)),
+    )
+    code, payload = _call_ops(ops.cmd_unblock, ns, cfg)
+    return payload, 0 if payload.get("ok") else code
+
+
 def cmd_pause(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
     cid = args.challenge
     branch_arg = getattr(args, "branch", None)
@@ -1303,6 +1330,25 @@ def schema_document() -> dict[str, Any]:
             },
             "retry": {"alias_of": "retry|requeue", "args": ["--challenge <cat/name>"]},
             "requeue": {"alias_of": "retry|requeue", "args": ["--challenge <cat/name>"]},
+            "set": {
+                "args": [
+                    "--challenge <cat/name>",
+                    "--wave W",
+                    "--difficulty D",
+                    "--priority P",
+                    "--max-wall-sec SEC",
+                    "--timeout-sec SEC",
+                    "--max-tokens-per-attempt N",
+                    "--max-attempts N",
+                    "--thinking LEVEL",
+                    "--model MODEL",
+                ],
+                "behavior": "updates challenge metadata/scheduling overrides with audit record; compatible with ops.py set",
+            },
+            "unblock": {
+                "args": ["--challenge <cat/name>", "--reason TEXT", "--force"],
+                "behavior": "operator recovery: moves a blocked challenge back to queued and records blocked_history; no automatic retry is performed while blocked",
+            },
             "policy get": {"args": [], "readonly": True},
             "policy set": {
                 "args": [
@@ -1466,6 +1512,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_retry.add_argument("--priority", type=int, default=None)
     p_retry.add_argument("--wave", type=int, default=None)
 
+    p_chset = sub.add_parser("set", help="update challenge metadata/scheduling parameters")
+    p_chset.add_argument("--challenge", required=True)
+    p_chset.add_argument("--wave", type=int, default=None)
+    p_chset.add_argument("--difficulty", default=None)
+    p_chset.add_argument("--priority", type=int, default=None)
+    p_chset.add_argument("--max-wall-sec", type=float, default=None)
+    p_chset.add_argument("--timeout-sec", type=float, default=None)
+    p_chset.add_argument(
+        "--max-tokens-per-attempt", "--max-tokens", dest="max_tokens_per_attempt", type=int, default=None
+    )
+    p_chset.add_argument("--max-attempts", type=int, default=None)
+    p_chset.add_argument("--thinking", default=None)
+    p_chset.add_argument("--model", default=None)
+    p_unblock = sub.add_parser("unblock", help="recover a blocked challenge to queued")
+    p_unblock.add_argument("--challenge", required=True)
+    p_unblock.add_argument("--reason", default=None)
+    p_unblock.add_argument("--force", action="store_true", default=False)
     p_pause = sub.add_parser("pause", help="pause scheduling/retry for one challenge or branch")
     p_pause.add_argument("--challenge", required=True)
     p_pause.add_argument("--branch", default=None)
@@ -1559,7 +1622,7 @@ _CTL_VALUE_OPTIONS = {
     "--interaction", "--subquestions", "--python-env", "--older-than-hours",
     "--unset", "--angle", "--max-workers", "--max-parallel-attempts",
     "--default-thinking", "--min-free-mem-mb", "--count", "--request",
-    "--branch",
+    "--branch", "--timeout-sec", "--max-tokens-per-attempt",
 }
 
 
@@ -1670,6 +1733,10 @@ def main(argv: list[str] | None = None) -> int:
             payload, code = handler(args, cfg)
         elif args.cmd in ("retry", "requeue"):
             payload, code = cmd_retry(args, cfg)
+        elif args.cmd == "set":
+            payload, code = cmd_set(args, cfg)
+        elif args.cmd == "unblock":
+            payload, code = cmd_unblock(args, cfg)
         elif args.cmd == "pause":
             payload, code = cmd_pause(args, cfg)
         elif args.cmd == "resume":

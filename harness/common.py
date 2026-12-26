@@ -620,6 +620,15 @@ def steer_ack_path(cfg: dict[str, Any], cid: str, branch_id: str | None = None) 
     return control_dir(cfg) / "steer" / f"{artifact_slug(cid, b)}.ack.json"
 
 
+def worker_consult_dir(cfg: dict[str, Any]) -> Path:
+    return control_dir(cfg) / "worker_consult"
+
+
+def worker_consult_path(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    b = _resolve_branch_id(cid, branch_id)
+    return worker_consult_dir(cfg) / f"{artifact_slug(cid, b)}.json"
+
+
 def steer_entry_key(record: dict[str, Any], index: int) -> str:
     rid = record.get("id") if isinstance(record, dict) else None
     if rid not in (None, ""):
@@ -1954,7 +1963,7 @@ def apply_flag_outcome_status(st: dict[str, Any], *, stuck_reason: str | None = 
     progress = compute_flag_progress(st)
     sync_legacy_from_flags(st)
     current = st.get("status")
-    if current in ("abandoned", "waiting_target"):
+    if current in ("abandoned", "waiting_target", "blocked"):
         return str(current)
     if progress["complete"]:
         st["status"] = "solved"
@@ -1969,6 +1978,41 @@ def apply_flag_outcome_status(st: dict[str, Any], *, stuck_reason: str | None = 
         if stuck_reason:
             st["last_error"] = stuck_reason
     return str(st.get("status"))
+
+
+BLOCKED_REASON_ALIASES = {
+    "missing_runtime_data": "missing_runtime_data",
+    "missing_data": "missing_runtime_data",
+    "missing_runtime": "missing_runtime_data",
+    "missing_deployment": "missing_runtime_data",
+    "missing_files": "missing_runtime_data",
+    "missing_oracle": "missing_oracle",
+    "no_oracle": "missing_oracle",
+    "needs_live_target": "needs_live_target",
+    "missing_live_target": "needs_live_target",
+    "missing_service": "needs_live_target",
+    "missing_target": "needs_live_target",
+    "needs_live_service": "needs_live_target",
+    "incomplete_attachment": "incomplete_attachment",
+    "missing_attachment": "incomplete_attachment",
+    "attachment_incomplete": "incomplete_attachment",
+    "missing_deployment_data": "incomplete_attachment",
+}
+
+
+def normalize_blocked_reason(value: Any) -> str | None:
+    """Normalize worker-reported blocked reason into a stable snake_case key."""
+    if value is None:
+        return None
+    raw = str(value).strip().lower()
+    if not raw:
+        return None
+    raw = re.sub(r"[^a-z0-9_\-\u4e00-\u9fff]+", "_", raw).strip("_-")
+    if not raw:
+        return None
+    if raw in BLOCKED_REASON_ALIASES:
+        return BLOCKED_REASON_ALIASES[raw]
+    return raw[:80]
 
 
 def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
@@ -1993,6 +2037,10 @@ def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
         st["attempt_history"] = []
     if "last_failure_type" not in st:
         st["last_failure_type"] = None
+    if "blocked_reason" not in st:
+        st["blocked_reason"] = None
+    else:
+        st["blocked_reason"] = normalize_blocked_reason(st.get("blocked_reason"))
     if "auto_retry_scheduled" not in st:
         st["auto_retry_scheduled"] = None
     if "next_retry_at" not in st:
@@ -2526,6 +2574,14 @@ def classify_failure(
         return "partial_incomplete"
     if status == "needs_review":
         return "needs_review"
+    structured_blk = result.get("structured_result") if isinstance(result.get("structured_result"), dict) else {}
+    if (
+        status == "blocked"
+        or st.get("blocked_reason")
+        or str(structured_blk.get("status") or "").lower() == "blocked"
+        or structured_blk.get("blocked_reason")
+    ):
+        return "blocked"
 
     last_error = str(st.get("last_error") or "")
     low_err = last_error.lower()

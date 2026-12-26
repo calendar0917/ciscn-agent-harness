@@ -260,3 +260,19 @@ python3 harness/ctl.py target stop <id>|--all
 - 人类消息/聊天：`state/supervisor/inbox.jsonl`、`state/supervisor/chat.jsonl`
 - 本地 benchmark 靶机：`benchmark/2025-quals/targets/targets.json` 与 `start_target.sh`/`stop_target.sh`（生产不使用）
 - 项目 skill：`.pi/skills/ctf-orchestrator/SKILL.md`；备用/安装副本：`harness/ORCHESTRATOR.md`
+
+## 7. RUN6 工作流补充（blocked / lease 续租 / worker consult / ctl set / broker）
+
+- **blocked 不是 stuck**：若 monitor 的 `alerts.blocked` 或 `ops pending` 的 `type=blocked` 出现，说明 worker 预检确认缺少运行数据/服务/oracle/附件（`status.blocked_reason` 例如 `missing_runtime_data`/`missing_oracle`/`needs_live_target`/`incomplete_attachment`）。coordinator 已停止自动重试/咨询；不要盲目 `retry` 烧预算。先向人类确认补数据/靶机/改题型；补齐后 `python3 harness/ctl.py unblock --challenge <id> --reason "..."`（或 `ctl retry/requeue`），否则 `ctl abandon`。人工恢复动作会记审计与 `blocked_history`。
+- **Target lease 自动续租**：`[scheduling] target_lease_autorenew=true`，默认 TTL 覆盖 effective `max_wall + grace`，活跃 worker/分支租约到期前自动续租（`target_lease_renewed`/`status.container.renewed_at`）；只有无活跃 worker 的过期租约才 `container_expired`。2 槽上限仍由 `max_containers=2` 控制。
+- **Worker 主动 consult**：worker 可通过 `consult.py request-worker` 或 `consult_request.json` 请求咨询；coordinator 自动脱敏+调用当前 consult 模型列表，把答复写入 notes/knowledge/status，并用 RPC `steer` 注入仍在运行的 worker（`status.worker_consult`/`worker_consult_advice`/steer 队列 `source=worker_consult`）；每 attempt 次数受 `worker_max_requests_per_attempt` 限制，重复 pending 去重。你无需手动转发答案；如看到 `worker_consult_pending` 告警说明 coordinator 尚未消费或模型未配置。
+- **调参用 `ctl set`**：临时调优先级/波次/难度/墙钟/超时/token/attempts/thinking/model：
+  `python3 harness/ctl.py set --challenge <id> --priority 10000 --wave 2 --max-wall-sec 2400 --timeout-sec 0 --max-attempts 3 --thinking max --model <model>`
+  （写 status/metadata + 审计 `actions.jsonl`；旧 `ops.py set` 仍兼容）。调整后记得观察 monitor 的 board/attempt。
+- **咨询拒答与 broker**：咨询 response meta 有 `refusal_detected`/`partial_refusal`，consult.py 会自动做 `refusal_retries` 次更抽象的高层方法重写重试；仍拒答该模型标 `refused`（不阻塞其它 fan-out 模型）。`[consult] broker_enabled`（默认 false，强模型护栏严格时推荐 true）先用确定性 sanitizer 再让**本地 worker 模型**（默认继承 `[pi]`，绝不能是受护栏强模型）按 `prompts/consult_broker.md` 改写成中性技术简报，broker 输入/输出审计在 `state/consult/broker/`，输出再强制 sanitize+泄露扫描后发强模型；broker 失败/超时/泄漏自动回退确定性 sanitized 文本。任何情况下仍严禁把原始题面/附件/flag/题名/目标地址直接发给强模型。
+- **常用补充命令**：
+  ```bash
+  python3 harness/ctl.py set --challenge <cat/name> --priority 10000 --max-wall-sec 2400
+  python3 harness/ctl.py unblock --challenge <cat/name> --reason "..."
+  python3 harness/ctl.py consult request --challenge <cat/name> --question "技术片段..."
+  ```
