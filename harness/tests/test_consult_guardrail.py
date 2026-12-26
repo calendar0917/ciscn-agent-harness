@@ -298,7 +298,8 @@ class GuardrailSanitizeTests(test_harness.HarnessTestBase):
         self.assertIn("software and systems engineering consultant", text)
         self.assertIn("reliability debugging", text)
         self.assertIn("{{REQUEST}}", text)
-        self.assertIn("3–7 bullet points", text)
+        self.assertIn("as detailed as the problem warrants", text)
+        self.assertIn("prioritized, step-by-step next-step plan", text)
         self.assertIn("Do not ask for or speculate about the original source", text)
 
     def test_shipped_config_defaults_and_consult_model_preserved(self) -> None:
