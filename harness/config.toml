@@ -459,22 +459,30 @@ enabled = true
 # model; keep it neutral/method-oriented, never include challenge specifics.
 focus = "Prioritize concrete prioritized next steps, falsifiable hypotheses, and verification checks."
 
+[[consult.models]]
+name = "opus"
+provider = "magpie"
+model = "claude-2/claude-opus-5-5"
+thinking = "xhigh"
+enabled = true
+focus = "Focus on alternative algorithmic/structural approaches, edge cases, and rigorous proof or reconstruction plans."
+
+[[consult.models]]
+name = "gemini"
+provider = "magpie"
+model = "gemini-2/gemini-4-neon"
+thinking = "xhigh"
+enabled = true
+focus = "Focus on implementation details, tooling, instrumentation, and concrete validation strategy."
+
 # Future model template (uncomment and fill in; set enabled = true to include):
 # [[consult.models]]
-# name = "model2"
+# name = "model4"
 # provider = "magpie"
 # model = "<provider>/<model-id>"
 # thinking = "high"
 # enabled = true
-# focus = "Focus on alternative algorithmic/structural approaches and edge cases."
-#
-# [[consult.models]]
-# name = "model3"
-# provider = "magpie"
-# model = "<provider>/<model-id>"
-# thinking = "high"
-# enabled = true
-# focus = "Focus on implementation details, tooling, and validation strategy."
+# focus = "Focus on a distinct angle and verification strategy."
 
 [consult.guardrail_terms]
 "privilege escalation" = "permission handling issue"
