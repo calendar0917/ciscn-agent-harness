@@ -229,6 +229,7 @@ class HarnessTestBase(unittest.TestCase):
             "rpc_handshake_timeout_sec": 5,
             "wrapup_enabled": True,
             "wrapup_grace_sec": 5,
+            "wrapup_tool_extend_max_sec": 240,
             "max_cumulative_tokens": 0,
             "steer_poll_sec": 0.2,
             "heartbeat_interval_sec": 0.5,
@@ -287,6 +288,27 @@ class HarnessTestBase(unittest.TestCase):
             "keywords": ["flag", "ctf"],
         }
         consult_cfg.update(consult_overrides or {})
+        consult_extra_lines = []
+        for _k in (
+            "auto_on_attempt_failure",
+            "first_consult_after_failed_attempts",
+            "failed_attempts_between_consults",
+            "max_consult_rounds",
+            "extra_attempts_per_consult",
+        ):
+            if _k in consult_cfg:
+                consult_extra_lines.append(f"{_k} = {_toml_value(consult_cfg[_k])}")
+        consult_extra_toml = "\n".join(consult_extra_lines)
+        worker_extra_lines = []
+        if "wrapup_tool_extend_max_sec" in worker_cfg:
+            worker_extra_lines.append(
+                f"wrapup_tool_extend_max_sec = {worker_cfg['wrapup_tool_extend_max_sec']}"
+            )
+        if "wrapup_max_wait_sec" in worker_cfg:
+            worker_extra_lines.append(
+                f"wrapup_max_wait_sec = {worker_cfg['wrapup_max_wait_sec']}"
+            )
+        worker_extra_toml = "\n".join(worker_extra_lines)
         sb_cfg = {
             "enabled": False,
             "on_failure": "stuck",
@@ -393,6 +415,7 @@ session_dir = {_toml_value(worker_cfg["session_dir"])}
 rpc_handshake_timeout_sec = {worker_cfg["rpc_handshake_timeout_sec"]}
 wrapup_enabled = {_toml_value(worker_cfg["wrapup_enabled"])}
 wrapup_grace_sec = {worker_cfg["wrapup_grace_sec"]}
+{worker_extra_toml}
 max_cumulative_tokens = {worker_cfg["max_cumulative_tokens"]}
 steer_poll_sec = {worker_cfg["steer_poll_sec"]}
 heartbeat_interval_sec = {worker_cfg["heartbeat_interval_sec"]}
@@ -449,6 +472,7 @@ thinking = {_toml_value(consult_cfg["thinking"])}
 timeout_sec = {consult_cfg["timeout_sec"]}
 auto_on_exhausted = {_toml_value(consult_cfg["auto_on_exhausted"])}
 consult_extra_attempts = {consult_cfg["consult_extra_attempts"]}
+{consult_extra_toml}
 keywords = {_toml_value(consult_cfg["keywords"])}
 
 [proxy]

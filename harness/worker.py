@@ -67,6 +67,7 @@ from common import (
     prepare_pi_agent_dir,
     read_status_path,
     resolve_attempt_limits,
+    resolve_wrapup_limits,
     sandbox_container_name,
     sandbox_env_vars,
     sandbox_image_for_category,
@@ -481,9 +482,10 @@ def _render_consult_block(st: dict[str, Any]) -> str:
     if not advice:
         return ""
     return (
-        "## Consultant advice (sanitized, from previous escalation)\n\n"
-        + advice[:4000]
-        + "\n\nUse this advice as a new hypothesis/direction for this attempt.\n\n"
+        "## Consultant advice (sanitized, cumulative across consult rounds)\n\n"
+        + advice[:16000]
+        + "\n\nUse the latest advice as a new hypothesis/direction for this attempt; "
+        "do not ignore still-valid guidance from earlier rounds.\n\n"
     )
 
 
@@ -1401,10 +1403,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     sandbox_name = sandbox_container_name(cfg, cid)
     rpc_enabled = rpc_enabled_for(cfg)
     wrapup_enabled = bool(worker_cfg.get("wrapup_enabled", True))
-    try:
-        wrapup_grace_sec = max(0.0, float(worker_cfg.get("wrapup_grace_sec", 90) or 0))
-    except (TypeError, ValueError):
-        wrapup_grace_sec = 90.0
+    wrapup_limits = resolve_wrapup_limits(cfg)
+    wrapup_grace_sec = float(wrapup_limits["grace_sec"])
+    wrapup_tool_extend_max_sec = float(wrapup_limits["tool_extend_max_sec"])
+    wrapup_max_wait_sec = float(wrapup_limits["max_wait_sec"])
     try:
         max_cumulative_tokens = max(0, int(worker_cfg.get("max_cumulative_tokens", 0) or 0))
     except (TypeError, ValueError):
@@ -1909,6 +1911,15 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         diag_logged_local = False
         t0_local = time.monotonic()
 
+        def _wall_iso(epoch: float) -> str:
+            from datetime import datetime, timezone
+
+            return (
+                datetime.fromtimestamp(float(epoch), timezone.utc)
+                .astimezone()
+                .isoformat(timespec="seconds")
+            )
+
         phase = "starting"
         phase_since = now_iso()
         last_event_at = phase_since
@@ -1938,9 +1949,17 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "reason": None,
             "trigger": None,
             "started_at": None,
+            "started_epoch": None,
             "deadline": None,
+            "deadline_epoch": None,
+            "deadline_iso": None,
             "completed": False,
             "timed_out": False,
+            "aborting": False,
+            "aborted_at": None,
+            "abort_reason": None,
+            "abort_kind": None,
+            "extension_capped": False,
             "sent": False,
             "send_mode": None,
             "send_error": None,
@@ -1992,36 +2011,35 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         def extend_wrapup_deadline(now_m: float, *, tool_ended: bool = False) -> bool:
             """Extend wrapup deadline while an in-flight tool is still active.
 
-            The wrap-up steer cannot be consumed until the current tool call
-            returns to the agent loop. Measuring grace from the last tool
-            start/update/end event avoids aborting a legitimately running tool
-            (bounded by wall/hard budgets) while still enforcing the grace
-            window once tool activity stops.
+            Uses wall-clock deadline_epoch (synchronized with coordinator) and
+            caps total wrapping_up duration at wrapup_max_wait_sec
+            (grace + wrapup_tool_extend_max_sec unless overridden). Once the cap
+            is reached the normal deadline/abort path stops the worker even if
+            a long tool keeps emitting updates.
             """
             if not wrap_state.get("active"):
                 return False
+            if wrap_state.get("timed_out") or wrap_state.get("aborting") or wrap_state.get("completed"):
+                return False
             if not open_tool_calls and not tool_ended:
                 return False
-            try:
-                grace = float(wrapup_grace_sec)
-            except Exception:
-                grace = 0.0
-            target = now_m + grace
-            old_deadline = float(wrap_state.get("deadline") or 0.0)
+            grace = float(wrapup_grace_sec or 0.0)
+            now_wall = time.time()
+            started_epoch = float(wrap_state.get("started_epoch") or now_wall)
+            target = now_wall + grace
+            cap_epoch = started_epoch + wrapup_max_wait_sec if wrapup_max_wait_sec > 0 else None
+            if cap_epoch is not None and target > cap_epoch:
+                target = cap_epoch
+                wrap_state["extension_capped"] = True
+            old_deadline = float(
+                wrap_state.get("deadline_epoch") or wrap_state.get("deadline") or 0.0
+            )
             if target <= old_deadline + 0.05:
                 return False
-            wrap_state["deadline"] = target
+            wrap_state["deadline_epoch"] = target
+            wrap_state["deadline"] = now_m + max(0.0, target - now_wall)
+            wrap_state["deadline_iso"] = _wall_iso(target)
             wrap_state["deadline_extended"] = int(wrap_state.get("deadline_extended") or 0) + 1
-            try:
-                from datetime import datetime, timezone
-
-                wrap_state["deadline_iso"] = (
-                    datetime.fromtimestamp(time.time() + grace, timezone.utc)
-                    .astimezone()
-                    .isoformat(timespec="seconds")
-                )
-            except Exception:
-                wrap_state["deadline_iso"] = now_iso()
             return True
 
         def live_status_flush(*, force: bool = False, activity_ts: str | None = None) -> None:
@@ -2057,9 +2075,16 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         "trigger": wrap_state.get("trigger"),
                         "reason": wrap_state.get("reason"),
                         "started_at": wrap_state.get("started_at"),
+                        "started_epoch": wrap_state.get("started_epoch"),
                         "deadline": wrap_state.get("deadline_iso"),
+                        "deadline_epoch": wrap_state.get("deadline_epoch"),
                         "grace_sec": wrap_state.get("grace_sec"),
                         "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
+                        "extension_capped": bool(wrap_state.get("extension_capped")),
+                        "timed_out": bool(wrap_state.get("timed_out")),
+                        "aborted_at": wrap_state.get("aborted_at"),
+                        "abort_reason": wrap_state.get("abort_reason"),
+                        "abort_kind": wrap_state.get("abort_kind"),
                     }
 
             try:
@@ -2331,38 +2356,58 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             client.close(grace=1.5)
             returncode_local = client.proc.poll() if client.proc is not None else returncode_local
 
-        def start_wrapup(reason: str, trigger: str) -> None:
+        def start_wrapup(
+            reason: str,
+            trigger: str,
+            *,
+            deadline_epoch: float | None = None,
+            started_epoch: float | None = None,
+        ) -> None:
             nonlocal last_status_write, phase, phase_since
             now_m = time.monotonic()
+            now_wall = time.time()
             now_s = now_iso()
+            start_epoch = float(started_epoch) if started_epoch is not None else now_wall
+            if start_epoch > now_wall + 0.5 or start_epoch < now_wall - 5.0:
+                start_epoch = now_wall
+            requested_deadline: float | None = None
+            if deadline_epoch is not None:
+                try:
+                    cand = float(deadline_epoch)
+                    if cand > now_wall + 0.01:
+                        requested_deadline = cand
+                except (TypeError, ValueError):
+                    requested_deadline = None
+            if requested_deadline is None:
+                requested_deadline = now_wall + wrapup_grace_sec
+            if wrapup_max_wait_sec > 0:
+                cap_epoch = start_epoch + wrapup_max_wait_sec
+                if requested_deadline > cap_epoch:
+                    requested_deadline = cap_epoch
+                    wrap_state["extension_capped"] = True
             wrap_state.update(
                 {
                     "active": True,
                     "reason": reason,
                     "trigger": trigger,
                     "started_at": now_s,
+                    "started_epoch": start_epoch,
                     "start_time_mono": now_m,
-                    "deadline_iso": now_s,
-                    "deadline": now_m + wrapup_grace_sec,
+                    "deadline_iso": _wall_iso(requested_deadline),
+                    "deadline_epoch": requested_deadline,
+                    "deadline": now_m + max(0.01, requested_deadline - now_wall),
                     "completed": False,
                     "timed_out": False,
+                    "aborting": False,
+                    "aborted_at": None,
+                    "abort_reason": None,
+                    "abort_kind": None,
                     "sent": False,
                     "send_mode": None,
                     "send_error": None,
                     "deadline_extended": 0,
                 }
             )
-            # Record the deadline as ISO for status/dashboard.
-            try:
-                from datetime import datetime, timezone
-
-                wrap_state["deadline_iso"] = (
-                    datetime.fromtimestamp(time.time() + wrapup_grace_sec, timezone.utc)
-                    .astimezone()
-                    .isoformat(timespec="seconds")
-                )
-            except Exception:
-                wrap_state["deadline_iso"] = now_s
             phase = "wrapping_up"
             phase_since = now_s
             last_status_write = 0.0
@@ -2439,12 +2484,19 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                             "trigger": trigger,
                             "reason": reason,
                             "started_at": wrap_state.get("started_at"),
+                            "started_epoch": wrap_state.get("started_epoch"),
                             "deadline": wrap_state.get("deadline_iso"),
+                            "deadline_epoch": wrap_state.get("deadline_epoch"),
                             "grace_sec": wrapup_grace_sec,
                             "sent": bool(wrap_state.get("sent")),
                             "send_mode": wrap_state.get("send_mode"),
                             "send_error": wrap_state.get("send_error"),
                             "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
+                            "extension_capped": bool(wrap_state.get("extension_capped")),
+                            "timed_out": bool(wrap_state.get("timed_out")),
+                            "aborted_at": wrap_state.get("aborted_at"),
+                            "abort_reason": wrap_state.get("abort_reason"),
+                            "abort_kind": wrap_state.get("abort_kind"),
                         },
                     ),
                 )
@@ -2683,12 +2735,24 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                     trigger_timeout = False
                     trigger_budget: str | None = None
                     trigger_stall: str | None = None
-                    if now_m - last_wrapup_poll >= 0.5:
+                    req_deadline_epoch: float | None = None
+                    req_started_epoch: float | None = None
+                    if now_m - last_wrapup_poll >= 0.2:
                         last_wrapup_poll = now_m
                         req = read_wrapup_request(cfg, cid)
                         if isinstance(req, dict) and req.get("reason"):
                             trigger_reason = str(req.get("reason"))
                             trigger_kind = str(req.get("trigger") or "coordinator")
+                            try:
+                                if req.get("deadline_epoch") is not None:
+                                    req_deadline_epoch = float(req.get("deadline_epoch"))
+                            except (TypeError, ValueError):
+                                req_deadline_epoch = None
+                            try:
+                                if req.get("started_epoch") is not None:
+                                    req_started_epoch = float(req.get("started_epoch"))
+                            except (TypeError, ValueError):
+                                req_started_epoch = None
                             rl = trigger_reason.lower()
                             if "stall" in rl:
                                 trigger_stall = trigger_reason
@@ -2737,7 +2801,12 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                             stall_local = trigger_stall
                         live_status_flush(force=True)
                         if wrapup_enabled:
-                            start_wrapup(trigger_reason, trigger_kind or "budget")
+                            start_wrapup(
+                                trigger_reason,
+                                trigger_kind or "budget",
+                                deadline_epoch=req_deadline_epoch,
+                                started_epoch=req_started_epoch,
+                            )
                             wrap_injected_flags.update(
                                 {
                                     "reason": trigger_reason,
@@ -2760,14 +2829,44 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                         wrap_state["settled_at"] = now_iso()
                         live_status_flush(force=True)
                         break
-                    if now_m >= float(wrap_state.get("deadline") or now_m):
-                        wrap_state["timed_out"] = True
-                        append_activity(
-                            cfg,
-                            cid,
-                            "worker",
-                            f"wrapup grace {wrapup_grace_sec:g}s expired; aborting pi",
+                    now_wall = time.time()
+                    deadline_epoch = float(wrap_state.get("deadline_epoch") or 0.0)
+                    if deadline_epoch <= 0 and wrap_state.get("deadline") is not None:
+                        # Fallback for legacy state: convert monotonic remaining.
+                        deadline_epoch = now_wall + max(
+                            0.0, float(wrap_state.get("deadline") or 0.0) - now_m
                         )
+                    if deadline_epoch <= 0 or now_wall >= deadline_epoch:
+                        now_s = now_iso()
+                        started_epoch = float(wrap_state.get("started_epoch") or 0.0)
+                        tool_active = bool(open_tool_calls)
+                        cap_reached = bool(wrap_state.get("extension_capped"))
+                        if (
+                            tool_active
+                            and wrapup_max_wait_sec > 0
+                            and started_epoch > 0
+                            and now_wall >= started_epoch + wrapup_max_wait_sec - 0.05
+                        ):
+                            cap_reached = True
+                        if cap_reached:
+                            abort_reason = (
+                                f"wrapup tool extension cap reached "
+                                f"(max_wait={wrapup_max_wait_sec:g}s, "
+                                f"wrapup_tool_extend_max_sec={wrapup_tool_extend_max_sec:g}s); aborting pi"
+                            )
+                            abort_kind = "tool_extend_cap"
+                        elif tool_active:
+                            abort_reason = "wrapup grace expired while tool still active; aborting pi"
+                            abort_kind = "grace_expired_tool_active"
+                        else:
+                            abort_reason = f"wrapup grace {wrapup_grace_sec:g}s expired; aborting pi"
+                            abort_kind = "grace_expired"
+                        wrap_state["timed_out"] = True
+                        wrap_state["aborting"] = True
+                        wrap_state["aborted_at"] = now_s
+                        wrap_state["abort_reason"] = abort_reason
+                        wrap_state["abort_kind"] = abort_kind
+                        append_activity(cfg, cid, "worker", abort_reason)
                         log_event(
                             cfg,
                             "worker_wrapup_timeout",
@@ -2775,7 +2874,15 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                             trigger=wrap_state.get("trigger"),
                             reason=wrap_state.get("reason"),
                             grace_sec=wrapup_grace_sec,
+                            deadline=wrap_state.get("deadline_iso"),
+                            deadline_epoch=wrap_state.get("deadline_epoch"),
+                            deadline_extended=int(wrap_state.get("deadline_extended") or 0),
+                            aborted_at=now_s,
+                            abort_reason=abort_reason,
+                            abort_kind=abort_kind,
+                            tool_active=tool_active,
                         )
+                        live_status_flush(force=True)
                         stop_client_force("wrapup grace expired", abort=True)
                         break
 
@@ -2881,12 +2988,20 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "trigger": wrap_state.get("trigger"),
                 "trigger_reason": wrap_state.get("reason"),
                 "grace_sec": wrapup_grace_sec,
+                "tool_extend_max_sec": wrapup_tool_extend_max_sec,
+                "max_wait_sec": wrapup_max_wait_sec,
                 "started_at": wrap_state.get("started_at"),
+                "started_epoch": wrap_state.get("started_epoch"),
                 "deadline": wrap_state.get("deadline_iso"),
+                "deadline_epoch": wrap_state.get("deadline_epoch"),
                 "deadline_extended": int(wrap_state.get("deadline_extended") or 0),
+                "extension_capped": bool(wrap_state.get("extension_capped")),
                 "completed": bool(wrap_state.get("completed")),
                 "timed_out": bool(wrap_state.get("timed_out")),
-                "aborted": bool(agent_aborted),
+                "aborted": bool(agent_aborted) or bool(wrap_state.get("timed_out")),
+                "aborted_at": wrap_state.get("aborted_at"),
+                "abort_reason": wrap_state.get("abort_reason"),
+                "abort_kind": wrap_state.get("abort_kind"),
                 "sent": bool(wrap_state.get("sent")),
                 "send_mode": wrap_state.get("send_mode"),
                 "send_error": wrap_state.get("send_error"),
@@ -2910,6 +3025,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
             "killed_by_worker": killed_by_worker_local,
             "sandbox_exit_diagnostics": sandbox_diag_local,
             "wrapup": wrap_info,
+            "aborted_at": wrap_info.get("aborted_at") if wrap_info else None,
+            "abort_reason": wrap_info.get("abort_reason") if wrap_info else None,
             "rpc": {
                 "enabled": True,
                 "handshake_state": handshake_state,
@@ -3304,6 +3421,8 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         "signal": signal_name,
         "stall_reason": stall_reason,
         "wrapup": wrapup_info,
+        "aborted_at": wrapup_info.get("aborted_at") if isinstance(wrapup_info, dict) else None,
+        "abort_reason": wrapup_info.get("abort_reason") if isinstance(wrapup_info, dict) else None,
         "rpc": {
             "enabled": bool(rpc_enabled),
             "mode": "rpc" if rpc_enabled else "json",

@@ -66,6 +66,7 @@ from common import (
     read_jsonl,
     read_meminfo_available_mb,
     resolve_attempt_limits,
+    resolve_wrapup_limits,
     read_status_path,
     select_attempt_model,
     select_attempt_thinking,
@@ -85,6 +86,13 @@ from common import (
 HARNESS_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = HARNESS_DIR / "worker.py"
 CONSULT_SCRIPT = HARNESS_DIR / "consult.py"
+
+
+def _norm_path_key_consult(value: Any) -> str:
+    try:
+        return str(Path(str(value)).resolve())
+    except Exception:
+        return str(value or "")
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -226,16 +234,69 @@ class Coordinator:
         except (TypeError, ValueError):
             return 2
 
-    def consult_auto_enabled(self) -> bool:
+    CONSULT_NEW_KEYS = (
+        "auto_on_attempt_failure",
+        "first_consult_after_failed_attempts",
+        "failed_attempts_between_consults",
+        "max_consult_rounds",
+        "extra_attempts_per_consult",
+    )
+
+    def consult_policy(self) -> dict[str, Any]:
+        """Resolve legacy vs multi-round consult escalation policy.
+
+        Compatibility rule: a config with none of the new keys keeps the legacy
+        auto_on_exhausted / consult_extra_attempts single-escalation behavior.
+        Once any new key is present, auto_on_attempt_failure (default true)
+        controls the multi-round policy and the numeric keys use documented
+        defaults (first=1, between=1, max_rounds=3, extra=1 or legacy extra).
+        """
         c = self.cfg.get("consult") or {}
-        return bool(c.get("auto_on_exhausted", True))
+        has_new = any(k in c for k in self.CONSULT_NEW_KEYS)
+        if not has_new:
+            try:
+                legacy_extra = max(0, int(c.get("consult_extra_attempts", 1)))
+            except (TypeError, ValueError):
+                legacy_extra = 1
+            return {
+                "mode": "legacy",
+                "enabled": bool(c.get("auto_on_exhausted", True)),
+                "extra_attempts": legacy_extra,
+                "max_rounds": 1,
+                "first": 1,
+                "between": 1,
+            }
+
+        def _int(key: str, default: int) -> int:
+            try:
+                return max(0, int(c.get(key, default)))
+            except (TypeError, ValueError):
+                return default
+
+        extra_default = c.get("consult_extra_attempts", 1)
+        try:
+            extra = max(0, int(c.get("extra_attempts_per_consult", extra_default)))
+        except (TypeError, ValueError):
+            extra = 1
+        return {
+            "mode": "rounds",
+            "enabled": bool(c.get("auto_on_attempt_failure", True)),
+            "first": max(1, _int("first_consult_after_failed_attempts", 1)),
+            "between": max(1, _int("failed_attempts_between_consults", 1)),
+            "max_rounds": _int("max_consult_rounds", 3),
+            "extra_attempts": extra,
+        }
+
+    def consult_auto_enabled(self) -> bool:
+        return bool(self.consult_policy().get("enabled"))
 
     def consult_extra_attempts(self) -> int:
-        c = self.cfg.get("consult") or {}
-        try:
-            return max(0, int(c.get("consult_extra_attempts", 1)))
-        except (TypeError, ValueError):
-            return 1
+        return int(self.consult_policy().get("extra_attempts", 1))
+
+    def _retry_needs_extra_attempt(self, st: dict[str, Any], retry_reason: str) -> bool:
+        if retry_reason != "consult_retry":
+            return False
+        return self._normal_attempt_failures(st) >= self.effective_max_attempts(st)
 
     def _history_entries(self, st: dict[str, Any]) -> list[dict[str, Any]]:
         hist = st.get("attempt_history")
@@ -343,7 +404,12 @@ class Coordinator:
             if last_failure in INFRA_FAILURE_TYPES and infra_failures > self.max_infra_retries():
                 return False, "max_infra_retries"
             return True, "consult_retry" if st.get("retry_source") == "consult" else "auto_retry"
-        if int(st.get("consult_extra_attempts_left") or 0) > 0:
+        pol = self.consult_policy()
+        if pol.get("mode") == "rounds":
+            total_cap = max_att + int(pol.get("max_rounds") or 0) * int(pol.get("extra_attempts") or 0)
+        else:
+            total_cap = max_att + int(pol.get("extra_attempts") or 0)
+        if int(st.get("consult_extra_attempts_left") or 0) > 0 and normal_failed < total_cap:
             return True, "consult_retry"
         return False, "max_attempts"
 
@@ -627,29 +693,125 @@ class Coordinator:
         except FileNotFoundError:
             pass
 
+    def _failed_attempt_numbers(self, st: dict[str, Any]) -> list[int]:
+        entries = self._history_entries(st)
+        failed: list[int] = []
+        for e in entries:
+            att = int(e.get("attempt") or 0)
+            if att <= 0:
+                continue
+            status = str(e.get("status") or "").lower()
+            ft = str(e.get("failure_type") or "").lower()
+            if status == "running":
+                continue
+            if not e.get("finished_at") and not ft:
+                continue
+            if status in ("solved", "abandoned", "needs_review", "waiting_target"):
+                continue
+            if ft in ("solved", "abandoned", "needs_review", "waiting_target"):
+                continue
+            if status in ("stuck", "partial") or ft:
+                failed.append(att)
+        if not failed:
+            # Legacy status without attempt_history: infer from attempts counter.
+            try:
+                att = max(0, int(st.get("attempts") or 0))
+            except (TypeError, ValueError):
+                att = 0
+            if att > 0 and str(st.get("status") or "") in ("stuck", "partial"):
+                failed.append(att)
+        return sorted(set(failed))
+
     def _maybe_auto_consult(self, cid: str, st: dict[str, Any]) -> bool:
-        """Escalate an exhausted non-solved challenge through the sanitized consult channel."""
-        if not self.auto_retry_enabled() or not self.consult_auto_enabled():
+        """Escalate a failed attempt through the sanitized consult channel.
+
+        Legacy mode (no new consult keys in config): only after normal attempts
+        are exhausted, matching auto_on_exhausted/consult_extra_attempts.
+        Multi-round mode (any new key present): after every failed attempt,
+        trigger when failed attempts since the last consult reach the configured
+        threshold and consult_rounds < max_consult_rounds.  Each round is
+        archived in status.consult_history and pending.jsonl is updated by
+        consult.py (answered/failed) for both manual and automatic calls.
+        """
+        if not self.auto_retry_enabled():
             return False
-        if st.get("status") not in ("stuck", "partial"):
+        pol = self.consult_policy()
+        if not pol.get("enabled"):
             return False
-        if st.get("auto_retry_scheduled"):
+        if str(st.get("status") or "") not in ("stuck", "partial"):
             return False
-        if st.get("consult_auto_attempted"):
+        if self._global_budget_reason(current_st=st, current_cid=cid):
             return False
-        can, reason = self._can_retry_status(cid, st)
-        if can:
-            return False
-        if reason not in ("max_attempts", "max_infra_retries"):
-            return False
+
         consult_cfg = self.cfg.get("consult") or {}
-        question = (
-            "I am solving an offline CTF challenge with repeated failed attempts. "
-            "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below. "
-            f"Last failure type: {st.get('last_failure_type') or reason}. "
-            f"Last error: {str(st.get('last_error') or '')[:300]}. "
-            f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
-        )
+        model = str(consult_cfg.get("model") or "").strip()
+        provider = str(consult_cfg.get("provider") or "").strip()
+        model_configured = bool(model)
+        history = [
+            dict(h)
+            for h in (st.get("consult_history") or [])
+            if isinstance(h, dict)
+        ]
+        try:
+            rounds_done = max(int(st.get("consult_rounds") or 0), len(history))
+        except (TypeError, ValueError):
+            rounds_done = len(history)
+        failed_attempts = self._failed_attempt_numbers(st)
+        latest_failed = max(failed_attempts) if failed_attempts else None
+
+        if pol.get("mode") == "legacy":
+            if st.get("consult_auto_attempted"):
+                return False
+            can_retry, reason = self._can_retry_status(cid, st)
+            if can_retry:
+                return False
+            if reason not in ("max_attempts", "max_infra_retries"):
+                return False
+            round_no = 1
+            max_rounds = 1
+            trigger_attempt = latest_failed if latest_failed is not None else max(1, int(st.get("attempts") or 1))
+            failed_since = len(failed_attempts)
+        else:
+            max_rounds = int(pol.get("max_rounds") or 0)
+            if max_rounds <= 0 or rounds_done >= max_rounds:
+                return False
+            if not model_configured and st.get("consult_model_unconfigured"):
+                return False
+            if latest_failed is None:
+                return False
+            last_trigger_attempt = 0
+            for h in history:
+                try:
+                    last_trigger_attempt = max(last_trigger_attempt, int(h.get("trigger_attempt") or 0))
+                except (TypeError, ValueError):
+                    pass
+            if last_trigger_attempt >= latest_failed:
+                return False
+            failed_since = sum(1 for a in failed_attempts if a > last_trigger_attempt)
+            threshold = int(pol.get("first") if not history else pol.get("between"))
+            if failed_since < max(1, threshold):
+                return False
+            trigger_attempt = latest_failed
+            round_no = rounds_done + 1
+
+        if pol.get("mode") == "legacy":
+            question = (
+                "I am solving an offline CTF challenge with repeated failed attempts. "
+                "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below. "
+                f"Last failure type: {st.get('last_failure_type') or 'max_attempts'}. "
+                f"Last error: {str(st.get('last_error') or '')[:300]}. "
+                f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
+            )
+        else:
+            question = (
+                f"Consultation round {round_no}/{max_rounds}: attempt #{trigger_attempt} failed "
+                f"(failure_type={st.get('last_failure_type') or 'unknown'}). "
+                "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below "
+                "and any previous consultant advice; avoid repeating already-failed ideas. "
+                f"Last error: {str(st.get('last_error') or '')[:300]}. "
+                f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
+            )
+
         cfg_path = self.config_path or self.cfg.get("_config_path")
         base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
         if cfg_path:
@@ -658,16 +820,16 @@ class Coordinator:
         try:
             req_res = subprocess.run(req_cmd, capture_output=True, text=True, timeout=60, cwd=str(HARNESS_DIR))
         except Exception as exc:
-            log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"request failed: {exc}")
+            err = f"request failed: {exc}"
+            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
+            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
             return False
         if req_res.returncode != 0:
-            log_event(
-                self.cfg,
-                "consult_error",
-                challenge_id=cid,
-                reason=(req_res.stderr or req_res.stdout or "request failed")[-500:],
-            )
+            err = (req_res.stderr or req_res.stdout or "request failed")[-500:]
+            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
+            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
             return False
+
         # Reload consult_request written by consult.py.
         current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
         cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
@@ -677,18 +839,95 @@ class Coordinator:
                 if line.startswith("request saved:"):
                     req_file = line.split(":", 1)[1].strip()
                     break
-        model_configured = bool(str(consult_cfg.get("model") or "").strip())
+        if not req_file:
+            err = "consult request file could not be resolved"
+            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
+            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
+            return False
+        prompt_file = cr.get("prompt_file")
+        sanitizer_report = cr.get("sanitizer_report")
+        try:
+            req_data = json.loads(Path(str(req_file)).read_text(encoding="utf-8"))
+            if isinstance(req_data, dict):
+                prompt_file = req_data.get("prompt_file") or prompt_file
+                sanitizer_report = req_data.get("sanitizer_report") or sanitizer_report
+        except Exception:
+            pass
+        try:
+            from consult import _update_request_record  # local import; consult imports common only
+
+            _update_request_record(
+                self.cfg,
+                Path(str(req_file)),
+                {
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "used_for_retry": False,
+                    "used_by_attempt": None,
+                },
+            )
+        except Exception:
+            pass
+
+        created_at = now_iso()
+        round_entry: dict[str, Any] = {
+            "round": round_no,
+            "trigger_attempt": trigger_attempt,
+            "failed_attempts_since_previous": failed_since,
+            "request_file": str(req_file),
+            "prompt_file": str(prompt_file) if prompt_file else None,
+            "sanitizer_report": sanitizer_report,
+            "status": "pending",
+            "created_at": created_at,
+            "used_for_retry": False,
+            "used_by_attempt": None,
+        }
+
+        def upsert_history(s: dict[str, Any], entry: dict[str, Any]) -> list[dict[str, Any]]:
+            hist = [h for h in (s.get("consult_history") or []) if isinstance(h, dict)]
+            hist = [h for h in hist if int(h.get("round") or 0) != round_no]
+            hist.append(dict(entry))
+            hist.sort(key=lambda h: int(h.get("round") or 0))
+            return hist
+
+        def mark_pending(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["consult_history"] = upsert_history(s, round_entry)
+            s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+            cr2 = dict(s.get("consult_request") or {})
+            cr2.update(
+                {
+                    "ts": created_at,
+                    "request_file": str(req_file),
+                    "prompt_file": str(prompt_file) if prompt_file else None,
+                    "status": "pending",
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "sanitizer_report": sanitizer_report,
+                }
+            )
+            s["consult_request"] = cr2
+
+        try:
+            update_status(self.cfg, cid, mark_pending)
+        except FileNotFoundError:
+            pass
+
         if not model_configured:
+            def apply_pending(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                s["consult_auto_attempted"] = True
+                s["consult_model_unconfigured"] = True
+                if pol.get("mode") == "legacy":
+                    s["auto_retry_scheduled"] = False
+                    s["next_retry_at"] = None
+                    s["auto_retry_exhausted"] = True
+                else:
+                    s["auto_retry_exhausted"] = not bool(s.get("auto_retry_scheduled"))
+                s["consult_retry"] = bool(s.get("auto_retry_scheduled"))
+
             try:
-                update_status(
-                    self.cfg,
-                    cid,
-                    lambda s: (
-                        s.__setitem__("consult_auto_attempted", True),
-                        s.__setitem__("auto_retry_scheduled", False),
-                        s.__setitem__("auto_retry_exhausted", True),
-                    ),
-                )
+                update_status(self.cfg, cid, apply_pending)
             except FileNotFoundError:
                 pass
             log_event(
@@ -696,100 +935,388 @@ class Coordinator:
                 "consult_pending",
                 challenge_id=cid,
                 request_file=req_file,
+                round=round_no,
                 reason="consult model not configured",
             )
             return False
+
         ask_cmd = base_cmd + ["ask", "--request", str(req_file)]
+        ask_timeout = int(consult_cfg.get("timeout_sec", 300) or 300) + 30
+        ask_started = time.monotonic()
+        ask_exc: str | None = None
+        ask_res: Any = None
         try:
             ask_res = subprocess.run(
                 ask_cmd,
                 capture_output=True,
                 text=True,
-                timeout=int(consult_cfg.get("timeout_sec", 300) or 300) + 30,
+                timeout=ask_timeout,
                 cwd=str(HARNESS_DIR),
             )
         except Exception as exc:
-            log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"ask failed: {exc}")
-            try:
-                update_status(self.cfg, cid, lambda s: s.__setitem__("consult_auto_attempted", True))
-            except FileNotFoundError:
-                pass
-            return False
+            ask_exc = f"ask failed: {exc}"
+            log_event(
+                self.cfg,
+                "consult_error",
+                challenge_id=cid,
+                round=round_no,
+                request_file=req_file,
+                reason=ask_exc,
+            )
+        ask_duration = round(time.monotonic() - ask_started, 2)
+
         current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
         cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
         response_file = cr.get("response_file")
+        if response_file and _norm_path_key_consult(response_file) != _norm_path_key_consult(req_file):
+            # consult.py merges same-request metadata, but keep defensive only when request matches.
+            response_file = response_file
+        returncode = getattr(ask_res, "returncode", None) if ask_res is not None else None
         advice = ""
-        if ask_res.returncode == 0 and response_file:
+        meta: dict[str, Any] = {}
+        if ask_res is not None and returncode == 0 and response_file:
             try:
                 advice = Path(str(response_file)).read_text(encoding="utf-8", errors="replace").strip()
             except Exception:
-                advice = (ask_res.stdout or "").strip()
-        if ask_res.returncode != 0 or not advice:
+                advice = (getattr(ask_res, "stdout", "") or "").strip()
+        if not advice and ask_exc is None and ask_res is not None and returncode == 0:
+            advice = (getattr(ask_res, "stdout", "") or "").strip()
+        if response_file:
             try:
-                update_status(self.cfg, cid, lambda s: s.__setitem__("consult_auto_attempted", True))
+                meta_path = Path(str(response_file)).with_suffix(".json")
+                loaded_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    meta = loaded_meta
+            except Exception:
+                meta = {}
+        duration_sec = meta.get("duration_sec", ask_duration)
+        model_used = meta.get("model") or model
+        provider_used = meta.get("provider") or provider
+        answered_at = meta.get("answered_at") or meta.get("ts") or now_iso()
+        stderr_text = (
+            ask_exc
+            or (getattr(ask_res, "stderr", "") if ask_res is not None else "")
+            or (getattr(ask_res, "stdout", "") if ask_res is not None else "")
+            or "consultant returned no advice"
+        )
+        if ask_exc is not None or ask_res is None or returncode != 0 or not advice:
+            err = str(stderr_text)[-500:]
+            # Ensure pending.jsonl is terminal even if the consult subprocess was
+            # killed by the outer timeout before it could update the row itself.
+            try:
+                from consult import update_pending_record
+
+                pend_updates: dict[str, Any] = {
+                    "status": "failed",
+                    "answered_at": answered_at,
+                    "returncode": returncode,
+                    "duration_sec": duration_sec,
+                    "model": model_used,
+                    "provider": provider_used,
+                    "error": err,
+                }
+                if response_file:
+                    pend_updates["response_file"] = str(response_file)
+                update_pending_record(self.cfg, str(req_file), pend_updates)
+            except Exception:
+                pass
+            try:
+                from consult import _update_request_record
+
+                _update_request_record(
+                    self.cfg,
+                    Path(str(req_file)),
+                    {
+                        "round": round_no,
+                        "trigger_attempt": trigger_attempt,
+                        "status": "failed",
+                        "response_file": str(response_file) if response_file else None,
+                        "answered_at": answered_at,
+                        "returncode": returncode,
+                        "duration_sec": duration_sec,
+                        "model": model_used,
+                        "provider": provider_used,
+                        "used_for_retry": False,
+                        "used_by_attempt": None,
+                    },
+                )
+            except Exception:
+                pass
+
+            def apply_failed(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                entry = dict(round_entry)
+                entry.update(
+                    {
+                        "status": "failed",
+                        "finished_at": answered_at,
+                        "response_file": str(response_file) if response_file else None,
+                        "returncode": returncode,
+                        "duration_sec": duration_sec,
+                        "model": model_used,
+                        "provider": provider_used,
+                        "error": err,
+                        "used_for_retry": False,
+                        "used_by_attempt": None,
+                    }
+                )
+                s["consult_history"] = upsert_history(s, entry)
+                s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+                s["consult_auto_attempted"] = True
+                s["consult_last_error"] = err
+                cr2 = dict(s.get("consult_request") or {})
+                cr2.update(
+                    {
+                        "request_file": str(req_file),
+                        "prompt_file": str(prompt_file) if prompt_file else None,
+                        "status": "failed",
+                        "round": round_no,
+                        "trigger_attempt": trigger_attempt,
+                        "response_file": str(response_file) if response_file else None,
+                        "answered_at": answered_at,
+                        "returncode": returncode,
+                        "duration_sec": duration_sec,
+                        "model": model_used,
+                        "provider": provider_used,
+                        "error": err,
+                        "used_for_retry": False,
+                    }
+                )
+                s["consult_request"] = cr2
+                if pol.get("mode") == "legacy":
+                    s["consult_retry"] = False
+                    s["auto_retry_exhausted"] = True
+                else:
+                    # Keep a normal auto-retry if one is already scheduled; otherwise stop cleanly.
+                    if not s.get("auto_retry_scheduled"):
+                        s["auto_retry_exhausted"] = True
+                        s["consult_retry"] = False
+
+            try:
+                update_status(self.cfg, cid, apply_failed)
             except FileNotFoundError:
                 pass
             log_event(
                 self.cfg,
                 "consult_error",
                 challenge_id=cid,
-                reason=(ask_res.stderr or "consultant returned no advice")[-500:],
+                round=round_no,
                 request_file=req_file,
+                reason=err,
+                request_file_pending=req_file,
             )
             return False
+
         advice = advice[:4000]
-        append_human_note(self.cfg, cid, "consultant advice: " + advice, marker="[consult]")
-        extra = self.consult_extra_attempts()
-        scheduled = extra > 0
-        retry_at = now_iso() if scheduled else None
+        append_human_note(
+            self.cfg,
+            cid,
+            f"consultant advice (round {round_no}): " + advice,
+            marker="[consult]",
+        )
+
+        if pol.get("mode") == "legacy":
+            extra = int(pol.get("extra_attempts") or 0)
+            scheduled = extra > 0
+            use_extra = scheduled
+            extra_left_to_set = max(int(current.get("consult_extra_attempts_left") or 0), extra) if scheduled else int(current.get("consult_extra_attempts_left") or 0)
+            retry_at = now_iso() if scheduled else None
+            normal_left = False
+        else:
+            normal_failed_now = self._normal_attempt_failures(current)
+            max_att = self.effective_max_attempts(current)
+            normal_left = normal_failed_now < max_att
+            extra_per = int(pol.get("extra_attempts") or 0)
+            max_r = int(pol.get("max_rounds") or 0)
+            total_cap = max_att + max_r * extra_per
+            current_extra = int(current.get("consult_extra_attempts_left") or 0)
+            scheduled = False
+            use_extra = False
+            extra_left_to_set = current_extra
+            retry_at = None
+            can_retry_now, reason_now = self._can_retry_status(cid, current)
+            if normal_left and can_retry_now:
+                scheduled = True
+                use_extra = False
+                if current.get("auto_retry_scheduled") and current.get("next_retry_at"):
+                    retry_at = current.get("next_retry_at")
+                else:
+                    retry_at = now_iso()
+                extra_left_to_set = current_extra
+            elif not normal_left:
+                remaining_cap = max(0, total_cap - normal_failed_now)
+                desired = min(extra_per, remaining_cap)
+                new_extra = min(max(current_extra, desired), remaining_cap)
+                if new_extra > 0:
+                    scheduled = True
+                    use_extra = True
+                    extra_left_to_set = new_extra
+                    retry_at = now_iso()
+
+        candidate_round = dict(round_entry)
+        candidate_round.update(
+            {
+                "status": "answered",
+                "answered_at": answered_at,
+                "finished_at": answered_at,
+                "response_file": str(response_file) if response_file else None,
+                "returncode": returncode,
+                "duration_sec": duration_sec,
+                "model": model_used,
+                "provider": provider_used,
+                "used_for_retry": scheduled,
+                "used_by_attempt": None,
+                "error": None,
+            }
+        )
 
         def apply_consult(s: dict[str, Any]) -> None:
             s = normalize_status(s)
+            s["consult_history"] = upsert_history(s, candidate_round)
+            s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+            existing_advice = str(s.get("consult_advice") or "").strip()
+            chunk = f"### Consult round {round_no}\n{advice}"
+            s["consult_advice"] = (
+                existing_advice + "\n\n" + chunk if existing_advice else chunk
+            )
             s["consult_auto_attempted"] = True
-            s["consult_advice"] = advice
-            s["consult_extra_attempts_left"] = max(int(s.get("consult_extra_attempts_left") or 0), extra)
-            s["consult_retry"] = scheduled
+            s.pop("consult_model_unconfigured", None)
+            s["consult_last_error"] = None
+            cr2 = dict(s.get("consult_request") or {})
+            cr2.update(
+                {
+                    "ts": answered_at,
+                    "request_file": str(req_file),
+                    "prompt_file": str(prompt_file) if prompt_file else None,
+                    "response_file": str(response_file) if response_file else None,
+                    "status": "answered",
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "answered_at": answered_at,
+                    "returncode": returncode,
+                    "duration_sec": duration_sec,
+                    "model": model_used,
+                    "provider": provider_used,
+                    "used_for_retry": scheduled,
+                    "used_by_attempt": None,
+                }
+            )
+            s["consult_request"] = cr2
             if scheduled:
+                s["consult_retry"] = True
                 s["auto_retry_scheduled"] = True
                 s["next_retry_at"] = retry_at
                 s["retry_source"] = "consult"
+                s["retry_uses_extra_attempt"] = bool(use_extra)
                 s["auto_retry_exhausted"] = False
-                s["priority"] = s.get("priority") if s.get("priority") is not None else None
+                s["consult_extra_attempts_left"] = int(extra_left_to_set)
+                s["consult_pending_round"] = round_no
                 s["next_strategy"] = (
                     "Consultant advice is available (see Consultant advice section / notes.md [consult]). "
                     "Try the suggested new direction; do not repeat prior failed methods."
                 )
             else:
-                s["auto_retry_exhausted"] = True
-            if isinstance(s.get("consult_request"), dict):
-                cr2 = dict(s["consult_request"])
-                cr2["status"] = "answered"
-                cr2["response_file"] = response_file
-                cr2["used_for_retry"] = scheduled
-                s["consult_request"] = cr2
+                s["consult_retry"] = False
+                s["retry_uses_extra_attempt"] = False
+                s["consult_pending_round"] = None
+                if not s.get("auto_retry_scheduled") or not normal_left:
+                    s["auto_retry_exhausted"] = True
 
         try:
             update_status(self.cfg, cid, apply_consult)
         except FileNotFoundError:
             pass
+        try:
+            from consult import _update_request_record
+
+            _update_request_record(
+                self.cfg,
+                Path(str(req_file)),
+                {
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "status": "answered",
+                    "response_file": str(response_file) if response_file else None,
+                    "answered_at": answered_at,
+                    "returncode": returncode,
+                    "duration_sec": duration_sec,
+                    "model": model_used,
+                    "provider": provider_used,
+                    "used_for_retry": scheduled,
+                    "used_by_attempt": None,
+                },
+            )
+        except Exception:
+            pass
         log_event(
             self.cfg,
             "consult_auto_answered",
             challenge_id=cid,
+            round=round_no,
+            trigger_attempt=trigger_attempt,
             request_file=req_file,
             response_file=response_file,
-            extra_attempts=extra,
+            extra_attempts=extra_left_to_set if scheduled else 0,
             retry_scheduled=scheduled,
+            retry_uses_extra_attempt=bool(use_extra),
         )
         if scheduled:
             log_event(
                 self.cfg,
                 "consult_extra_attempt_scheduled",
                 challenge_id=cid,
+                round=round_no,
                 retry_at=retry_at,
-                extra_attempts=extra,
+                extra_attempts=extra_left_to_set,
+                uses_extra_attempt=bool(use_extra),
             )
         return scheduled
+
+    def _mark_consult_round_failed(
+        self,
+        cid: str,
+        pol: dict[str, Any],
+        round_no: int,
+        trigger_attempt: int,
+        *,
+        error: str,
+        failed_since: int,
+    ) -> None:
+        finished_at = now_iso()
+
+        def mut(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            hist = [h for h in (s.get("consult_history") or []) if isinstance(h, dict)]
+            entry = {
+                "round": round_no,
+                "trigger_attempt": trigger_attempt,
+                "failed_attempts_since_previous": failed_since,
+                "status": "failed",
+                "created_at": finished_at,
+                "finished_at": finished_at,
+                "error": error,
+                "request_file": None,
+                "used_for_retry": False,
+                "used_by_attempt": None,
+            }
+            hist = [h for h in hist if int(h.get("round") or 0) != round_no]
+            hist.append(entry)
+            hist.sort(key=lambda h: int(h.get("round") or 0))
+            s["consult_history"] = hist
+            s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+            s["consult_auto_attempted"] = True
+            s["consult_last_error"] = error
+            if pol.get("mode") == "legacy":
+                s["auto_retry_exhausted"] = True
+                s["consult_retry"] = False
+            elif not s.get("auto_retry_scheduled"):
+                s["auto_retry_exhausted"] = True
+                s["consult_retry"] = False
+
+        try:
+            update_status(self.cfg, cid, mut)
+        except FileNotFoundError:
+            pass
 
     def next_retry_delay(self) -> float | None:
         """Return seconds until the earliest scheduled auto-retry, or None if none."""
@@ -1408,12 +1935,14 @@ class Coordinator:
                     s["auto_retry_scheduled"] = True
                     s["next_retry_at"] = _iso_from_ts(now_ts() + delay)
                     s["retry_source"] = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                    s["retry_uses_extra_attempt"] = self._retry_needs_extra_attempt(s, retry_reason)
                     s["auto_retry_exhausted"] = False
                     s["last_retry_reason"] = retry_reason
                 else:
                     s["auto_retry_scheduled"] = False
                     s["next_retry_at"] = None
                     s["retry_source"] = None
+                    s["retry_uses_extra_attempt"] = False
                     s["auto_retry_exhausted"] = retry_reason in (
                         "max_attempts",
                         "max_infra_retries",
@@ -1449,6 +1978,8 @@ class Coordinator:
             status=updated.get("status"),
             auto_retry_scheduled=updated.get("auto_retry_scheduled"),
         )
+        if updated.get("status") in ("stuck", "partial"):
+            self._maybe_auto_consult(cid, updated)
 
     def _mark_stuck(self, cid: str, reason: str) -> None:
         cleanup_sandbox(self.cfg, cid)
@@ -1871,12 +2402,14 @@ class Coordinator:
                         st["auto_retry_scheduled"] = True
                         st["next_retry_at"] = _iso_from_ts(now_ts() + delay)
                         st["retry_source"] = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                        st["retry_uses_extra_attempt"] = self._retry_needs_extra_attempt(st, retry_reason)
                         st["auto_retry_exhausted"] = False
                         st["last_retry_reason"] = retry_reason
                     else:
                         st["auto_retry_scheduled"] = False
                         st["next_retry_at"] = None
                         st["retry_source"] = None
+                        st["retry_uses_extra_attempt"] = False
                         st["auto_retry_exhausted"] = retry_reason in (
                             "max_attempts",
                             "max_infra_retries",
@@ -1919,7 +2452,7 @@ class Coordinator:
             auto_retry_scheduled=updated.get("auto_retry_scheduled"),
             next_retry_at=updated.get("next_retry_at"),
         )
-        if updated.get("status") in ("stuck", "partial") and not updated.get("auto_retry_scheduled"):
+        if updated.get("status") in ("stuck", "partial"):
             self._maybe_auto_consult(cid, updated)
 
     # ---------- scheduling ----------
@@ -2188,41 +2721,86 @@ class Coordinator:
             st["last_attempt_result_file"] = None
             st["last_exp_snapshot"] = None
             retry_source = st.get("retry_source")
+            consult_round_for_attempt = None
+            try:
+                pending_round = st.get("consult_pending_round")
+                if pending_round is not None:
+                    consult_round_for_attempt = int(pending_round)
+            except (TypeError, ValueError):
+                consult_round_for_attempt = None
             if retry_source == "consult":
-                st["consult_extra_attempts_left"] = max(0, int(st.get("consult_extra_attempts_left") or 0) - 1)
+                raw_use_extra = st.get("retry_uses_extra_attempt")
+                if raw_use_extra is None:
+                    uses_extra = int(st.get("consult_extra_attempts_left") or 0) > 0
+                else:
+                    uses_extra = bool(raw_use_extra)
+                if uses_extra:
+                    st["consult_extra_attempts_left"] = max(
+                        0, int(st.get("consult_extra_attempts_left") or 0) - 1
+                    )
                 st["consult_retry"] = False
+                st["retry_uses_extra_attempt"] = False
+            if consult_round_for_attempt is not None:
+                hist = [h for h in (st.get("consult_history") or []) if isinstance(h, dict)]
+                for h in hist:
+                    if int(h.get("round") or 0) == consult_round_for_attempt:
+                        h["used_by_attempt"] = attempt_no
+                        if not h.get("used_at"):
+                            h["used_at"] = st["started_at"]
+                st["consult_history"] = hist
+                st["consult_pending_round"] = None
+
             st["last_attempt_source"] = retry_source or ("initial" if attempt_no == 1 else "auto_retry")
             thinking = select_attempt_thinking(self.cfg, st, attempt_no)
             model = select_attempt_model(self.cfg, st, attempt_no)
             st["last_attempt_thinking"] = thinking
             st["last_attempt_model"] = model
-            upsert_attempt_history(
-                st,
-                {
-                    "attempt": attempt_no,
-                    "started_at": st["started_at"],
-                    "finished_at": None,
-                    "status": "running",
-                    "failure_type": None,
-                    "last_error": None,
-                    "summary": None,
-                    "next_steps": None,
-                    "flag_candidate": None,
-                    "rejected_flags": [],
-                    "tokens": 0,
-                    "duration_sec": None,
-                    "result_file": None,
-                    "exit_reason": None,
-                    "thinking": thinking,
-                    "model": model,
-                    "source": st["last_attempt_source"],
-                },
-            )
+            attempt_entry = {
+                "attempt": attempt_no,
+                "started_at": st["started_at"],
+                "finished_at": None,
+                "status": "running",
+                "failure_type": None,
+                "last_error": None,
+                "summary": None,
+                "next_steps": None,
+                "flag_candidate": None,
+                "rejected_flags": [],
+                "tokens": 0,
+                "duration_sec": None,
+                "result_file": None,
+                "exit_reason": None,
+                "thinking": thinking,
+                "model": model,
+                "source": st["last_attempt_source"],
+            }
+            if consult_round_for_attempt is not None:
+                attempt_entry["consult_round"] = consult_round_for_attempt
+            upsert_attempt_history(st, attempt_entry)
 
         try:
-            update_status(self.cfg, cid, mut)
+            updated_spawn = update_status(self.cfg, cid, mut)
         except Exception:
-            pass
+            updated_spawn = None
+        if updated_spawn is not None:
+            try:
+                hs = [h for h in (updated_spawn.get("consult_history") or []) if isinstance(h, dict)]
+                for h in reversed(hs):
+                    if int(h.get("used_by_attempt") or 0) == int(updated_spawn.get("attempts") or 0) and h.get("request_file"):
+                        from consult import _update_request_record
+
+                        _update_request_record(
+                            self.cfg,
+                            Path(str(h.get("request_file"))),
+                            {
+                                "used_for_retry": True,
+                                "used_by_attempt": int(h.get("used_by_attempt")),
+                                "used_at": h.get("used_at"),
+                            },
+                        )
+                        break
+            except Exception:
+                pass
         now_wall = now_ts()
         self.children[cid] = {
             "proc": proc,
@@ -2280,11 +2858,51 @@ class Coordinator:
         kill_orphan_worker_rpc_children(self.cfg, cid)
         clear_wrapup_request(self.cfg, cid)
         attempt_before = int(st_before.get("attempts") or 0)
+        kill_extra: dict[str, Any] = {"attempt": attempt_before} if attempt_before > 0 else {}
+        if child.get("wrapup_requested"):
+            stw = st_before.get("wrapup") if isinstance(st_before.get("wrapup"), dict) else {}
+            now_wall = now_ts()
+            deadline_epoch = child.get("wrapup_deadline_epoch") or stw.get("deadline_epoch")
+            deadline_iso = (
+                child.get("wrapup_deadline_iso")
+                or stw.get("deadline")
+                or self._ws_iso(float(deadline_epoch))
+                if deadline_epoch is not None
+                else stw.get("deadline")
+            )
+            abort_reason = (
+                f"coordinator wrapup deadline expired: {reason}"
+                if "stall" in str(reason).lower() or "timeout" in str(reason).lower() or "wrapup" in str(reason).lower()
+                else str(reason)
+            )
+            kill_extra["wrapup"] = {
+                "enabled": bool((self.cfg.get("worker") or {}).get("wrapup_enabled", True)),
+                "triggered": True,
+                "trigger": child.get("wrapup_trigger") or stw.get("trigger"),
+                "reason": child.get("wrapup_requested"),
+                "started_at": stw.get("started_at") or (
+                    self._ws_iso(float(child["wrapup_started_epoch"]))
+                    if child.get("wrapup_started_epoch") is not None
+                    else None
+                ),
+                "deadline": deadline_iso,
+                "deadline_epoch": deadline_epoch,
+                "grace_sec": stw.get("grace_sec") if stw.get("grace_sec") is not None else resolve_wrapup_limits(self.cfg).get("grace_sec"),
+                "deadline_extended": int(stw.get("deadline_extended") or 0),
+                "completed": bool(stw.get("completed")),
+                "timed_out": True,
+                "aborted": True,
+                "aborted_at": now_iso(),
+                "abort_reason": abort_reason,
+                "abort_kind": "coordinator_kill",
+            }
+            kill_extra["aborted_at"] = kill_extra["wrapup"]["aborted_at"]
+            kill_extra["abort_reason"] = abort_reason
         result_path, result_data = self.write_kill_result(
             cid,
             reason,
             returncode=proc.poll(),
-            extra={"attempt": attempt_before} if attempt_before > 0 else None,
+            extra=kill_extra or None,
         )
         log_event(
             self.cfg,
@@ -2316,11 +2934,18 @@ class Coordinator:
         else:
             rpc = bool(raw)
         wrap = bool(worker_cfg.get("wrapup_enabled", True))
-        try:
-            grace = max(0.0, float(worker_cfg.get("wrapup_grace_sec", 90) or 0))
-        except (TypeError, ValueError):
-            grace = 90.0
+        limits = resolve_wrapup_limits(self.cfg)
+        grace = float(limits.get("grace_sec") or 0.0)
         return (rpc and wrap and grace > 0), grace
+
+    def _ws_iso(self, epoch: float) -> str:
+        from datetime import datetime, timezone
+
+        return (
+            datetime.fromtimestamp(float(epoch), timezone.utc)
+            .astimezone()
+            .isoformat(timespec="seconds")
+        )
 
     def _sync_wrapup_deadline(
         self,
@@ -2330,47 +2955,109 @@ class Coordinator:
         now_mono: float,
         grace: float,
     ) -> None:
-        """Extend coordinator wrapup deadline while a tool call is still active."""
+        """Synchronize coordinator wrapup deadline with worker wall-clock state.
+
+        Both sides use explicit wall-clock deadline_epoch (and matching
+        deadline ISO) capped at wrapup_started + max_wait_sec (grace +
+        wrapup_tool_extend_max_sec unless wrapup_max_wait_sec overrides it).
+        """
         if not child.get("wrapup_requested"):
             return
-        current_deadline = float(child.get("wrapup_deadline") or 0.0)
-        # Respect a deadline extension reported by the worker itself.
+        limits = resolve_wrapup_limits(self.cfg)
+        max_wait = float(limits.get("max_wait_sec") or 0.0)
+        extend_max = float(limits.get("tool_extend_max_sec") or 0.0)
+        now_wall = now_ts()
         w = st.get("wrapup") if isinstance(st.get("wrapup"), dict) else {}
-        wd_epoch = parse_iso(w.get("deadline"))
+        status_started = w.get("started_epoch") or parse_iso(w.get("started_at"))
+        child_started = child.get("wrapup_started_epoch")
+        candidates_start: list[float] = []
+        for _x in (status_started, child_started):
+            if _x is None:
+                continue
+            try:
+                candidates_start.append(float(_x))
+            except (TypeError, ValueError):
+                continue
+        started_epoch: float | None = None
+        if candidates_start:
+            started_epoch = min(candidates_start)
+            child["wrapup_started_epoch"] = started_epoch
+        cap_epoch = started_epoch + max_wait if started_epoch is not None and max_wait > 0 else None
+
+        def _child_current_epoch() -> float:
+            raw = child.get("wrapup_deadline_epoch")
+            if raw is not None:
+                try:
+                    return float(raw)
+                except (TypeError, ValueError):
+                    pass
+            cur_mono = float(child.get("wrapup_deadline") or 0.0)
+            if cur_mono <= 0:
+                return 0.0
+            return now_wall + max(0.0, cur_mono - now_mono)
+
+        def _set_child_deadline(epoch: float) -> None:
+            if cap_epoch is not None:
+                epoch = min(epoch, cap_epoch)
+            child["wrapup_deadline_epoch"] = epoch
+            child["wrapup_deadline"] = now_mono + max(0.05, epoch - now_wall)
+            child["wrapup_deadline_iso"] = self._ws_iso(epoch)
+
+        # Respect a deadline reported by the worker (same wall-clock epoch), but
+        # never past the configured wrapup cap.
+        wd_epoch_raw = w.get("deadline_epoch")
+        wd_epoch: float | None = None
+        if wd_epoch_raw is not None:
+            try:
+                wd_epoch = float(wd_epoch_raw)
+            except (TypeError, ValueError):
+                wd_epoch = None
+        if wd_epoch is None:
+            wd_epoch = parse_iso(w.get("deadline"))
         if wd_epoch is not None:
-            remaining = wd_epoch - now_ts()
-            if remaining > 0:
-                candidate = now_mono + remaining
-                if candidate > current_deadline:
-                    child["wrapup_deadline"] = candidate
-                    current_deadline = candidate
+            if cap_epoch is not None:
+                wd_epoch = min(wd_epoch, cap_epoch)
+            current_epoch = _child_current_epoch()
+            if wd_epoch > current_epoch + 0.05:
+                _set_child_deadline(wd_epoch)
+
+        # Clamp any existing child deadline (from the initial coordinator
+        # request) to the same cap.
+        if cap_epoch is not None and _child_current_epoch() > cap_epoch:
+            _set_child_deadline(cap_epoch)
         if grace <= 0:
             return
         # Fallback: if an in-flight tool is emitting bookkeeping activity but
         # the status deadline has not been flushed yet, extend by the remaining
-        # grace after its last start/update event.
-        raw_started = child.get("started_epoch") or parse_iso(st.get("started_at")) or now_ts()
+        # grace after its last start/update event (ISO timestamps are
+        # second-resolution, so keep 1s of slack when status is absent).
+        raw_started = child.get("started_epoch") or parse_iso(st.get("started_at")) or now_wall
         try:
-            started_epoch = float(int(float(raw_started)))
+            started_attempt_epoch = float(int(float(raw_started)))
         except (TypeError, ValueError):
-            started_epoch = float(now_ts())
+            started_attempt_epoch = float(now_wall)
         try:
-            info = inspect_activity(challenge_dir(self.cfg, cid), since=started_epoch)
+            info = inspect_activity(challenge_dir(self.cfg, cid), since=started_attempt_epoch)
         except Exception:
             info = {}
         if not info.get("in_flight"):
             return
         last_epoch = float(info.get("last_tool_activity_ts") or 0.0)
         status_tool_epoch = parse_iso(st.get("last_tool_event_at")) or 0.0
-        if status_tool_epoch >= started_epoch:
+        if status_tool_epoch >= started_attempt_epoch:
             last_epoch = max(last_epoch, float(status_tool_epoch))
-        if last_epoch < started_epoch:
+        if last_epoch < started_attempt_epoch:
             return
-        silence = max(0.0, now_ts() - last_epoch)
-        if silence < grace:
-            candidate = now_mono + max(0.2, grace - silence) + 1.0
-            if candidate > current_deadline:
-                child["wrapup_deadline"] = candidate
+        silence = max(0.0, now_wall - last_epoch)
+        if silence >= grace:
+            return
+        candidate_epoch = last_epoch + grace + 1.0
+        if extend_max <= 0 and wd_epoch is not None:
+            return
+        if cap_epoch is not None:
+            candidate_epoch = min(candidate_epoch, cap_epoch)
+        if candidate_epoch > _child_current_epoch() + 0.05:
+            _set_child_deadline(candidate_epoch)
 
     def _request_graceful_wrapup(
         self, cid: str, child: dict[str, Any], reason: str, *, trigger: str
@@ -2379,19 +3066,31 @@ class Coordinator:
         graceful, grace = self._worker_wrapup_settings()
         if not graceful or child.get("wrapup_requested"):
             return False
+        limits = resolve_wrapup_limits(self.cfg)
+        max_wait = float(limits.get("max_wait_sec") or 0.0)
         now_mono = time.monotonic()
+        now_wall = now_ts()
         st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
-        deadline = now_mono + grace + 2.0
         phase = str(st.get("phase") or "")
         if phase == "wrapping_up":
             w = st.get("wrapup") if isinstance(st.get("wrapup"), dict) else {}
-            wd_epoch = parse_iso(w.get("deadline"))
-            if wd_epoch is not None:
-                deadline = now_mono + max(0.2, wd_epoch - now_ts())
+            started_epoch = w.get("started_epoch") or parse_iso(w.get("started_at")) or now_wall
+            deadline_epoch = w.get("deadline_epoch") or parse_iso(w.get("deadline")) or (float(started_epoch) + grace)
+            try:
+                deadline_epoch = float(deadline_epoch)
+                started_epoch = float(started_epoch)
+            except (TypeError, ValueError):
+                started_epoch = now_wall
+                deadline_epoch = now_wall + grace
+            if max_wait > 0:
+                deadline_epoch = min(deadline_epoch, started_epoch + max_wait)
             child["wrapup_requested"] = reason
             child["wrapup_trigger"] = trigger
             child["wrapup_kill_reason"] = reason
-            child["wrapup_deadline"] = deadline
+            child["wrapup_started_epoch"] = started_epoch
+            child["wrapup_deadline_epoch"] = deadline_epoch
+            child["wrapup_deadline_iso"] = self._ws_iso(deadline_epoch)
+            child["wrapup_deadline"] = now_mono + max(0.05, deadline_epoch - now_wall)
             log_event(
                 self.cfg,
                 "worker_wrapup_observed",
@@ -2399,16 +3098,32 @@ class Coordinator:
                 trigger=trigger,
                 reason=reason,
                 grace_sec=grace,
+                deadline=child["wrapup_deadline_iso"],
+                deadline_epoch=deadline_epoch,
             )
             return True
+        started_epoch = now_wall
+        deadline_epoch = now_wall + grace
+        if max_wait > 0:
+            deadline_epoch = min(deadline_epoch, started_epoch + max_wait)
         try:
-            write_wrapup_request(self.cfg, cid, reason, trigger=trigger)
+            write_wrapup_request(
+                self.cfg,
+                cid,
+                reason,
+                trigger=trigger,
+                deadline_epoch=deadline_epoch,
+                started_epoch=started_epoch,
+            )
         except Exception:
             return False
         child["wrapup_requested"] = reason
         child["wrapup_trigger"] = trigger
         child["wrapup_kill_reason"] = reason
-        child["wrapup_deadline"] = deadline
+        child["wrapup_started_epoch"] = started_epoch
+        child["wrapup_deadline_epoch"] = deadline_epoch
+        child["wrapup_deadline_iso"] = self._ws_iso(deadline_epoch)
+        child["wrapup_deadline"] = now_mono + max(0.05, deadline_epoch - now_wall)
         try:
             append_activity(
                 self.cfg,
@@ -2426,7 +3141,10 @@ class Coordinator:
             trigger=trigger,
             reason=reason,
             grace_sec=grace,
-            deadline_in_sec=round(grace + 2.0, 2),
+            deadline_in_sec=round(deadline_epoch - now_wall, 2),
+            deadline=child["wrapup_deadline_iso"],
+            deadline_epoch=deadline_epoch,
+            max_wait_sec=max_wait,
         )
         return True
 

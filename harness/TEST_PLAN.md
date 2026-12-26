@@ -5,7 +5,7 @@
 ## 0. 赛前必须执行的命令
 
 ```bash
-# 1) 离线全量回归（当前 168 tests；含原有 128 + 演练 28 + RUN4 回归 11 + 其他新增）
+# 1) 离线全量回归（当前 186 tests；含原有 128 + 演练 28 + RUN4 回归 11 + 其他新增）
 cd /home/calendar/code/ciscn/harness && ./run_tests.sh
 
 # 2) 环境预检（只读；重点确认 fail=0，warn 逐项理解）
@@ -42,13 +42,15 @@ python3 harness/ctl.py --json prune --dry-run
 | **并发写 status/JSONL/steer ack 丢更新或半截 JSON** | 新增多进程 4×15 更新压力 + 并发 JSON 读取、4×5 steer ack/队列写、4 个并发 `ctl note` + 4 个并发 `ctl steer` 进程 | 全部走 `common.update_status`（flock + 原子替换）与 `append_jsonl`（flock 追加）。若怀疑损坏：monitor/dashboard 会跳过不可解析 status 并正常显示其他题；从 `attempt_history`/`state/results`/`events.jsonl` 恢复诊断，不要手工并发改文件。 |
 | **steer 并发/重复消费/残留** | 现有 steer 消费/ack 不重发测试；新增 requeue/stop/abandon 清理 wrapup/steer、并发 ack | `ctl steer` 入队后运行中 RPC worker 消费并写 ack/status；非 RPC 或未运行保留 pending。人工 `requeue`/`stop`/`abandon` 会清掉旧连队列/ack/wrapup，避免指示泄漏到新 attempt。 |
 | **多次重试丢 `attempt_history` / needs_review 状态跳变** | 新增 3 次重试历史/归档测试、needs_review→ok→ok→fail→ok 幂等测试；现有 partial 子题/consult 重试测试 | `attempt_history` 按 attempt 累计不丢，旧结果归档 `results/<slug>.attempt<N>.json`；platform `flag-result` 幂等可反复确认/拒绝；needs_review 需人工确认，绝不伪造 flag。 |
+| **咨询 pending 长期不更新 / 失败超时卡调度** | `test_run5_fixes.ConsultPendingTests`（手工/自动 answered/failed、超时、并发锁、monitor 已答不显示）、`ConsultRoundPolicyTests`（首败即咨询、多轮上限、no-model 单次 pending、咨询失败仍正常重试、旧配置兼容、脱敏/advice 注入） | 看 `state/consult/pending.jsonl` 状态与 `status.consult_history`；answered/failed 不再显示 pending；模型未配置只留一次 pending，失败/超时不阻塞普通 retry；旧 `auto_on_exhausted` 配置保持原语义。 |
+| **wrapup deadline 与 abort 记录不一致 / 长工具拖延收尾** | `test_run5_fixes.Run5WrapupTests`（soft/hard/stall 触发 shared deadline、aborted_at/abort_reason、`wrapup_tool_extend_max_sec` cap、无工具正常 wrapup、coordinator 同步/cap） | worker/coordinator 使用同一 wall-clock `deadline_epoch`；cap 默认 `grace + wrapup_tool_extend_max_sec(240s)`；到达上限或 grace 仍 abort 并写 `abort_kind=tool_extend_cap`/`abort_reason`；需要更长可调 `wrapup_tool_extend_max_sec` 或 `wrapup_max_wait_sec`。 |
 | **SIGINT/SIGTERM**：coordinator 杀死在跑 worker / worker 留下容器 | 新增/现有 graceful shutdown、SIGKILL/SIGTERM 接管测试；新增 sandbox worker SIGTERM 测试（删容器、删临时 agent dir、写 result/signal/历史） | coordinator 收到 SIGTERM 只优雅退出，保留运行中 worker 供下次接管；worker 收到信号 abort RPC、`docker rm -f`、删临时 dir、写 result 后退出。当天不要手动 `kill -9` worker 组，优先 `ctl stop` 或重启 coordinator 接管。 |
 | **控制面输出损坏 / doctor 误报 / skill 命令失效** | 新增 corrupt status/超长事件日志/空 state monitor+dashboard 容错、ctl JSON 错误码、doctor 缺 consult/targets 仅 warn、skill 命令/路径/`--help` 契约检查 | 控制面均输出 JSON `{ok:...}`；doctor 缺 consult 模型/本地 targets 只 warn，不阻塞生产 remote。发现 skill 中命令路径不符先跑测试修复文档/脚本。 |
 | **单靶机共享 / 动态题误并行** | 现有 `test_control_plane.py` 共享单靶机拒绝/确认、脱敏 consult、policy 热加载 | 生产 remote 题坚持一题一实例、全队 2 槽；`ctl parallel` 仍只记录不支持并发，remote/local 未显式 `--allow-shared-target` 直接拒绝；consult 必须走脱敏通道。 |
 
 ## 2. 演练步骤（比赛前建议在临时目录/测试配置做一遍）
 
-1. `cd harness && ./run_tests.sh` 必须全绿（当前 168 tests，约 70s）。
+1. `cd harness && ./run_tests.sh` 必须全绿（当前 186 tests，约 90s）。
 2. `python3 harness/ctl.py --json doctor`：确认 `fail=0`；`policy`/`docker_daemon`/`sandbox_images`/`memory`/`disk`/`pi_cli`/`worker_model`/`state_dirs` 全部按预期 pass。
 3. 用临时 config + 临时 state/challenges（不要碰真实 state）启动一次 coordinator 并尝试再开第二个：
    - 第二个应退出并报 lock；`state/events.jsonl` 出现 `coordinator_lock_denied`；
@@ -60,6 +62,8 @@ python3 harness/ctl.py --json prune --dry-run
 ## 3. 测试文件对应关系
 
 - 原有 128 tests：`test_harness.py` / `test_auto_retry.py` / `test_run3_fixes.py` / `test_control_plane.py` / `test_rpc.py` / `test_sandbox.py` / `test_supervisor.py` / `test_dashboard*.py`。
+- RUN4 回归 11 tests：`tests/test_run4_fixes.py`。
+- RUN5 回归 18 tests：`tests/test_run5_fixes.py`（consult pending/multi-round/legacy+sanitizer、wrapup deadline/abort/tool cap、coordinator sync；另 `test_rpc.py` stall wrapup 用例改为稳健轮询超时）。
 - 新增 28 tests：`tests/test_drill.py`，按故障域分组：
   - `CoordinatorLockAndRecoveryTests`（锁/force/拒绝无关进程/恢复幂等）
   - `RpcAdoptionDrillTests`（SIGKILL/SIGTERM 重启接管）

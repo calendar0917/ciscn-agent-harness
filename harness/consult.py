@@ -8,11 +8,13 @@ config.toml before using `ask`. `sanitize` and `request` work without a model.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,6 +27,7 @@ from common import (
     atomic_write_json,
     challenge_dir,
     ensure_runtime_dirs,
+    file_lock,
     load_config,
     load_prompt,
     log_event,
@@ -187,8 +190,122 @@ def cmd_sanitize(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     return 0
 
 
+
+
+def _norm_path_key(value: Any) -> str:
+    try:
+        return str(Path(str(value)).resolve())
+    except Exception:
+        return str(value or "")
+
+
+def _update_request_record(cfg: dict[str, Any], req_path: Path, updates: dict[str, Any]) -> None:
+    """Persist response metadata into the request JSON (archive-friendly)."""
+    if not req_path.is_file():
+        return
+    try:
+        with file_lock(cfg, f"consult_req_{slug_of(req_path.stem)}"):
+            rec = json.loads(req_path.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                return
+            rec.update(updates)
+            atomic_write_json(req_path, rec)
+    except Exception:
+        pass
+
+
+def update_pending_record(
+    cfg: dict[str, Any],
+    request_file: Any,
+    updates: dict[str, Any],
+    *,
+    create_if_missing: bool = True,
+) -> bool:
+    """Update the matching pending.jsonl row in place under the JSONL file lock.
+
+    pending.jsonl is rewritten atomically (temp file + os.replace) while holding
+    the same adjacent .jsonl.lock used by append_jsonl(), so concurrent ask
+    completions / request appends never lose or corrupt rows.  Unrelated rows
+    (including legacy records without newer fields) are preserved verbatim.
+    """
+    base = path_cfg(cfg, "consultant_dir")
+    pending = base / "pending.jsonl"
+    base.mkdir(parents=True, exist_ok=True)
+    target_key = _norm_path_key(request_file)
+    lock_path = base / ".jsonl.lock"
+    with lock_path.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            raw_lines: list[str] = []
+            if pending.exists():
+                try:
+                    raw_lines = pending.read_text(encoding="utf-8").splitlines()
+                except Exception:
+                    raw_lines = []
+            out_lines: list[str] = []
+            matched = False
+            for raw in raw_lines:
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except Exception:
+                    out_lines.append(raw)
+                    continue
+                if not isinstance(rec, dict):
+                    out_lines.append(raw)
+                    continue
+                if target_key and _norm_path_key(rec.get("request_file")) == target_key:
+                    rec.update(updates)
+                    matched = True
+                out_lines.append(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+            if not matched and create_if_missing and target_key:
+                rec = {
+                    "ts": now_iso(),
+                    "request_file": str(request_file),
+                }
+                try:
+                    req_rec = json.loads(Path(str(request_file)).read_text(encoding="utf-8"))
+                    if isinstance(req_rec, dict):
+                        rec.setdefault("challenge_id", req_rec.get("challenge_id"))
+                        rec.setdefault("prompt_file", req_rec.get("prompt_file"))
+                        if req_rec.get("ts"):
+                            rec["request_ts"] = req_rec.get("ts")
+                except Exception:
+                    pass
+                rec.update(updates)
+                out_lines.append(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+            fd, tmp_name = tempfile.mkstemp(prefix=".pending.jsonl.", dir=str(base))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    if out_lines:
+                        f.write("\n".join(out_lines) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, pending)
+            finally:
+                try:
+                    os.unlink(tmp_name)
+                except FileNotFoundError:
+                    pass
+            return matched
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
 def _utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _unique_file_stem(directory: Path, stem: str, suffixes: tuple[str, ...]) -> str:
+    """Return a collision-free stem so same-second rounds never overwrite files."""
+    candidates = [stem]
+    n = 2
+    while any((directory / f"{cand}{suf}").exists() for cand in candidates for suf in suffixes):
+        cand = f"{stem}-{n}"
+        candidates = [cand]
+        n += 1
+    return candidates[-1]
 
 
 def _consult_paths(cfg: dict[str, Any]) -> tuple[Path, Path, Path]:
@@ -235,8 +352,9 @@ def create_request(
     base, req_dir, _ = _consult_paths(cfg)
     stamp = _utc_stamp()
     slug = slug_of(cid)
-    json_path = req_dir / f"{slug}-{stamp}.json"
-    txt_path = req_dir / f"{slug}-{stamp}.prompt.txt"
+    file_stem = _unique_file_stem(req_dir, f"{slug}-{stamp}", (".json", ".prompt.txt"))
+    json_path = req_dir / f"{file_stem}.json"
+    txt_path = req_dir / f"{file_stem}.prompt.txt"
     record = {
         "ts": now_iso(),
         "challenge_id": cid,
@@ -319,6 +437,118 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
+def _write_failed_response(
+    cfg: dict[str, Any],
+    *,
+    cid: str,
+    req_path: Path,
+    model: str,
+    provider: str,
+    duration: float,
+    error_text: str,
+    returncode: int | None,
+    timed_out: bool = False,
+) -> Path:
+    _, _, resp_dir = _consult_paths(cfg)
+    stamp = _utc_stamp()
+    resp_stem = _unique_file_stem(resp_dir, f"{slug_of(cid)}-{stamp}", (".md", ".json"))
+    resp_path = resp_dir / f"{resp_stem}.md"
+    resp_path.write_text(error_text, encoding="utf-8")
+    meta_path = resp_path.with_suffix(".json")
+    answered_at = now_iso()
+    atomic_write_json(
+        meta_path,
+        {
+            "ts": answered_at,
+            "answered_at": answered_at,
+            "challenge_id": cid,
+            "request_file": str(req_path),
+            "response_file": str(resp_path),
+            "model": model,
+            "provider": provider,
+            "status": "failed",
+            "returncode": returncode,
+            "duration_sec": duration,
+            "timed_out": bool(timed_out),
+            "stderr_tail": error_text[-2000:],
+        },
+    )
+    return resp_path
+
+
+def _finalize_consult_call(
+    cfg: dict[str, Any],
+    *,
+    cid: str,
+    req_path: Path,
+    model: str,
+    provider: str,
+    status: str,
+    response_file: Path | None,
+    returncode: int | None,
+    duration: float,
+    error_text: str = "",
+    timed_out: bool = False,
+) -> None:
+    answered_at = now_iso()
+    updates_pending: dict[str, Any] = {
+        "status": status,
+        "response_file": str(response_file) if response_file else None,
+        "answered_at": answered_at,
+        "returncode": returncode,
+        "duration_sec": duration,
+        "model": model,
+        "provider": provider,
+        "timed_out": bool(timed_out),
+    }
+    if error_text:
+        updates_pending["error"] = error_text[-2000:]
+    update_pending_record(cfg, str(req_path), updates_pending)
+    _update_request_record(
+        cfg,
+        req_path,
+        {
+            "status": status,
+            "response_file": str(response_file) if response_file else None,
+            "answered_at": answered_at,
+            "returncode": returncode,
+            "duration_sec": duration,
+            "model": model,
+            "provider": provider,
+            "timed_out": bool(timed_out),
+            "error": error_text[-2000:] if error_text else None,
+        },
+    )
+    req_key = _norm_path_key(req_path)
+
+    def mut(s: dict[str, Any]) -> None:
+        old = s.get("consult_request") if isinstance(s.get("consult_request"), dict) else {}
+        merged: dict[str, Any] = {}
+        if old and _norm_path_key(old.get("request_file")) == req_key:
+            merged.update(old)
+        merged.update(
+            {
+                "ts": answered_at,
+                "request_file": str(req_path),
+                "response_file": str(response_file) if response_file else None,
+                "status": status,
+                "answered_at": answered_at,
+                "returncode": returncode,
+                "duration_sec": duration,
+                "model": model,
+                "provider": provider,
+                "timed_out": bool(timed_out),
+                "error": error_text[-2000:] if error_text else None,
+            }
+        )
+        s["consult_request"] = merged
+
+    try:
+        update_status(cfg, cid, mut)
+    except FileNotFoundError:
+        pass
+
+
 def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     consult_cfg = cfg.get("consult") or {}
     model = str(consult_cfg.get("model") or "").strip()
@@ -381,23 +611,123 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        print(f"error: consultant call timed out after {timeout}s", file=sys.stderr)
+        duration = round(time.monotonic() - t0, 2)
+        err = f"consultant call timed out after {timeout}s"
+        resp_path = _write_failed_response(
+            cfg,
+            cid=cid,
+            req_path=req_path,
+            model=model,
+            provider=provider,
+            duration=duration,
+            error_text=err,
+            returncode=None,
+            timed_out=True,
+        )
+        append_jsonl(
+            path_cfg(cfg, "consultant_dir") / "responses.jsonl",
+            {
+                "ts": now_iso(),
+                "challenge_id": cid,
+                "request_file": str(req_path),
+                "response_file": str(resp_path),
+                "returncode": None,
+                "duration_sec": duration,
+                "status": "failed",
+                "timed_out": True,
+            },
+        )
+        _finalize_consult_call(
+            cfg,
+            cid=cid,
+            req_path=req_path,
+            model=model,
+            provider=provider,
+            status="failed",
+            response_file=resp_path,
+            returncode=None,
+            duration=duration,
+            error_text=err,
+            timed_out=True,
+        )
+        log_event(
+            cfg,
+            "consult_error",
+            challenge_id=cid,
+            request_file=str(req_path),
+            response_file=str(resp_path),
+            reason=err,
+            timed_out=True,
+        )
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        duration = round(time.monotonic() - t0, 2)
+        err = f"consultant call failed to start: {exc}"
+        resp_path = _write_failed_response(
+            cfg,
+            cid=cid,
+            req_path=req_path,
+            model=model,
+            provider=provider,
+            duration=duration,
+            error_text=err,
+            returncode=None,
+        )
+        append_jsonl(
+            path_cfg(cfg, "consultant_dir") / "responses.jsonl",
+            {
+                "ts": now_iso(),
+                "challenge_id": cid,
+                "request_file": str(req_path),
+                "response_file": str(resp_path),
+                "returncode": None,
+                "duration_sec": duration,
+                "status": "failed",
+            },
+        )
+        _finalize_consult_call(
+            cfg,
+            cid=cid,
+            req_path=req_path,
+            model=model,
+            provider=provider,
+            status="failed",
+            response_file=resp_path,
+            returncode=None,
+            duration=duration,
+            error_text=err,
+        )
+        log_event(
+            cfg,
+            "consult_error",
+            challenge_id=cid,
+            request_file=str(req_path),
+            response_file=str(resp_path),
+            reason=err,
+        )
+        print(f"error: {err}", file=sys.stderr)
         return 1
     duration = round(time.monotonic() - t0, 2)
     _, _, resp_dir = _consult_paths(cfg)
     stamp = _utc_stamp()
-    resp_path = resp_dir / f"{slug_of(cid)}-{stamp}.md"
+    resp_stem = _unique_file_stem(resp_dir, f"{slug_of(cid)}-{stamp}", (".md", ".json"))
+    resp_path = resp_dir / f"{resp_stem}.md"
     resp_path.write_text(proc.stdout or proc.stderr, encoding="utf-8")
     meta_path = resp_path.with_suffix(".json")
+    answered_at = now_iso()
+    outcome_status = "answered" if proc.returncode == 0 else "failed"
     atomic_write_json(
         meta_path,
         {
-            "ts": now_iso(),
+            "ts": answered_at,
+            "answered_at": answered_at,
             "challenge_id": cid,
             "request_file": str(req_path),
             "response_file": str(resp_path),
             "model": model,
             "provider": provider,
+            "status": outcome_status,
             "returncode": proc.returncode,
             "duration_sec": duration,
             "stderr_tail": (proc.stderr or "")[-2000:],
@@ -406,38 +736,46 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     append_jsonl(
         path_cfg(cfg, "consultant_dir") / "responses.jsonl",
         {
-            "ts": now_iso(),
+            "ts": answered_at,
             "challenge_id": cid,
             "request_file": str(req_path),
             "response_file": str(resp_path),
             "returncode": proc.returncode,
             "duration_sec": duration,
+            "model": model,
+            "provider": provider,
+            "status": outcome_status,
         },
     )
-    try:
-        update_status(
-            cfg,
-            cid,
-            lambda s: s.__setitem__(
-                "consult_request",
-                {
-                    "ts": now_iso(),
-                    "request_file": str(req_path),
-                    "response_file": str(resp_path),
-                    "status": "answered" if proc.returncode == 0 else "error",
-                },
-            ),
-        )
-    except FileNotFoundError:
-        pass
-    log_event(cfg, "consult_response", challenge_id=cid, response_file=str(resp_path), returncode=proc.returncode)
+    err_text = ""
+    if proc.returncode != 0:
+        err_text = proc.stderr or "consultant call failed"
+    _finalize_consult_call(
+        cfg,
+        cid=cid,
+        req_path=req_path,
+        model=model,
+        provider=provider,
+        status=outcome_status,
+        response_file=resp_path,
+        returncode=proc.returncode,
+        duration=duration,
+        error_text=err_text,
+    )
+    log_event(
+        cfg,
+        "consult_response",
+        challenge_id=cid,
+        response_file=str(resp_path),
+        returncode=proc.returncode,
+        status=outcome_status,
+    )
     if proc.returncode != 0:
         print(proc.stderr or "consultant call failed", file=sys.stderr)
         return proc.returncode
     print(proc.stdout)
     print(f"\n[response saved: {resp_path}]", file=sys.stderr)
     return 0
-
 
 def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     base = path_cfg(cfg, "consultant_dir")

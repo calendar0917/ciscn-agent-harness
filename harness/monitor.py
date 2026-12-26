@@ -907,17 +907,32 @@ def _build_alerts(
                 }
             )
 
-        # Consult pending.
+        # Consult pending / failed (answered requests are never shown as pending).
         cr = st.get("consult_request") if isinstance(st.get("consult_request"), dict) else None
-        if cr and str(cr.get("status") or "pending") in ("pending", "error"):
-            if not (cr.get("status") == "answered" and cr.get("response_file")):
+        if cr:
+            cr_status = str(cr.get("status") or "pending")
+            pending_path_chk = path_cfg(cfg, "consultant_dir") / "pending.jsonl"
+            pending_state = None
+            req_key = str(cr.get("request_file") or "")
+            if req_key:
+                for prec in read_jsonl(pending_path_chk):
+                    if str(prec.get("request_file") or "") == req_key:
+                        pending_state = str(prec.get("status") or "pending")
+            effective_cr_status = pending_state or cr_status
+            if effective_cr_status in ("pending", "error", "failed") and cr_status not in ("failed", "error"):
+                # Prefer the pending.jsonl terminal update over a stale status field.
+                if pending_state == "answered":
+                    effective_cr_status = "answered"
+            if effective_cr_status in ("pending", "error", "failed") and not (
+                effective_cr_status == "answered" and cr.get("response_file")
+            ):
                 alerts["consult_pending"].append(
                     {
                         "type": "consult_pending",
                         "challenge_id": cid,
                         "request_file": cr.get("request_file"),
                         "prompt_file": cr.get("prompt_file"),
-                        "status": cr.get("status") or "pending",
+                        "status": effective_cr_status,
                         "model_configured": consult_model_configured,
                         "suggestion": (
                             "configure [consult].provider/model to auto-ask, or answer manually via sanitized "

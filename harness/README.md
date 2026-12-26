@@ -285,7 +285,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -561,6 +561,11 @@ directly and to report outcomes only through the final structured JSON block.
   wrap-up instruction via RPC `steer` (fallback `prompt` with
   `streamingBehavior:"steer"`), enters `phase=wrapping_up`, and waits
   `[worker].wrapup_grace_sec` (default 90s) while still collecting events/usage.
+  Worker and coordinator share one wall-clock deadline (`result.wrapup.deadline`
+  + `deadline_epoch`, `started_at`/`started_epoch`); coordinator-requested
+  wrapup writes the same `deadline_epoch` into
+  `state/control/wrapup/<slug>.json`, worker status and result stay in sync on
+  extension, and expiry records `aborted_at` + `abort_reason` (+ `abort_kind`).
   The instruction tells the agent to stop exploring, append intermediate
   conclusions/next steps to `notes.md`, keep current scripts in `exp/` (an
   attempt snapshot is archived by coordinator), output the required fenced JSON
@@ -599,15 +604,24 @@ directly and to report outcomes only through the final structured JSON block.
   (even if notes changed), preventing hanging interactive commands from burning
   the whole wall budget.
 - On stall with RPC+wrapup enabled, coordinator writes a wrapup request file
-  `state/control/wrapup/<slug>.json` and waits `wrapup_grace_sec` (plus small
-  slack) instead of immediate kill; if the worker solves during wrapup it goes
-  through normal validation, otherwise worker records `stall` or coordinator
-  force-kills after the deadline. While a tool call is still in flight, worker
-  and coordinator extend the wrapup deadline on each tool start/update/end event
-  (grace is measured from the last tool activity, bounded by wall/hard timeout)
-  so the queued wrap-up steer can be consumed as soon as the tool finishes;
-  `result.wrapup.deadline_extended` / `status.wrapup.deadline_extended` record
-  how many times the deadline was extended. Force-kill path remains a complete cleanup:
+  `state/control/wrapup/<slug>.json` (including the shared wall-clock
+  `deadline_epoch`/`started_epoch`) and waits `wrapup_grace_sec` instead of
+  immediate kill; if the worker solves during wrapup it goes through normal
+  validation, otherwise worker records `stall` or coordinator force-kills after
+  the deadline. While a tool call is still in flight, worker and coordinator
+  extend the wrapup deadline on each tool start/update/end event (grace measured
+  from the last tool activity), but **capped** at
+  `wrapup_started + wrapup_grace_sec + [worker].wrapup_tool_extend_max_sec`
+  (default 240s; `wrapup_tool_extend_max_sec=0` disables tool extension, or
+  optional `[worker].wrapup_max_wait_sec` overrides total wrapping_up duration).
+  This prevents a single very long tool (e.g. 450s search) from indefinitely
+  delaying wrap-up: at the cap the normal grace/abort path stops the worker
+  even with an active tool and records `abort_kind="tool_extend_cap"` +
+  `abort_reason`; without tool activity the cap has no effect and normal
+  wrap-up completes within `wrapup_grace_sec`. `result.wrapup.deadline_extended`
+  / `status.wrapup.deadline_extended` record extension count, and the final
+  `result.wrapup.deadline` is frozen to the deadline that actually fired (no
+  late post-abort event extension). Force-kill path remains a complete cleanup:
   worker/pi process group terminated, sandbox `docker rm -f`, orphan host RPC
   child killed, temporary `/tmp/ciscn-sbx-pi-*` config dir removed, result JSON
   written with `"reason":"stall"`, `status.json`/`attempt_history` updated with
@@ -694,10 +708,13 @@ todo -> queued -> running -> solved | partial | stuck | waiting_target | abandon
                               +----------+--------+
                               auto_retry (backoff + priority boost, up to max_attempts)
 partial -> missing subquestions only -> auto_retry (same quota)
-stuck/partial at max_attempts -> consult escalation (if auto_on_exhausted)
-  consult pending (no model): stays stuck, event consult_pending
-  consult answered: append notes [consult] + grant consult_extra_attempts retry (higher priority)
-solved / abandoned / waiting_target / global budget -> no auto retry
+each failed attempt (stuck/partial etc.) -> optional multi-round consult escalation
+  (new [consult] policy: first_consult_after_failed_attempts / between / max_rounds)
+  consult pending (no model): one pending request, event consult_pending (no infinite retries)
+  consult answered: cumulative advice in notes/status + next normal attempt, or extra attempt
+  consult failed/timeout: explicit failed state/event, normal retry schedule continues
+legacy configs (no new consult keys): auto_on_exhausted only at max_attempts
+solved / abandoned / waiting_target / needs_review / global budget -> no auto retry
 ```
 
 - `[scheduling].auto_retry = true` retries ANY non-solved terminal state: worker
@@ -775,16 +792,56 @@ solved / abandoned / waiting_target / global budget -> no auto retry
 }
 ```
 
-Consult escalation (`[consult].auto_on_exhausted = true`): when a challenge
-reaches `max_attempts` still non-solved, coordinator automatically creates a
-sanitized request through `consult.py request` (never sends raw challenge
-identity/flag/target). If `[consult].provider/model` are configured it also runs
-`consult.py ask`; otherwise it only leaves the pending request and logs event
-`consult_pending`. On a valid response it appends the advice to `notes.md` with
-`[consult]` marker, stores `status.consult_advice`, and grants
-`[consult].consult_extra_attempts` (default 1) extra retry(ies) with higher
-scheduling priority committed to the next attempt prompt (`## Consultant
-advice`).
+Consult escalation (`[consult]`): the default shipped policy is **multi-round
+consult after failures**:
+
+- New keys (present in `harness/config.toml`):
+  - `auto_on_attempt_failure = true` (enable new policy)
+  - `first_consult_after_failed_attempts = 1` (default 1: first failed attempt
+    triggers round 1 immediately)
+  - `failed_attempts_between_consults = 1` (every subsequent N failed attempts
+    may trigger another round)
+  - `max_consult_rounds = 3` (hard cap of consult rounds per challenge)
+  - `extra_attempts_per_consult = 1` (max extra attempts available per
+    successful consult once normal attempts are exhausted; total attempts are
+    bounded by `max_attempts + max_consult_rounds * extra_attempts_per_consult`)
+- Trigger: every non-solved terminal attempt (`stuck`/`partial`; failure types
+  such as budget/stall/wall_timeout/flag_format_rejected/worker_reported_stuck;
+  never solved/abandoned/needs_review/waiting_target) evaluates failed attempts
+  since the last consult (keyed by attempt/trigger_attempt to avoid duplicate
+  triggering). Coordinator always creates the request through
+  `consult.py request` (sanitizer + notes excerpt; raw challenge
+  identity/flag/target never sent) and, if `[consult].provider/model` are
+  configured, runs `consult.py ask`.
+- Scheduling: advice is appended to `notes.md` with `[consult]` and accumulated
+  in `status.consult_advice` (cumulative, all rounds; injected into the next
+  attempt prompt via `## Consultant advice`, with `### Consult round N`).
+  If normal `max_attempts` remain, the next attempt is a normal retry (advice
+  still injected, extra quota not consumed); once exhausted,
+  `extra_attempts_per_consult` extra attempts may be granted (priority boosted
+  via `consult_priority_boost`). `status.consult_history` archives each round
+  (`round`, `trigger_attempt`, status, request/response files, `used_for_retry`,
+  `used_by_attempt`), and request JSON records `round`/`used_for_retry`/
+  `used_by_attempt`.
+- No model configured: creates **one** pending sanitized request and logs
+  `consult_pending`; `consult_model_unconfigured=true` prevents repeated pending
+  requests; normal retries still proceed according to quota but there is no
+  infinite consult retry. `consult failed/timeout` marks the round failed,
+  logs `consult_error`, updates pending/status, and does not block an already
+  scheduled normal retry.
+- Legacy compatibility: if a config has **none** of the new keys, coordinator
+  keeps the old behavior: one escalation only after normal attempts are
+  exhausted (`auto_on_exhausted`, default true) granting
+  `consult_extra_attempts` (default 1) extra retry(ies). If new keys exist but
+  `extra_attempts_per_consult` is omitted it falls back to
+  `consult_extra_attempts`; `auto_on_exhausted` is then ignored.
+- `pending.jsonl` lifecycle: `consult.py ask` (manual `consult.py`/`ctl consult
+  ask` and coordinator auto path) atomically updates the matching row under the
+  adjacent JSONL file lock to `answered` or `failed` with `response_file`,
+  `answered_at`, `returncode`, `duration_sec`, `model`, `provider`, and error
+  when failed; successful and failed request JSONs are also updated. Legacy
+  rows are preserved; `consult.py pending`, `ctl status`/monitor alerts and
+  dashboard no longer show answered requests as pending.
 
 Orphan workers / shutdown: on startup `recover_stale_running` checks
 `status.worker_pid`: if alive and its `/proc/<pid>/cmdline` matches worker.py/pi
@@ -828,8 +885,15 @@ In addition to legacy fields, status now maintains:
 - `infra_failures`: count of sandbox_infra failures (separate from normal quota)
 - `last_budget`: effective budget for the attempt
 - `last_result_file`, `last_attempt_result_file`, `last_exp_snapshot`
-- `consult_request`, `consult_advice`, `consult_auto_attempted`,
-  `consult_extra_attempts_left`, `consult_retry`
+- `consult_request`, `consult_advice` (cumulative across rounds),
+  `consult_auto_attempted`, `consult_extra_attempts_left`, `consult_retry`,
+  `consult_rounds`, `consult_history[]` (round/trigger_attempt/status/
+  request_file/response_file/used_for_retry/used_by_attempt),
+  `consult_pending_round`, `consult_model_unconfigured`, `retry_uses_extra_attempt`
+- wrapup runtime/result fields: `wrapup.deadline`/`deadline_epoch`,
+  `started_at`/`started_epoch`, `deadline_extended`, `extension_capped`,
+  `aborted_at`, `abort_reason`, `abort_kind`, plus top-level result
+  `aborted_at`/`abort_reason` on wrapup abort
 - `next_strategy`: concise hint derived from the last failure type
 - `status.container` remains as legacy alias for the current target lease.
 
@@ -1041,7 +1105,10 @@ new confidence/evidence fields are optional for old records).
   stall_sec, inflight_tool_max_sec (default 600),
   rpc_enabled (default true), session_dir (default `../state/sessions`),
   rpc_handshake_timeout_sec (default 30), wrapup_enabled (default true),
-  wrapup_grace_sec (default 90), max_cumulative_tokens (default 0 disabled),
+  wrapup_grace_sec (default 90), wrapup_tool_extend_max_sec (default 240;
+  tool-driven wrapup deadline cap = grace + extend max, 0 disables extension),
+  optional wrapup_max_wait_sec (overrides total wrapping_up duration),
+  max_cumulative_tokens (default 0 disabled),
   steer_poll_sec (default 1.0), heartbeat_interval_sec (default 5.0),
   heartbeat_activity_sec (default 30.0), status_update_interval_sec (default 0.25)
 - `[competition]` start_time (empty = no wave gating), wave_start_minutes
@@ -1060,7 +1127,12 @@ new confidence/evidence fields are optional for old records).
 - `[flag]` regex/prefix (per-challenge override in `metadata.flag_regex`/`flag_prefix`)
 - `[intake]` default wave by difficulty
 - `[consult]` provider/model/executable/thinking/timeout/keywords,
-  auto_on_exhausted (default true), consult_extra_attempts (default 1)
+  multi-round policy: auto_on_attempt_failure (default true when any new key
+  present), first_consult_after_failed_attempts (default 1),
+  failed_attempts_between_consults (default 1), max_consult_rounds (default 3),
+  extra_attempts_per_consult (default from consult_extra_attempts=1);
+  legacy-only configs use auto_on_exhausted (default true) +
+  consult_extra_attempts (default 1)
 - `[policy]` path (dynamic policy file, default `../state/policy.json`),
   max_parallel_attempts (placeholder default 1), optional pause_all default
 - `[orchestrator]` cursor_path, audit_log, targets_dir (local benchmark helper
@@ -1099,6 +1171,7 @@ session_dir = "../state/sessions"
 rpc_handshake_timeout_sec = 30
 wrapup_enabled = true
 wrapup_grace_sec = 90
+wrapup_tool_extend_max_sec = 240  # cap long-tool wrapup extension; 0 disables
 max_cumulative_tokens = 0
 steer_poll_sec = 1.0
 heartbeat_interval_sec = 5.0
@@ -1123,8 +1196,16 @@ global_max_tokens = 0
 global_max_wall_sec = 0
 
 [consult]
-auto_on_exhausted = true
-consult_extra_attempts = 1
+# Recommended default: consult after the first failed attempt, up to 3 rounds,
+# 1 extra attempt per consult after normal attempts are exhausted.
+auto_on_attempt_failure = true
+first_consult_after_failed_attempts = 1
+failed_attempts_between_consults = 1
+max_consult_rounds = 3
+extra_attempts_per_consult = 1
+# Legacy-only fallback (ignored when the new keys above are present):
+# auto_on_exhausted = true
+# consult_extra_attempts = 1
 thinking = "high"
 ```
 

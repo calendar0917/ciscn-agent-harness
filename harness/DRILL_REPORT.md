@@ -82,3 +82,27 @@
 新增测试 `harness/tests/test_run4_fixes.py`（11 个）：status 并发心跳保护与外部写入兼容、runtime 白名单、prompt 契约、默认配置、activity update 刷新、长工具 update 不误杀、无事件工具超时 stall、wrapup 工具运行中延后 deadline（worker + coordinator）、coordinator deadline 同步。
 
 最终结果：`./harness/run_tests.sh` **168 tests OK**（原 157 + 新增 11）；`python3 benchmark/2025-quals/import_2025.py --check` 仍通过。
+
+## 6. RUN5 后续修复记录（2026-12-26）
+
+针对 RUN5 暴露的问题做了离线修复（未跑真实题目/未调用真实模型，全部 fake/mock 测试）：
+
+1. **consult `pending.jsonl` 状态更新**
+   - `consult.py` 在 `ask` 成功/失败/超时路径统一更新匹配 pending 行：在现有相邻 `.jsonl.lock`（flock）下原子 rewrite，写入 `status=answered|failed`、`response_file`、`answered_at`、`returncode`、`duration_sec`、`model`、`provider`、`error`/`timed_out`；同时更新 request JSON 与 status `consult_request`。旧 pending 行保留兼容；`consult.py ask` 的同时修复了同一秒多轮 request/response 文件重名问题。
+   - `monitor.py` 的 `consult_pending` 告警兼容 failed/error 状态，并以 pending.jsonl 的 answered 状态覆盖陈旧 status，已答请求不再显示 pending。
+2. **wrapup deadline / abort 记录一致性**
+   - worker/coordinator 统一使用 wall-clock `deadline_epoch` + ISO `deadline`、`started_epoch`/`started_at`；coordinator 请求 wrapup 时把同一 `deadline_epoch/started_epoch` 写入 `state/control/wrapup/<slug>.json`，worker `start_wrapup` 采用该 deadline；扩展时同步 status/result/child deadline。
+   - grace 到期或 cap 到期 abort 时冻结 deadline（不再被 abort 后 drain 的迟到工具事件延长），写 `aborted_at`/`abort_reason`/`abort_kind` 到 result.wrapup、status.wrapup 及 result 顶层；coordinator 强杀结果也附 wrapup 信息。
+3. **长工具阻塞 wrapup 收尾**
+   - 新增 `[worker].wrapup_tool_extend_max_sec`（默认 240s；总上限 = `wrapup_grace_sec + wrapup_tool_extend_max_sec`；可选 `wrapup_max_wait_sec` 覆盖总 wrapup 等待）。`wrapup_tool_extend_max_sec=0` 表示不做工具驱动延长。到上限即使工具仍在输出也按正常 deadline/abort 路径收尾，记录 `abort_kind="tool_extend_cap"` 与原因；无工具活动时正常 wrapup 不受影响。
+4. **咨询策略重构（默认首败即咨询、多轮、最多 3 轮）**
+   - `[consult]` 新增 `auto_on_attempt_failure`、`first_consult_after_failed_attempts=1`、`failed_attempts_between_consults=1`、`max_consult_rounds=3`、`extra_attempts_per_consult=1`；保留真实模型配置 `provider=magpie, model=hanbao-party-gpt/gpt-6.3-astra, thinking=high`。
+   - 每次失败 attempt 后按上次咨询 trigger_attempt 计数（去重），达阈值且未超 max_rounds 即通过 sanitizer `consult.py request` + `ask`；普通 attempts 未耗尽时正常下一轮并注入累积 advice，耗尽后按 `extra_attempts_per_consult` 追加（总尝试上限 `max_attempts + max_consult_rounds * extra_attempts_per_consult`）。每轮存 `status.consult_history`（round/trigger_attempt/request/response/used_for_retry/used_by_attempt）并同步 request JSON；模型未配置只生成一次 pending；咨询失败/超时 status/round/pending 显式 failed 且不阻塞已排程的普通 retry。
+   - 旧配置兼容：配置中完全没有新 key 时仍按旧 `auto_on_exhausted`（耗尽后一次）+ `consult_extra_attempts` 语义工作；若存在新 key 但缺 `extra_attempts_per_consult` 则回退到 `consult_extra_attempts`。
+5. **flaky 测试与文档**
+   - `test_rpc.py` 的 `test_coordinator_stall_phase_aware_and_graceful_wrapup_solves` 改为在 20s 上限内轮询到 solved 语义结果，不再硬卡 8s；仍断言 solved/flag/wrapup events/no worker_killed。
+   - README/DASHBOARD/TEST_PLAN 已更新新策略、推荐参数、wrapup cap/字段与测试说明。
+
+新增测试 `harness/tests/test_run5_fixes.py`（18 个）覆盖：pending 手工/自动 answered/failed、超时、并发锁、monitor 展示、首败即咨询、多轮上限、between 阈值、无模型单次 pending、咨询失败不阻塞正常重试、extra/normal attempt 交互、累积 advice 注入、脱敏断言、旧配置兼容、shipped 配置默认；soft/hard/stall wrapup deadline 与 aborted_at/abort_reason 一致、长工具 cap abort、无工具正常 wrapup、coordinator deadline 共享/cap。
+
+最终结果：`./harness/run_tests.sh` **186 tests OK**（原 168 + RUN5 新增 18）。

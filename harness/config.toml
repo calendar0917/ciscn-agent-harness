@@ -152,8 +152,22 @@ rpc_handshake_timeout_sec = 30
 # structured JSON result and stop, then waits wrapup_grace_sec while still
 # collecting events/usage. If it returns a candidate flag in time it goes
 # through normal flag validation; otherwise the original failure class applies.
+# Worker and coordinator share the same wall-clock deadline (wrapup.deadline /
+# deadline_epoch, started_at/started_epoch) and on expiry record aborted_at +
+# abort_reason; a deadline extension is synchronized on both sides.
 wrapup_enabled = true
 wrapup_grace_sec = 90
+# Cap extra wrapup wait caused by an in-flight tool that keeps emitting
+# tool_execution_update events. Effective max wrapping_up wait = grace_sec +
+# wrapup_tool_extend_max_sec (default 240s; 0 disables tool-driven extension).
+# When the cap is reached the worker/coordinator still abort via the normal
+# grace/deadline path and record abort_reason/abort_kind=tool_extend_cap, so a
+# single very long command (e.g. a 450s ropper search) cannot indefinitely
+# delay wrap-up. Without tool activity this cap has no effect: normal wrap-up
+# completes in wrapup_grace_sec. Optional wrapup_max_wait_sec can override the
+# total wrapping_up duration from wrapup start.
+wrapup_tool_extend_max_sec = 240
+# wrapup_max_wait_sec = 330  # optional total cap (default grace+extend_max)
 # Optional cumulative-token guardrail across assistant turns (sum of each
 # message_end usage.totalTokens; pi usage is per-request, not session cumulative).
 # 0 disables. This is SEPARATE from max_tokens_per_attempt: that legacy budget
@@ -304,13 +318,32 @@ model = "hanbao-party-gpt/gpt-6.3-astra"
 executable = ""
 thinking = "high"
 timeout_sec = 300
-# Escalation layer: when a challenge reaches max_attempts still non-solved,
-# coordinator automatically creates a sanitized consult request via consult.py
-# and, if provider/model are configured, asks the strong model. Without a
-# configured model it only creates a pending request (event consult_pending).
+# --- Multi-round escalation after failed attempts (default policy) ----------
+# After each failed non-solved attempt (stuck/partial etc.; never solved,
+# abandoned, needs_review, waiting_target), coordinator can create a sanitized
+# request via consult.py request and, if provider/model are configured, ask the
+# strong model. first_consult_after_failed_attempts=1 means the first failed
+# attempt immediately triggers round 1; every subsequent
+# failed_attempts_between_consults failures may trigger another round until
+# max_consult_rounds is reached for that challenge. Advice is appended to
+# notes.md/status.consult_advice (cumulative), archived per round in
+# status.consult_history (round/request/response/used_for_retry/
+# used_by_attempt), and injected into the next attempt prompt. Extra attempts
+# are only granted after the normal attempt quota is exhausted, up to
+# extra_attempts_per_consult per successful consult and subject to the total
+# cap max_attempts + max_consult_rounds * extra_attempts_per_consult.
+auto_on_attempt_failure = true
+first_consult_after_failed_attempts = 1
+failed_attempts_between_consults = 1
+max_consult_rounds = 3
+extra_attempts_per_consult = 1
+# Legacy compatibility: only used when NONE of the new keys above are present
+# in a config. Then the old behavior applies: one escalation only after normal
+# attempts are exhausted (auto_on_exhausted), granting consult_extra_attempts
+# extra retry(ies). If new keys are present, auto_on_attempt_failure controls
+# the feature and extra_attempts_per_consult falls back to
+# consult_extra_attempts when omitted.
 auto_on_exhausted = true
-# Extra attempts granted when the consultant returns advice (one per exhausted
-# challenge; higher priority than normal retry). 0 disables the extra retry.
 consult_extra_attempts = 1
 # Terms stripped by the sanitizer (case-insensitive for ASCII words).
 keywords = [

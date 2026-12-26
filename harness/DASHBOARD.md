@@ -150,7 +150,7 @@ POST 状态码约定：
 - 所有 JSONL 读取带 mtime+size 缓存；activity/events 只读尾部；raw events 只读尾部且限制单行长度；不会全量加载巨大的 `state/logs/*.events.jsonl`。
 - 聊天记录从 `state/supervisor/chat.jsonl` 尾部读取，`version` 为文件 `mtime_ns:size` 哈希；兼容 `[supervisor].chat_path/inbox_path/status_path` 自定义路径（`--state-dir` 会同步覆盖到 `state/supervisor/`）。`chat.jsonl` 缺失/总管未启动时 `messages=[]`，`alive=false`，页面显示离线提示与历史空态。
 - 总管状态心跳 `state/supervisor/status.json`：`running && pid 存活 && heartbeat 未超过 [dashboard].supervisor_stale_sec` 视为在线；心跳时间不进入快照语义签名（避免每 2s 刷 SSE），只有在线状态/消息/提示变化才推送。
-- RPC worker 实时字段：`status.json` 新增 `phase`（`starting/waiting_model/streaming_model/tool_running/idle/wrapping_up/finished`）、`phase_since`、`heartbeat_at`、`last_event_at`、`last_token_at`、`last_tool`、`context_tokens`（最新一轮请求 usage.totalTokens）、`cumulative_tokens`（各轮 assistant message_end usage 求和；与 `tokens_total` 旧口径并存）、`attempt_cumulative_tokens`、`worker_mode`、`pi_session_id`/`pi_session_dir`/`pi_session_file`、`wrapup_reason`/`wrapup`、`steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`。Dashboard `/api/snapshot` 的 challenge summary 与 `/api/challenge/<cat>/<name>` 均原样透传这些字段（缺失时容错），不改变既有字段与 SSE 语义；`monitor.py` digest 的 challenge 信息与 slow_workers 告警也带 phase/心跳/token 字段。
+- RPC worker 实时字段：`status.json` 新增 `phase`（`starting/waiting_model/streaming_model/tool_running/idle/wrapping_up/finished`）、`phase_since`、`heartbeat_at`、`last_event_at`、`last_token_at`、`last_tool`、`context_tokens`（最新一轮请求 usage.totalTokens）、`cumulative_tokens`（各轮 assistant message_end usage 求和；与 `tokens_total` 旧口径并存）、`attempt_cumulative_tokens`、`worker_mode`、`pi_session_id`/`pi_session_dir`/`pi_session_file`、`wrapup_reason`/`wrapup`、`steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`。Dashboard `/api/snapshot` 的 challenge summary 与 `/api/challenge/<cat>/<name>` 均原样透传这些字段（缺失时容错），不改变既有字段与 SSE 语义；`monitor.py` digest 的 challenge 信息与 slow_workers 告警也带 phase/心跳/token 字段。 `wrapup` 现统一使用 wall-clock `started_at`/`started_epoch`、`deadline`/`deadline_epoch`、`deadline_extended`/`extension_capped`，abort 时带 `aborted_at`/`abort_reason`/`abort_kind`（与 coordinator deadline 同步；长工具最长 wrapup 等待受 `wrapup_grace_sec + wrapup_tool_extend_max_sec` 限制）。
 - steer 投递状态：`state/control/steer/<slug>.jsonl` 为队列，worker ack 在 `state/control/steer/<slug>.ack.json`（以及 status 的 steer 字段）；`ctl.py steer` 返回的 `pending_count`/`delivered_count` 读取 ack 合并后统计。
 - 可选 `[dashboard]` 配置（不写则用默认值）：
   - `notes_warn_sec = 300`、`notes_stale_sec = 900`
@@ -241,7 +241,12 @@ tmux attach -t ciscn
 
 - status.json 新增 `attempt_history`、`last_failure_type`、`auto_retry_scheduled`、
   `next_retry_at`、`retry_source`、`infra_failures`、`consult_request`/`consult_advice`、
-  `consult_extra_attempts_left` 等字段；dashboard 对缺失/老状态保持容错（读取时使用 `.get` 默认值）。
+  `consult_extra_attempts_left`、`consult_rounds`、`consult_history` 等字段；dashboard
+  对缺失/老状态保持容错（读取时使用 `.get` 默认值）。强模型咨询现在默认“首次失败后即可
+  咨询、最多 3 轮、每轮 advice 累积注入下轮 prompt”；`pending.jsonl` 行在手工/自动咨询
+  完成后更新为 `answered`/`failed`（含 response_file/answered_at/returncode/duration_sec/model），
+  monitor 的 `consult_pending` 告警与 `ctl status`/`consult.py pending` 不再把已答请求显示为 pending，
+  失败/超时会以 `failed` 状态显式展示且不阻塞调度。
 - `ops.py pending` 对将要自动重试的 stuck 标记 `auto_retry_scheduled=true`、
   `needs_human=false`、`next_retry_at`、`last_failure_type`；对低置信/疑似包装
   flag 输出 `type="needs_review"`（含 confidence/evidence/reason），等待人工用

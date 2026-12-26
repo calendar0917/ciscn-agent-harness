@@ -398,19 +398,38 @@ def wrapup_request_path(cfg: dict[str, Any], cid: str) -> Path:
 
 
 def write_wrapup_request(
-    cfg: dict[str, Any], cid: str, reason: str, *, trigger: str = "coordinator"
+    cfg: dict[str, Any],
+    cid: str,
+    reason: str,
+    *,
+    trigger: str = "coordinator",
+    deadline_epoch: float | None = None,
+    started_epoch: float | None = None,
 ) -> Path:
     path = wrapup_request_path(cfg, cid)
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(
-        path,
-        {
-            "challenge_id": cid,
-            "reason": str(reason or "wrapup requested"),
-            "trigger": str(trigger or "coordinator"),
-            "requested_at": now_iso(),
-        },
-    )
+    rec: dict[str, Any] = {
+        "challenge_id": cid,
+        "reason": str(reason or "wrapup requested"),
+        "trigger": str(trigger or "coordinator"),
+        "requested_at": now_iso(),
+    }
+    if deadline_epoch is not None:
+        try:
+            rec["deadline_epoch"] = float(deadline_epoch)
+            rec["deadline"] = (
+                datetime.fromtimestamp(float(deadline_epoch), timezone.utc)
+                .astimezone()
+                .isoformat(timespec="seconds")
+            )
+        except Exception:
+            pass
+    if started_epoch is not None:
+        try:
+            rec["started_epoch"] = float(started_epoch)
+        except Exception:
+            pass
+    atomic_write_json(path, rec)
     return path
 
 
@@ -1300,6 +1319,47 @@ def _meta_has(meta: dict[str, Any], key: str) -> bool:
     return key in meta and meta.get(key) is not None
 
 
+def resolve_wrapup_limits(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve wrapup grace and tool-extension limits from [worker].
+
+    The effective total wrapup wait is measured from wrapup start:
+      max_wait_sec = wrapup_max_wait_sec (if configured > 0)
+                     else grace_sec + wrapup_tool_extend_max_sec
+    Tool activity may extend the deadline to last_tool_activity + grace_sec,
+    but never past started_at + max_wait_sec.  A value of 0 for
+    wrapup_tool_extend_max_sec disables tool-driven extension (only the
+    initial grace applies).
+    """
+    worker_cfg = cfg.get("worker") or {}
+    try:
+        grace = max(0.0, float(worker_cfg.get("wrapup_grace_sec", 90) or 0))
+    except (TypeError, ValueError):
+        grace = 90.0
+    if "wrapup_tool_extend_max_sec" in worker_cfg:
+        try:
+            extend_max = max(0.0, float(worker_cfg.get("wrapup_tool_extend_max_sec")))
+        except (TypeError, ValueError):
+            extend_max = 240.0
+    else:
+        extend_max = 240.0
+    max_wait: float | None = None
+    raw_max_wait = worker_cfg.get("wrapup_max_wait_sec")
+    if raw_max_wait is not None:
+        try:
+            val = float(raw_max_wait)
+            if val > 0:
+                max_wait = val
+        except (TypeError, ValueError):
+            max_wait = None
+    if max_wait is None:
+        max_wait = grace + extend_max
+    return {
+        "grace_sec": grace,
+        "tool_extend_max_sec": extend_max,
+        "max_wait_sec": max(0.0, float(max_wait)),
+    }
+
+
 def resolve_attempt_limits(cfg: dict[str, Any], st: dict[str, Any], attempt: int | None = None) -> dict[str, Any]:
     """Resolve per-attempt budgets/timeouts with challenge metadata overrides.
 
@@ -1609,6 +1669,10 @@ def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
         st["next_strategy"] = None
     if "consult_advice" not in st:
         st["consult_advice"] = None
+    if "consult_rounds" not in st or st.get("consult_rounds") is None:
+        st["consult_rounds"] = 0
+    if not isinstance(st.get("consult_history"), list):
+        st["consult_history"] = []
     if "tokens_total" not in st or st.get("tokens_total") is None:
         st["tokens_total"] = int((st.get("last_usage") or {}).get("totalTokens") or 0) if isinstance(st.get("last_usage"), dict) else 0
     return st
