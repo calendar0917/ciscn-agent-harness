@@ -379,7 +379,7 @@ refusal_retries = 2
 # Any broker failure/timeout/leak falls back to the deterministic sanitized
 # text. Audit trace (including trace.fallback=true on every fallback) is stored
 # under state/consult/broker/ and in request.broker.
-broker_enabled = false
+broker_enabled = true
 # Empty broker_provider/broker_model/broker_thinking inherit [pi] values.
 broker_provider = ""
 broker_model = ""
