@@ -17,12 +17,14 @@ import concurrent.futures
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -74,6 +76,9 @@ from common import (
     path_cfg,
     read_disk_free_mb,
     read_jsonl,
+    recompute_root_token_totals,
+    root_main_cumulative_tokens,
+    root_main_tokens_total,
     read_meminfo_available_mb,
     resolve_attempt_limits,
     resolve_wrapup_limits,
@@ -102,6 +107,89 @@ from common import (
 HARNESS_DIR = Path(__file__).resolve().parent
 WORKER_SCRIPT = HARNESS_DIR / "worker.py"
 CONSULT_SCRIPT = HARNESS_DIR / "consult.py"
+
+
+class _ConsultCancelled(Exception):
+    """Raised when a background consult subprocess is interrupted."""
+
+
+def _terminate_proc_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+        if pgid != os.getpgrp():
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=0.3)
+    except Exception:
+        try:
+            pgid = os.getpgid(proc.pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None), getattr(proc, "stdin", None)):
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+
+def _run_subprocess_cancellable(
+    cmd: list[str],
+    *,
+    timeout: float,
+    cwd: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run compatible helper that can be interrupted cooperatively."""
+    if cancel_event is None:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+    if cancel_event.is_set():
+        raise _ConsultCancelled("consult interrupted")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd is not None else None,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + max(0.01, float(timeout))
+    while True:
+        if cancel_event.is_set():
+            _terminate_proc_group(proc)
+            raise _ConsultCancelled("consult interrupted")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_proc_group(proc)
+            try:
+                out, err = proc.communicate(timeout=0.5)
+            except Exception:
+                out, err = "", ""
+            raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+        try:
+            out, err = proc.communicate(timeout=min(0.1, remaining))
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _norm_path_key_consult(value: Any) -> str:
@@ -197,6 +285,10 @@ class Coordinator:
         self._disk_free_mb_cache: float | None = None
         self._disk_low_state = False
         self._disk_blocked_last_schedule = False
+        self._consult_tasks: dict[str, dict[str, Any]] = {}
+        self._consult_task_ids: dict[str, str] = {}
+        self._consult_queue: queue.Queue[tuple[str, str, Any]] = queue.Queue()
+        self._stopping = False
         self._init_db()
 
     # ---------- retry / strategy / consult helpers ----------
@@ -254,6 +346,165 @@ class Coordinator:
     def _consult_cfg(self) -> dict[str, Any]:
         c = self.cfg.get("consult")
         return c if isinstance(c, dict) else {}
+
+    def _consult_request_timeout(self) -> float:
+        try:
+            from consult import effective_request_timeout_sec
+
+            return float(effective_request_timeout_sec(self.cfg))
+        except Exception:
+            return 60.0
+
+    def _consult_ask_timeout(self) -> float:
+        try:
+            from consult import effective_ask_timeout_sec
+
+            return float(effective_ask_timeout_sec(self.cfg))
+        except Exception:
+            try:
+                base = float(self._consult_cfg().get("timeout_sec", 300) or 300)
+            except (TypeError, ValueError):
+                base = 300.0
+            return base + 30.0
+
+    def _consult_task_pending(self, cid: str) -> bool:
+        task = self._consult_tasks.get(cid)
+        return bool(task and not task.get("done"))
+
+    def _mark_consult_in_progress(self, cid: str, round_no: int | None, kind: str) -> None:
+        def mut(s: dict[str, Any]) -> None:
+            s["consult_in_progress"] = True
+            s["consult_in_progress_round"] = round_no
+            s["consult_in_progress_kind"] = kind
+            s["consult_in_progress_started_at"] = now_iso()
+
+        try:
+            update_status(self.cfg, cid, mut)
+        except Exception:
+            pass
+
+    def _clear_consult_in_progress(self, cid: str, round_no: int | None = None) -> None:
+        def mut(s: dict[str, Any]) -> None:
+            s.pop("consult_in_progress", None)
+            s.pop("consult_in_progress_round", None)
+            s.pop("consult_in_progress_kind", None)
+            s.pop("consult_in_progress_started_at", None)
+
+        try:
+            update_status(self.cfg, cid, mut)
+        except Exception:
+            pass
+
+    def _start_consult_task(
+        self,
+        cid: str,
+        *,
+        kind: str,
+        round_no: int | None,
+        run_fn: Any,
+        apply_fn: Any,
+    ) -> bool:
+        """Start one background consult task for a challenge (main-thread apply)."""
+        if self._consult_task_pending(cid):
+            return False
+        task_id = f"{cid}:{time.time_ns()}"
+        cancel_event = threading.Event()
+        record: dict[str, Any] = {
+            "id": task_id,
+            "cid": cid,
+            "kind": kind,
+            "round_no": round_no,
+            "cancel_event": cancel_event,
+            "apply_fn": apply_fn,
+            "started_at": now_iso(),
+            "done": False,
+        }
+        self._consult_tasks[cid] = record
+        self._consult_task_ids[task_id] = cid
+        self._mark_consult_in_progress(cid, round_no, kind)
+
+        def _target() -> None:
+            try:
+                result = run_fn(cancel_event)
+            except _ConsultCancelled as exc:
+                self._consult_queue.put(("cancelled", task_id, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - surfaced on main thread
+                self._consult_queue.put(("error", task_id, exc))
+            else:
+                self._consult_queue.put(("ok", task_id, result))
+
+        th = threading.Thread(target=_target, name=f"consult-{kind}-{slug_of(cid)}", daemon=True)
+        record["thread"] = th
+        th.start()
+        return True
+
+    def _poll_consult_tasks(self) -> int:
+        """Apply completed background consult results on the main thread."""
+        processed = 0
+        while True:
+            try:
+                status, task_id, payload = self._consult_queue.get_nowait()
+            except queue.Empty:
+                break
+            cid = self._consult_task_ids.pop(task_id, None)
+            if cid is None:
+                continue
+            task = self._consult_tasks.pop(cid, None)
+            if task is None:
+                continue
+            task["done"] = True
+            self._clear_consult_in_progress(cid, task.get("round_no"))
+            processed += 1
+            if status == "cancelled" or self._stopping:
+                try:
+                    log_event(
+                        self.cfg,
+                        "consult_interrupted",
+                        challenge_id=cid,
+                        round=task.get("round_no"),
+                        kind=task.get("kind"),
+                        reason=str(payload or "coordinator shutdown"),
+                    )
+                except Exception:
+                    pass
+                continue
+            apply_fn = task.get("apply_fn")
+            if not callable(apply_fn):
+                continue
+            error = payload if status == "error" else None
+            result = None if status == "error" else payload
+            try:
+                apply_fn(result, error)
+            except Exception as exc:
+                try:
+                    log_event(
+                        self.cfg,
+                        "consult_apply_error",
+                        challenge_id=cid,
+                        round=task.get("round_no"),
+                        kind=task.get("kind"),
+                        error=str(exc)[:500],
+                    )
+                except Exception:
+                    pass
+        return processed
+
+    def _shutdown_consult_tasks(self, reason: str = "shutdown", wait_sec: float = 1.0) -> int:
+        tasks = list(self._consult_tasks.items())
+        for _cid, task in tasks:
+            ev = task.get("cancel_event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            task["cancelled"] = True
+        deadline = time.monotonic() + max(0.0, float(wait_sec))
+        for _cid, task in tasks:
+            th = task.get("thread")
+            if isinstance(th, threading.Thread) and th.is_alive():
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                th.join(timeout=remain)
+        return len(tasks)
 
     def consult_models(self) -> list[dict[str, Any]]:
         try:
@@ -711,6 +962,71 @@ class Coordinator:
             return entries[-1].get("failure_type")
         return st.get("last_failure_type")
 
+    def _run_wall_clock_path(self) -> Path:
+        return path_cfg(self.cfg, "state_dir") / "coordinator" / "started_at"
+
+    def _ensure_run_wall_clock(self) -> float:
+        """Persist/return the coordinator run wall-clock start (ISO file).
+
+        Used only when [competition].start_time is empty so global_max_wall_sec
+        measures real elapsed wall time (not summed per-challenge elapsed, which
+        parallel challenges/branches would multiply). The value persists across
+        coordinator restarts for the same run; use reset_run_wall_clock() (CLI:
+        `coordinator.py reset-run-clock`) or delete the file to start a new run.
+        """
+        path = self._run_wall_clock_path()
+        with file_lock(self.cfg, "coordinator_run_wall_clock"):
+            ts: float | None = None
+            if path.is_file():
+                try:
+                    ts = parse_iso(path.read_text(encoding="utf-8").strip())
+                except Exception:
+                    ts = None
+            if ts is None:
+                now = now_iso()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(now + "\n", encoding="utf-8")
+                os.replace(tmp, path)
+                try:
+                    log_event(
+                        self.cfg,
+                        "run_wall_clock_started",
+                        started_at=now,
+                        path=str(path),
+                    )
+                except Exception:
+                    pass
+                ts = parse_iso(now) or now_ts()
+            return float(ts)
+
+    def reset_run_wall_clock(self, reason: str = "operator reset") -> dict[str, Any]:
+        path = self._run_wall_clock_path()
+        old = None
+        if path.is_file():
+            try:
+                old = path.read_text(encoding="utf-8").strip()
+            except Exception:
+                old = None
+        now = now_iso()
+        with file_lock(self.cfg, "coordinator_run_wall_clock"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(now + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        try:
+            log_event(
+                self.cfg,
+                "run_wall_clock_reset",
+                old_started_at=old,
+                started_at=now,
+                reason=reason,
+                path=str(path),
+            )
+        except Exception:
+            pass
+        return {"old_started_at": old, "started_at": now, "path": str(path)}
+
     def _global_budget_reason(self, current_st: dict[str, Any] | None = None, current_cid: str | None = None) -> str | None:
         sched = self._sched_cfg()
         max_tokens = sched.get("global_max_tokens", sched.get("global_token_budget", 0))
@@ -736,18 +1052,18 @@ class Coordinator:
         if max_wall > 0:
             comp = self.cfg.get("competition") or {}
             start_ts = parse_iso(comp.get("start_time"))
-            if start_ts is not None:
-                elapsed = max(0.0, now_ts() - start_ts)
-            else:
-                elapsed = 0.0
-                for st in self.all_statuses():
-                    if current_cid and st.get("id") == current_cid:
-                        continue
-                    elapsed += float(st.get("total_elapsed_sec") or st.get("elapsed_sec") or 0)
-                if current_st is not None:
-                    elapsed += float(current_st.get("total_elapsed_sec") or current_st.get("elapsed_sec") or 0)
+            source = "competition.start_time"
+            if start_ts is None:
+                # No competition start: use the persisted coordinator run start
+                # (real wall clock; parallel attempts/branches do not amplify it).
+                start_ts = self._ensure_run_wall_clock()
+                source = "coordinator.started_at"
+            elapsed = max(0.0, now_ts() - start_ts)
             if elapsed >= max_wall:
-                return f"global wall budget exhausted ({elapsed:.0f}s >= {max_wall:g}s)"
+                return (
+                    f"global wall budget exhausted ({elapsed:.0f}s >= {max_wall:g}s; "
+                    f"source={source})"
+                )
         return None
 
     def _can_retry_status(self, cid: str, st: dict[str, Any]) -> tuple[bool, str]:
@@ -989,6 +1305,8 @@ class Coordinator:
         """
         prev_total = 0
         for e in self._history_entries(st):
+            if e.get("branch_id"):
+                continue
             try:
                 att = int(e.get("attempt") or 0)
             except (TypeError, ValueError):
@@ -1000,7 +1318,8 @@ class Coordinator:
                     prev_total = max(prev_total, int(e.get("tokens_total") or 0))
                 except (TypeError, ValueError):
                     pass
-        status_total = max(0, int(st.get("tokens_total") or 0))
+        # Main-attempt token total only (exclude static branch aggregate).
+        status_total = max(0, root_main_tokens_total(st))
         delta = max(0, status_total - prev_total)
         usage_tokens = usage_total(usage)
         if usage_tokens <= 0 and isinstance(st.get("last_usage"), dict):
@@ -1029,7 +1348,8 @@ class Coordinator:
             prev = next((e for e in st.get("attempt_history") or [] if isinstance(e, dict) and int(e.get("attempt") or 0) == attempt_no), {})
             usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
             tokens, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
-            st["tokens_total"] = new_total
+            st["tokens_total_main"] = new_total
+            recompute_root_token_totals(st)
             if usage_total(usage) > 0:
                 st["last_usage"] = usage
             entry = {
@@ -1119,6 +1439,7 @@ class Coordinator:
         round_no: int,
         base_cmd: list[str],
         ask_timeout: float,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Create one sanitized request for a consultant and ask it (isolated)."""
         name = str(model.get("name") or "consultant")
@@ -1159,9 +1480,14 @@ class Coordinator:
             req_cmd += ["--focus", focus]
         t0 = time.monotonic()
         try:
-            req_res = subprocess.run(
-                req_cmd, capture_output=True, text=True, timeout=60, cwd=str(HARNESS_DIR)
+            req_res = _run_subprocess_cancellable(
+                req_cmd,
+                timeout=self._consult_request_timeout(),
+                cwd=HARNESS_DIR,
+                cancel_event=cancel_event,
             )
+        except _ConsultCancelled:
+            raise
         except Exception as exc:
             result["error"] = f"request failed: {exc}"
             result["duration_sec"] = round(time.monotonic() - t0, 2)
@@ -1193,9 +1519,14 @@ class Coordinator:
         ask_started = time.monotonic()
         timed_out_outer = False
         try:
-            ask_res = subprocess.run(
-                ask_cmd, capture_output=True, text=True, timeout=ask_timeout, cwd=str(HARNESS_DIR)
+            ask_res = _run_subprocess_cancellable(
+                ask_cmd,
+                timeout=ask_timeout,
+                cwd=HARNESS_DIR,
+                cancel_event=cancel_event,
             )
+        except _ConsultCancelled:
+            raise
         except subprocess.TimeoutExpired:
             timed_out_outer = True
             ask_res = None
@@ -1285,12 +1616,50 @@ class Coordinator:
             if not response_file:
                 response_file = req_after.get("response_file") or meta.get("response_file")
         rc = getattr(ask_res, "returncode", None) if ask_res is not None else None
-        if status == "answered" and (not advice or self._consult_refused(advice)):
+        meta_refused = bool(
+            meta.get("refusal_detected")
+            or meta.get("partial_refusal")
+            or str(meta.get("refusal_kind") or "") == "provider_filter"
+            or str(req_after.get("refusal_kind") or "") == "provider_filter"
+        )
+        if status == "answered" and (not advice or meta_refused or self._consult_refused(advice)):
+            if not meta_refused and advice and not self._consult_refused(advice):
+                pass
             status = "refused"
-            result["error"] = "consultant refused or returned empty advice"
+            result["error"] = "consultant refused or returned empty/filtered advice"
         elif rc not in (0, None) and status == "answered":
             status = "failed"
             result["error"] = (getattr(ask_res, "stderr", "") or "consultant call failed")[-500:]
+        if status == "refused":
+            # Keep pending/request metadata terminal as refused (never as answered
+            # with refusal text) so monitor/coordinator never treat it as advice.
+            try:
+                from consult import _update_request_record, update_pending_record
+
+                answered_at_meta = meta.get("answered_at") or meta.get("ts") or now_iso()
+                _update_request_record(
+                    self.cfg,
+                    Path(str(req_file)),
+                    {
+                        "status": "refused",
+                        "refusal_detected": True,
+                        "partial_refusal": bool(meta.get("partial_refusal")),
+                        "refusal_kind": meta.get("refusal_kind") or "refused",
+                    },
+                )
+                update_pending_record(
+                    self.cfg,
+                    str(req_file),
+                    {
+                        "status": "refused",
+                        "answered_at": answered_at_meta,
+                        "refusal_detected": True,
+                        "partial_refusal": bool(meta.get("partial_refusal")),
+                        "refusal_kind": meta.get("refusal_kind") or "refused",
+                    },
+                )
+            except Exception:
+                pass
         if status != "answered" and not result.get("error"):
             result["error"] = (
                 req_after.get("error")
@@ -1312,8 +1681,9 @@ class Coordinator:
                 "returncode": rc,
                 "timed_out": bool(req_after.get("timed_out") or meta.get("timed_out")),
                 "sanitizer_report": req_after.get("sanitizer_report") or result.get("sanitizer_report"),
-                "refusal_detected": bool(meta.get("refusal_detected")),
+                "refusal_detected": bool(meta.get("refusal_detected") or status == "refused"),
                 "partial_refusal": bool(meta.get("partial_refusal")),
+                "refusal_kind": meta.get("refusal_kind") or req_after.get("refusal_kind"),
                 "refusal_retries": req_after.get("refusal_retries") or [],
                 "refusal_rewrites": req_after.get("refusal_rewrites") or 0,
             }
@@ -1442,7 +1812,9 @@ class Coordinator:
             pass
         return scheduled
 
-    def _maybe_auto_consult(self, cid: str, st: dict[str, Any]) -> bool:
+    def _maybe_auto_consult(
+        self, cid: str, st: dict[str, Any], *, background: bool = False
+    ) -> bool:
         """Escalate a failed attempt through the sanitized consult channel.
 
         Legacy mode (no new consult keys in config): only after normal attempts
@@ -1451,7 +1823,11 @@ class Coordinator:
         trigger when failed attempts since the last consult reach the configured
         threshold and consult_rounds < max_consult_rounds.  Each round is
         archived in status.consult_history and pending.jsonl is updated by
-        consult.py (answered/failed) for both manual and automatic calls.
+        consult.py (answered/failed/refused) for both manual and automatic calls.
+
+        background=True runs request/ask in a daemon background task and applies
+        results on the coordinator main thread via `_poll_consult_tasks`;
+        default False preserves the synchronous contract for tests/manual use.
         """
         if not self.auto_retry_enabled():
             return False
@@ -1461,6 +1837,8 @@ class Coordinator:
         if self._consult_override_skip(st):
             return False
         if str(st.get("status") or "") not in ("stuck", "partial"):
+            return False
+        if background and self._consult_task_pending(cid):
             return False
         if self._global_budget_reason(current_st=st, current_cid=cid):
             return False
@@ -1530,6 +1908,7 @@ class Coordinator:
                 failed_since=failed_since,
                 question=question,
                 manual=False,
+                background=background,
             )
 
         if pol.get("mode") == "legacy":
@@ -1554,22 +1933,59 @@ class Coordinator:
         base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
         if cfg_path:
             base_cmd += ["--config", str(cfg_path)]
+        ctx: dict[str, Any] = {
+            "cid": cid,
+            "st": st,
+            "pol": pol,
+            "model": model,
+            "provider": provider,
+            "model_configured": model_configured,
+            "round_no": round_no,
+            "max_rounds": max_rounds,
+            "trigger_attempt": trigger_attempt,
+            "failed_since": failed_since,
+            "question": question,
+            "base_cmd": base_cmd,
+        }
+        if background:
+            if self._consult_task_pending(cid):
+                return False
+            return self._start_consult_task(
+                cid,
+                kind="consult",
+                round_no=round_no,
+                run_fn=lambda ev: self._gather_single_consult(ctx, ev),
+                apply_fn=lambda res, err=None: self._apply_single_consult(ctx, res, err),
+            )
+        gathered = self._gather_single_consult(ctx, None)
+        return self._apply_single_consult(ctx, gathered, None)
+
+    def _gather_single_consult(
+        self, ctx: dict[str, Any], cancel_event: threading.Event | None
+    ) -> dict[str, Any]:
+        """Run request (+ask) subprocesses only; no coordinator status writes."""
+        cid = str(ctx["cid"])
+        round_no = int(ctx["round_no"])
+        question = str(ctx["question"])
+        base_cmd = list(ctx["base_cmd"])
         req_cmd = base_cmd + ["request", "--challenge", cid, "--question", question]
         try:
-            req_res = subprocess.run(req_cmd, capture_output=True, text=True, timeout=60, cwd=str(HARNESS_DIR))
+            req_res = _run_subprocess_cancellable(
+                req_cmd,
+                timeout=self._consult_request_timeout(),
+                cwd=HARNESS_DIR,
+                cancel_event=cancel_event,
+            )
+        except _ConsultCancelled:
+            raise
         except Exception as exc:
-            err = f"request failed: {exc}"
-            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
-            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
-            return False
+            return {"phase": "request_failed", "error": f"request failed: {exc}"}
         if req_res.returncode != 0:
-            err = (req_res.stderr or req_res.stdout or "request failed")[-500:]
-            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
-            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
-            return False
-
-        # Reload consult_request written by consult.py.
-        current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+            return {
+                "phase": "request_failed",
+                "error": (req_res.stderr or req_res.stdout or "request failed")[-500:],
+            }
+        current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or ctx["st"]
         cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
         req_file = cr.get("request_file")
         if not req_file:
@@ -1578,10 +1994,7 @@ class Coordinator:
                     req_file = line.split(":", 1)[1].strip()
                     break
         if not req_file:
-            err = "consult request file could not be resolved"
-            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
-            self._mark_consult_round_failed(cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since)
-            return False
+            return {"phase": "request_failed", "error": "consult request file could not be resolved"}
         prompt_file = cr.get("prompt_file")
         sanitizer_report = cr.get("sanitizer_report")
         try:
@@ -1591,12 +2004,87 @@ class Coordinator:
                 sanitizer_report = req_data.get("sanitizer_report") or sanitizer_report
         except Exception:
             pass
+        base_gathered: dict[str, Any] = {
+            "req_file": str(req_file),
+            "prompt_file": prompt_file,
+            "sanitizer_report": sanitizer_report,
+        }
+        if not ctx["model_configured"]:
+            base_gathered["phase"] = "unconfigured"
+            return base_gathered
+        ask_cmd = base_cmd + ["ask", "--request", str(req_file)]
+        ask_timeout = self._consult_ask_timeout()
+        ask_started = time.monotonic()
+        ask_exc: str | None = None
+        ask_res: Any = None
+        ask_rc: int | None = None
+        ask_stdout = ""
+        ask_stderr = ""
         try:
-            from consult import _update_request_record  # local import; consult imports common only
+            ask_res = _run_subprocess_cancellable(
+                ask_cmd,
+                timeout=ask_timeout,
+                cwd=HARNESS_DIR,
+                cancel_event=cancel_event,
+            )
+            ask_rc = ask_res.returncode
+            ask_stdout = ask_res.stdout or ""
+            ask_stderr = ask_res.stderr or ""
+        except _ConsultCancelled:
+            raise
+        except Exception as exc:
+            ask_exc = f"ask failed: {exc}"
+        ask_duration = round(time.monotonic() - ask_started, 2)
+        base_gathered.update(
+            {
+                "phase": "ask_done",
+                "ask_exc": ask_exc,
+                "returncode": ask_rc,
+                "stdout": ask_stdout,
+                "stderr": ask_stderr,
+                "ask_duration": ask_duration,
+            }
+        )
+        return base_gathered
+
+    def _apply_single_consult(
+        self,
+        ctx: dict[str, Any],
+        gathered: dict[str, Any] | None,
+        error: Exception | None = None,
+    ) -> bool:
+        cid = str(ctx["cid"])
+        st = ctx["st"]
+        pol = ctx["pol"]
+        model = str(ctx.get("model") or "")
+        provider = str(ctx.get("provider") or "")
+        round_no = int(ctx["round_no"])
+        trigger_attempt = int(ctx["trigger_attempt"])
+        failed_since = int(ctx["failed_since"])
+        if error is not None or not isinstance(gathered, dict):
+            err = f"request failed: {error}" if error else "consult request failed"
+            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
+            self._mark_consult_round_failed(
+                cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since
+            )
+            return False
+        phase = str(gathered.get("phase") or "request_failed")
+        if phase == "request_failed":
+            err = str(gathered.get("error") or "request failed")
+            log_event(self.cfg, "consult_error", challenge_id=cid, round=round_no, reason=err)
+            self._mark_consult_round_failed(
+                cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since
+            )
+            return False
+        req_file = str(gathered["req_file"])
+        prompt_file = gathered.get("prompt_file")
+        sanitizer_report = gathered.get("sanitizer_report")
+        try:
+            from consult import _update_request_record
 
             _update_request_record(
                 self.cfg,
-                Path(str(req_file)),
+                Path(req_file),
                 {
                     "round": round_no,
                     "trigger_attempt": trigger_attempt,
@@ -1606,13 +2094,12 @@ class Coordinator:
             )
         except Exception:
             pass
-
         created_at = now_iso()
         round_entry: dict[str, Any] = {
             "round": round_no,
             "trigger_attempt": trigger_attempt,
             "failed_attempts_since_previous": failed_since,
-            "request_file": str(req_file),
+            "request_file": req_file,
             "prompt_file": str(prompt_file) if prompt_file else None,
             "sanitizer_report": sanitizer_report,
             "status": "pending",
@@ -1636,7 +2123,7 @@ class Coordinator:
             cr2.update(
                 {
                     "ts": created_at,
-                    "request_file": str(req_file),
+                    "request_file": req_file,
                     "prompt_file": str(prompt_file) if prompt_file else None,
                     "status": "pending",
                     "round": round_no,
@@ -1651,7 +2138,7 @@ class Coordinator:
         except FileNotFoundError:
             pass
 
-        if not model_configured:
+        if phase == "unconfigured":
             def apply_pending(s: dict[str, Any]) -> None:
                 s = normalize_status(s)
                 s["consult_auto_attempted"] = True
@@ -1678,47 +2165,32 @@ class Coordinator:
             )
             return False
 
-        ask_cmd = base_cmd + ["ask", "--request", str(req_file)]
-        ask_timeout = int(consult_cfg.get("timeout_sec", 300) or 300) + 30
-        ask_started = time.monotonic()
-        ask_exc: str | None = None
-        ask_res: Any = None
-        try:
-            ask_res = subprocess.run(
-                ask_cmd,
-                capture_output=True,
-                text=True,
-                timeout=ask_timeout,
-                cwd=str(HARNESS_DIR),
-            )
-        except Exception as exc:
-            ask_exc = f"ask failed: {exc}"
+        ask_exc = gathered.get("ask_exc")
+        returncode = gathered.get("returncode")
+        ask_stdout = str(gathered.get("stdout") or "")
+        ask_stderr = str(gathered.get("stderr") or "")
+        ask_duration = gathered.get("ask_duration", 0.0)
+        if ask_exc is not None:
             log_event(
                 self.cfg,
                 "consult_error",
                 challenge_id=cid,
                 round=round_no,
                 request_file=req_file,
-                reason=ask_exc,
+                reason=str(ask_exc),
             )
-        ask_duration = round(time.monotonic() - ask_started, 2)
-
         current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
         cr = current.get("consult_request") if isinstance(current.get("consult_request"), dict) else {}
         response_file = cr.get("response_file")
-        if response_file and _norm_path_key_consult(response_file) != _norm_path_key_consult(req_file):
-            # consult.py merges same-request metadata, but keep defensive only when request matches.
-            response_file = response_file
-        returncode = getattr(ask_res, "returncode", None) if ask_res is not None else None
         advice = ""
         meta: dict[str, Any] = {}
-        if ask_res is not None and returncode == 0 and response_file:
+        if returncode == 0 and response_file:
             try:
                 advice = Path(str(response_file)).read_text(encoding="utf-8", errors="replace").strip()
             except Exception:
-                advice = (getattr(ask_res, "stdout", "") or "").strip()
-        if not advice and ask_exc is None and ask_res is not None and returncode == 0:
-            advice = (getattr(ask_res, "stdout", "") or "").strip()
+                advice = ask_stdout.strip()
+        if not advice and ask_exc is None and returncode == 0:
+            advice = ask_stdout.strip()
         if response_file:
             try:
                 meta_path = Path(str(response_file)).with_suffix(".json")
@@ -1727,25 +2199,48 @@ class Coordinator:
                     meta = loaded_meta
             except Exception:
                 meta = {}
+        req_after: dict[str, Any] = {}
+        try:
+            loaded_req = json.loads(Path(req_file).read_text(encoding="utf-8"))
+            if isinstance(loaded_req, dict):
+                req_after = loaded_req
+        except Exception:
+            req_after = {}
         duration_sec = meta.get("duration_sec", ask_duration)
         model_used = meta.get("model") or model
         provider_used = meta.get("provider") or provider
         answered_at = meta.get("answered_at") or meta.get("ts") or now_iso()
         stderr_text = (
-            ask_exc
-            or (getattr(ask_res, "stderr", "") if ask_res is not None else "")
-            or (getattr(ask_res, "stdout", "") if ask_res is not None else "")
-            or "consultant returned no advice"
+            str(ask_exc)
+            if ask_exc is not None
+            else (ask_stderr or ask_stdout or "consultant returned no advice")
         )
-        if ask_exc is not None or ask_res is None or returncode != 0 or not advice:
-            err = str(stderr_text)[-500:]
-            # Ensure pending.jsonl is terminal even if the consult subprocess was
-            # killed by the outer timeout before it could update the row itself.
+        meta_refused = bool(
+            meta.get("refusal_detected")
+            or meta.get("partial_refusal")
+            or str(meta.get("refusal_kind") or "") == "provider_filter"
+            or str(req_after.get("refusal_kind") or "") == "provider_filter"
+            or str(req_after.get("status") or "") == "refused"
+            or str(meta.get("status") or "") == "refused"
+        )
+        advice_refused = bool(advice and self._consult_refused(advice))
+        refused = bool(meta_refused or advice_refused)
+        failed_call = bool(
+            ask_exc is not None
+            or returncode not in (0, None)
+            or not advice
+        ) and not refused
+        if refused or failed_call:
+            rec_status = "refused" if refused else "failed"
+            if refused:
+                err = "consultant refused or returned filtered/empty/partial refusal advice"
+            else:
+                err = stderr_text[-500:]
             try:
                 from consult import update_pending_record
 
                 pend_updates: dict[str, Any] = {
-                    "status": "failed",
+                    "status": rec_status,
                     "answered_at": answered_at,
                     "returncode": returncode,
                     "duration_sec": duration_sec,
@@ -1753,9 +2248,17 @@ class Coordinator:
                     "provider": provider_used,
                     "error": err,
                 }
+                if refused:
+                    pend_updates.update(
+                        {
+                            "refusal_detected": True,
+                            "partial_refusal": bool(meta.get("partial_refusal")),
+                            "refusal_kind": meta.get("refusal_kind") or req_after.get("refusal_kind") or "refused",
+                        }
+                    )
                 if response_file:
                     pend_updates["response_file"] = str(response_file)
-                update_pending_record(self.cfg, str(req_file), pend_updates)
+                update_pending_record(self.cfg, req_file, pend_updates)
             except Exception:
                 pass
             try:
@@ -1763,11 +2266,11 @@ class Coordinator:
 
                 _update_request_record(
                     self.cfg,
-                    Path(str(req_file)),
+                    Path(req_file),
                     {
                         "round": round_no,
                         "trigger_attempt": trigger_attempt,
-                        "status": "failed",
+                        "status": rec_status,
                         "response_file": str(response_file) if response_file else None,
                         "answered_at": answered_at,
                         "returncode": returncode,
@@ -1776,6 +2279,9 @@ class Coordinator:
                         "provider": provider_used,
                         "used_for_retry": False,
                         "used_by_attempt": None,
+                        "refusal_detected": True if refused else False,
+                        "partial_refusal": bool(meta.get("partial_refusal")),
+                        "refusal_kind": (meta.get("refusal_kind") or req_after.get("refusal_kind")) if refused else None,
                     },
                 )
             except Exception:
@@ -1786,7 +2292,7 @@ class Coordinator:
                 entry = dict(round_entry)
                 entry.update(
                     {
-                        "status": "failed",
+                        "status": rec_status,
                         "finished_at": answered_at,
                         "response_file": str(response_file) if response_file else None,
                         "returncode": returncode,
@@ -1805,9 +2311,9 @@ class Coordinator:
                 cr2 = dict(s.get("consult_request") or {})
                 cr2.update(
                     {
-                        "request_file": str(req_file),
+                        "request_file": req_file,
                         "prompt_file": str(prompt_file) if prompt_file else None,
-                        "status": "failed",
+                        "status": rec_status,
                         "round": round_no,
                         "trigger_attempt": trigger_attempt,
                         "response_file": str(response_file) if response_file else None,
@@ -1825,7 +2331,6 @@ class Coordinator:
                     s["consult_retry"] = False
                     s["auto_retry_exhausted"] = True
                 else:
-                    # Keep a normal auto-retry if one is already scheduled; otherwise stop cleanly.
                     if not s.get("auto_retry_scheduled"):
                         s["auto_retry_exhausted"] = True
                         s["consult_retry"] = False
@@ -1841,6 +2346,8 @@ class Coordinator:
                 round=round_no,
                 request_file=req_file,
                 reason=err,
+                refused=refused,
+                refusal_kind=(meta.get("refusal_kind") or req_after.get("refusal_kind")) if refused else None,
                 request_file_pending=req_file,
             )
             return False
@@ -2027,39 +2534,30 @@ class Coordinator:
             )
         return scheduled
 
-    def _maybe_auto_consult_fanout(
+    def _run_fanout_models(
         self,
         cid: str,
-        st: dict[str, Any],
-        pol: dict[str, Any],
-        *,
-        round_no: int,
-        max_rounds: int,
-        trigger_attempt: int,
-        failed_since: int,
+        models: list[dict[str, Any]],
         question: str,
-        manual: bool = False,
-    ) -> bool:
-        """Parallel multi-model consult fan-out + static branch creation."""
-        models = self.consult_models()
-        cur = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
-        if not models:
-            return False
-        consult_cfg = self._consult_cfg()
-        cfg_path = self.config_path or self.cfg.get("_config_path")
-        base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
-        if cfg_path:
-            base_cmd += ["--config", str(cfg_path)]
-        try:
-            base_timeout = int(consult_cfg.get("timeout_sec", 300) or 300)
-        except (TypeError, ValueError):
-            base_timeout = 300
-        ask_timeout = float(base_timeout + 30)
-        created_at = now_iso()
+        round_no: int,
+        base_cmd: list[str],
+        ask_timeout: float,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run all consultant model calls in parallel (thread-safe read-only)."""
         results_by_idx: dict[int, dict[str, Any]] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(models), 8))) as ex:
             future_map = {
-                ex.submit(self._ask_one_consultant, cid, m, question, round_no, base_cmd, ask_timeout): idx
+                ex.submit(
+                    self._ask_one_consultant,
+                    cid,
+                    m,
+                    question,
+                    round_no,
+                    base_cmd,
+                    ask_timeout,
+                    cancel_event,
+                ): idx
                 for idx, m in enumerate(models)
             }
             for fut in concurrent.futures.as_completed(future_map):
@@ -2067,6 +2565,8 @@ class Coordinator:
                 model = models[idx]
                 try:
                     results_by_idx[idx] = fut.result()
+                except _ConsultCancelled:
+                    return []
                 except Exception as exc:
                     results_by_idx[idx] = {
                         "name": model.get("name"),
@@ -2086,13 +2586,150 @@ class Coordinator:
                         "advice": "",
                         "duplicate_of": None,
                     }
-        ordered = [results_by_idx[i] for i in sorted(results_by_idx)]
+        return [results_by_idx[i] for i in sorted(results_by_idx)]
+
+    def _maybe_auto_consult_fanout(
+        self,
+        cid: str,
+        st: dict[str, Any],
+        pol: dict[str, Any],
+        *,
+        round_no: int,
+        max_rounds: int,
+        trigger_attempt: int,
+        failed_since: int,
+        question: str,
+        manual: bool = False,
+        background: bool = False,
+    ) -> bool:
+        """Parallel multi-model consult fan-out + static branch creation.
+
+        background=True starts a daemon worker thread and applies results on the
+        coordinator main thread via polling (`_poll_consult_tasks`); default
+        background=False keeps the legacy synchronous contract for manual/sync
+        callers.
+        """
+        models = self.consult_models()
+        if not models:
+            return False
+        if background and self._consult_task_pending(cid):
+            return False
+        consult_cfg = self._consult_cfg()
+        cfg_path = self.config_path or self.cfg.get("_config_path")
+        base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
+        if cfg_path:
+            base_cmd += ["--config", str(cfg_path)]
+        ask_timeout = self._consult_ask_timeout()
+        created_at = now_iso()
+        if background:
+            def _run(cancel_event: threading.Event) -> list[dict[str, Any]]:
+                return self._run_fanout_models(
+                    cid,
+                    models,
+                    question,
+                    round_no,
+                    base_cmd,
+                    ask_timeout,
+                    cancel_event=cancel_event,
+                )
+
+            def _apply(ordered: list[dict[str, Any]] | None, error: Exception | None = None) -> bool:
+                if error is not None or ordered is None:
+                    err = f"fanout consult failed: {error}" if error else "fanout consult cancelled/failed"
+                    log_event(
+                        self.cfg,
+                        "consult_error",
+                        challenge_id=cid,
+                        round=round_no,
+                        reason=err,
+                        fanout=True,
+                    )
+                    self._mark_consult_round_failed(
+                        cid, pol, round_no, trigger_attempt, error=err, failed_since=failed_since
+                    )
+                    return False
+                return self._apply_fanout_results(
+                    cid,
+                    st,
+                    pol,
+                    round_no=round_no,
+                    max_rounds=max_rounds,
+                    trigger_attempt=trigger_attempt,
+                    failed_since=failed_since,
+                    question=question,
+                    manual=manual,
+                    created_at=created_at,
+                    ordered_results=ordered,
+                )
+
+            return self._start_consult_task(
+                cid,
+                kind="fanout",
+                round_no=round_no,
+                run_fn=_run,
+                apply_fn=_apply,
+            )
+        ordered = self._run_fanout_models(
+            cid, models, question, round_no, base_cmd, ask_timeout
+        )
+        return self._apply_fanout_results(
+            cid,
+            st,
+            pol,
+            round_no=round_no,
+            max_rounds=max_rounds,
+            trigger_attempt=trigger_attempt,
+            failed_since=failed_since,
+            question=question,
+            manual=manual,
+            created_at=created_at,
+            ordered_results=ordered,
+        )
+
+    def _apply_fanout_results(
+        self,
+        cid: str,
+        st: dict[str, Any],
+        pol: dict[str, Any],
+        *,
+        round_no: int,
+        max_rounds: int,
+        trigger_attempt: int,
+        failed_since: int,
+        question: str,
+        manual: bool,
+        created_at: str,
+        ordered_results: list[dict[str, Any]],
+    ) -> bool:
+        """Apply fan-out results on the main thread (knowledge/branches/retry)."""
+        cur = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+        ordered = list(ordered_results or [])
         try:
             from consult import dedupe_advice_suggestions
 
             results = dedupe_advice_suggestions(ordered)
         except Exception:
             results = ordered
+        # Defensive: refusal/filter/partial-refusal responses never become advice.
+        sanitized_results: list[dict[str, Any]] = []
+        for r in results:
+            if str(r.get("status") or "").lower() in ("answered", "duplicate"):
+                if (
+                    r.get("refusal_detected")
+                    or r.get("partial_refusal")
+                    or str(r.get("refusal_kind") or "") == "provider_filter"
+                    or not str(r.get("advice") or "").strip()
+                    or self._consult_refused(str(r.get("advice") or ""))
+                ):
+                    rr = dict(r)
+                    rr["status"] = "refused"
+                    rr["advice"] = ""
+                    rr["error"] = rr.get("error") or "consultant refused or returned filtered/empty advice"
+                    rr["refusal_detected"] = True
+                    sanitized_results.append(rr)
+                    continue
+            sanitized_results.append(r)
+        results = sanitized_results
         # Publish each consultant/round advice into shared challenge knowledge.
         for res in results:
             if str(res.get("status") or "").lower() in ("answered", "duplicate") and str(res.get("advice") or "").strip():
@@ -2383,6 +3020,7 @@ class Coordinator:
                         "branch_id": bid,
                     }
                     s["next_strategy"] = f"Parallel branches created from consultant fan-out round {round_no}; see branch strategy."
+                    recompute_root_token_totals(s)
 
                 try:
                     update_status(self.cfg, cid, apply_branch_create)
@@ -2506,6 +3144,12 @@ class Coordinator:
         st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
         if st is None:
             return {"ok": False, "error": f"unknown challenge: {cid}"}
+        if self._consult_task_pending(cid):
+            return {
+                "ok": False,
+                "error": "consult already in progress for this challenge",
+                "consult_in_progress": True,
+            }
         active = self._children_for_cid(cid)
         active_branches = [
             b
@@ -2637,6 +3281,8 @@ class Coordinator:
             if st.get("status") in ("solved", "abandoned", "waiting_target", "running"):
                 continue
             cid = st.get("id") or ""
+            if self._consult_task_pending(cid):
+                continue
             can, _reason = self._can_retry_status(cid, st)
             if not can:
                 continue
@@ -3468,7 +4114,8 @@ class Coordinator:
                     float(st.get("total_elapsed_sec") or 0) + duration, 2
                 )
             tokens, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
-            st["tokens_total"] = new_total
+            st["tokens_total_main"] = new_total
+            recompute_root_token_totals(st)
             if usage_total(usage) > 0:
                 st["last_usage"] = usage
             prev = next(
@@ -3568,7 +4215,7 @@ class Coordinator:
             auto_retry_scheduled=updated.get("auto_retry_scheduled"),
         )
         if updated.get("status") in ("stuck", "partial"):
-            self._maybe_auto_consult(cid, updated)
+            self._maybe_auto_consult(cid, updated, background=True)
 
     def _mark_stuck(self, cid: str, reason: str) -> None:
         cleanup_sandbox(self.cfg, cid)
@@ -3954,7 +4601,8 @@ class Coordinator:
             )
             usage = result_data.get("usage") if isinstance(result_data.get("usage"), dict) else {}
             tokens_attempt, new_total = self._attempt_tokens_for_status(st, usage, attempt_no)
-            st["tokens_total"] = new_total
+            st["tokens_total_main"] = new_total
+            recompute_root_token_totals(st)
             if usage_total(usage) > 0:
                 st["last_usage"] = usage
             flag_candidate = None
@@ -4093,7 +4741,7 @@ class Coordinator:
             cdir=cdir,
         )
         if updated.get("status") in ("stuck", "partial"):
-            self._maybe_auto_consult(cid, updated)
+            self._maybe_auto_consult(cid, updated, background=True)
 
     # ---------- active worker consult requests ----------
     def _worker_consult_enabled(self) -> bool:
@@ -4257,11 +4905,7 @@ class Coordinator:
         base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
         if cfg_path:
             base_cmd += ["--config", str(cfg_path)]
-        try:
-            base_timeout = int(consult_cfg.get("timeout_sec", 300) or 300)
-        except (TypeError, ValueError):
-            base_timeout = 300
-        ask_timeout = float(base_timeout + 30)
+        ask_timeout = self._consult_ask_timeout()
         for cand in candidates:
             cid = str(cand.get("cid") or "")
             branch_id = cand.get("branch_id") or None
@@ -4625,6 +5269,8 @@ class Coordinator:
             cid = st.get("id")
             if not cid:
                 continue
+            if self._consult_task_pending(cid):
+                continue
             wave = int(st.get("wave") or 1)
             eligible = active is None or wave <= active
             if not eligible:
@@ -4785,6 +5431,8 @@ class Coordinator:
         for s in statuses:
             cid = s.get("id")
             if not cid or s.get("paused"):
+                continue
+            if self._consult_task_pending(cid):
                 continue
             if active is not None and int(s.get("wave") or 1) > active:
                 continue
@@ -5301,8 +5949,14 @@ class Coordinator:
                     )
                     if bst.get("tokens_total") is not None:
                         b["tokens_total"] = max(int(b.get("tokens_total") or 0), int(bst.get("tokens_total") or 0))
+                    if bst.get("cumulative_tokens") is not None:
+                        b["cumulative_tokens"] = max(
+                            int(b.get("cumulative_tokens") or 0),
+                            int(bst.get("cumulative_tokens") or 0),
+                        )
                     if b.get("status") == "running":
                         b["status"] = "running"
+                recompute_root_token_totals(s)
             update_status(self.cfg, cid, mut)
         except Exception:
             pass
@@ -5670,6 +6324,32 @@ class Coordinator:
         consultant_model = bst.get("branch_model") or rec_pre.get("model")
         strategy = bst.get("branch_strategy") or rec_pre.get("strategy")
         branch_attempts_max = self._branch_attempts_per_branch()
+        bst_status_raw = str(bst.get("status") or "")
+        ops_terminal = bool(
+            bst.get("stopped_by_ops")
+            or str(bst.get("terminal_source") or "") == "ops"
+            or rec_pre.get("stopped_by_ops")
+            or str(rec_pre.get("terminal_source") or "") == "ops"
+        )
+        preserved_terminal: str | None = None
+        for cand in (
+            bst_status_raw,
+            str(bst.get("terminal_status") or ""),
+            str(rec_pre.get("terminal_status") or ""),
+            str(rec_pre.get("status") or ""),
+        ):
+            if cand in ("cancelled", "abandoned", "cancelled_winner", "solved"):
+                preserved_terminal = cand
+                break
+        if ops_terminal and preserved_terminal is None and bst_status_raw in ("cancelled", "abandoned"):
+            preserved_terminal = bst_status_raw
+        stop_reason_txt = str(
+            bst.get("stop_reason")
+            or rec_pre.get("stop_reason")
+            or bst.get("last_error")
+            or kill_reason
+            or ""
+        )
 
         # Determine branch attempt failure classification from the branch result.
         b_status_for_classify = dict(bst)
@@ -5838,19 +6518,30 @@ class Coordinator:
                 if it.get("flag") and it.get("verified") and it.get("needs_review") and not it.get("platform_verified")
             ]
 
-            # Accumulate root token/elapsed deltas from this branch attempt.
-            b_tokens_now = int(bst.get("tokens_total") or 0)
+            # Root tokens/cumulative are recomputed idempotently from the branch
+            # records (never delta-added, preventing double counts/race drift).
+            b_tokens_now = max(
+                int(bst.get("tokens_total") or 0),
+                int(rec_pre.get("tokens_total") or 0),
+            )
+            b_cumulative_now = max(
+                int(bst.get("cumulative_tokens") or 0),
+                int(rec_pre.get("cumulative_tokens") or 0),
+            )
             b_tokens_prev = int(rec_pre.get("tokens_total") or 0)
-            token_delta = max(0, b_tokens_now - b_tokens_prev)
-            s["tokens_total"] = int(s.get("tokens_total") or 0) + token_delta
             b_elapsed_now = float(bst.get("elapsed_sec") or (result_data.get("duration_sec") or 0) or 0)
             b_elapsed_prev = float(rec_pre.get("elapsed_sec") or 0)
             elapsed_delta = max(0.0, b_elapsed_now - b_elapsed_prev)
             s["total_elapsed_sec"] = round(float(s.get("total_elapsed_sec") or 0) + elapsed_delta, 2)
 
-            # Decide branch result status.
+            # Decide branch result status. Explicit ops terminal status has
+            # priority over worker exit classification (cancelled/abandoned).
             cancel_txt = str(cancel_reason or "").lower()
-            if cancel_txt:
+            if preserved_terminal in ("cancelled", "abandoned", "cancelled_winner", "solved"):
+                branch_status = preserved_terminal
+                if preserved_terminal in ("cancelled", "abandoned", "cancelled_winner"):
+                    failure_type = preserved_terminal
+            elif cancel_txt:
                 branch_status = "cancelled_winner" if "winner" in cancel_txt else "cancelled"
             else:
                 branch_verified = any(
@@ -5908,6 +6599,7 @@ class Coordinator:
                             "phase": "finished" if branch_status != "queued" else "queued",
                             "attempts": branch_attempt_no,
                             "tokens_total": b_tokens_now,
+                            "cumulative_tokens": b_cumulative_now,
                             "elapsed_sec": round(b_elapsed_now, 2),
                             "finished_at": None if branch_status == "queued" else now,
                             "worker_pid": None,
@@ -5922,7 +6614,7 @@ class Coordinator:
                                 }
                                 for it in flags_out
                             ],
-                            "last_error": cancel_reason or bst.get("last_error") or kill_reason,
+                            "last_error": cancel_reason or stop_reason_txt or bst.get("last_error") or kill_reason,
                             "failure_type": failure_type,
                             "blocked_reason": bst.get("blocked_reason") if branch_status == "blocked" else None,
                             "summary": bst.get("last_summary"),
@@ -5932,12 +6624,18 @@ class Coordinator:
                             "cancel_requested": bool(cancel_reason),
                         }
                     )
+                    if ops_terminal or preserved_terminal in ("cancelled", "abandoned") or b.get("stopped_by_ops"):
+                        b["stopped_by_ops"] = True
+                        b["terminal_source"] = "ops"
+                        b["terminal_status"] = branch_status
+                        b["stop_reason"] = stop_reason_txt or b.get("stop_reason") or cancel_reason
                     if branch_status == "queued":
                         b["started_at"] = b.get("started_at") or now
                     branches.append(b)
                 else:
                     branches.append(b)
             s["branches"] = branches
+            recompute_root_token_totals(s)
 
             # Root attempt_history entry (branch metadata preserved).
             if root_attempt_no > 0:
@@ -5960,6 +6658,7 @@ class Coordinator:
                         "rejected_flags": extract_rejected_flags(bst),
                         "tokens": max(0, b_tokens_now - b_tokens_prev),
                         "tokens_total": int(s.get("tokens_total") or 0),
+                        "cumulative_tokens": b_cumulative_now,
                         "duration_sec": b_elapsed_now,
                         "result_file": str(result_file) if result_file.exists() else bst.get("last_result_file"),
                         "exit_reason": kill_reason or bst.get("last_error") or failure_type,
@@ -6022,15 +6721,29 @@ class Coordinator:
                 s["flags"] = outcome.get("branch_flags") or s.get("flags") or []
                 s["flags_progress"] = compute_flag_progress(s)
                 resolved_ft = outcome.get("failure_type_resolved", failure_type)
-                s["last_failure_type"] = None if branch_status in ("solved", "queued", "cancelled_winner", "cancelled") else resolved_ft
+                s["last_failure_type"] = (
+                    None
+                    if branch_status in ("solved", "queued", "cancelled_winner", "cancelled", "abandoned")
+                    else resolved_ft
+                )
                 s["failure_type"] = s["last_failure_type"]
                 s["branch_id"] = branch_id
                 s["branch_root_id"] = cid
                 s["root_attempt_no"] = root_attempt_no
+                if ops_terminal or preserved_terminal in ("cancelled", "abandoned") or s.get("stopped_by_ops"):
+                    s["stopped_by_ops"] = True
+                    s["terminal_source"] = "ops"
+                    s["terminal_status"] = branch_status
+                    s["stop_reason"] = stop_reason_txt or s.get("stop_reason") or cancel_reason
+                    s["finished_at"] = now
                 if branch_status == "queued":
                     s["last_error"] = None
                 elif cancel_reason:
                     s["last_error"] = cancel_reason
+                elif preserved_terminal in ("cancelled", "abandoned") or ops_terminal:
+                    s["last_error"] = stop_reason_txt or s.get("last_error") or kill_reason
+                else:
+                    s["last_error"] = bst.get("last_error") or kill_reason or s.get("last_error")
             update_status(self.cfg, cid, bmut, branch_id=branch_id)
         except Exception:
             pass
@@ -6096,6 +6809,8 @@ class Coordinator:
     def _after_branches_idle(self, cid: str) -> None:
         st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
         if st is None:
+            return
+        if self._consult_task_pending(cid):
             return
         if self._children_for_cid(cid) or self._has_active_branches(st):
             return
@@ -6184,7 +6899,7 @@ class Coordinator:
         # Next consult round (if rounds/attempts/fanout budget allow).
         if updated.get("status") in ("stuck", "partial"):
             try:
-                if self._maybe_auto_consult(cid, updated):
+                if self._maybe_auto_consult(cid, updated, background=True):
                     return
             except Exception as exc:
                 log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"auto consult error: {exc}")
@@ -6754,12 +7469,20 @@ class Coordinator:
 
     def graceful_shutdown(self, reason: str = "signal") -> None:
         """Leave running workers alive/tracked on disk so a later run can adopt them."""
+        self._stopping = True
+        interrupted_consults = self._shutdown_consult_tasks(reason)
         pids = {}
         for cid, child in self.children.items():
             proc = child.get("proc")
             pids[cid] = getattr(proc, "pid", None)
             self._close_child_fh(child)
-        log_event(self.cfg, "coordinator_shutdown", reason=reason, left_running=pids)
+        log_event(
+            self.cfg,
+            "coordinator_shutdown",
+            reason=reason,
+            left_running=pids,
+            interrupted_consult_tasks=interrupted_consults,
+        )
         if pids:
             print(
                 f"coordinator stopping ({reason}): leaving {len(pids)} running worker(s) alive "
@@ -6769,15 +7492,23 @@ class Coordinator:
 
     # ---------- event loop ----------
     def run_once(self) -> int:
+        if parse_iso((self.cfg.get("competition") or {}).get("start_time")) is None:
+            self._ensure_run_wall_clock()
         self.recover_stale_running()
         while True:
+            self._poll_consult_tasks()
             self.reap_containers()
             self.monitor_children()
+            self._poll_consult_tasks()
             spawned = self.schedule()
-            if self.children:
-                time.sleep(0.2)
+            if self.children or self._consult_tasks:
+                time.sleep(0.1 if self.children else 0.05)
                 continue
             if spawned == 0:
+                self._poll_consult_tasks()
+                if self.children or self._consult_tasks:
+                    time.sleep(0.05)
+                    continue
                 if self._mem_blocked_last_schedule or self._disk_blocked_last_schedule:
                     wait_candidates = []
                     try:
@@ -6804,9 +7535,12 @@ class Coordinator:
                 break
         self.reap_containers()
         self.monitor_children()
+        self._poll_consult_tasks()
         return 0
 
     def run_forever(self) -> int:
+        if parse_iso((self.cfg.get("competition") or {}).get("start_time")) is None:
+            self._ensure_run_wall_clock()
         self.recover_stale_running()
         poll = float((self.cfg.get("scheduling") or {}).get("poll_interval_sec", 2.0))
         old_term = None
@@ -6816,10 +7550,12 @@ class Coordinator:
             old_term = None
         try:
             while not self._stop_requested:
+                self._poll_consult_tasks()
                 self.reap_containers()
                 self.monitor_children()
+                self._poll_consult_tasks()
                 self.schedule()
-                time.sleep(poll)
+                time.sleep(min(poll, 0.5) if self._consult_tasks else poll)
         except KeyboardInterrupt:
             self.graceful_shutdown("SIGINT")
             return 0
@@ -7130,6 +7866,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_req = sub.add_parser("requeue", help="reset a challenge to todo")
     p_req.add_argument("--challenge", required=True)
     p_req.add_argument("--config", default=None)
+
+    p_reset = sub.add_parser(
+        "reset-run-clock",
+        help="explicitly start a new global wall-clock run (state/coordinator/started_at)",
+    )
+    p_reset.add_argument("--reason", default="operator reset")
+    p_reset.add_argument("--config", default=None)
     return ap
 
 
@@ -7204,6 +7947,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_verify(args, cfg)
     if args.cmd == "requeue":
         return cmd_requeue(args, cfg)
+    if args.cmd == "reset-run-clock":
+        coord = Coordinator(cfg)
+        info = coord.reset_run_wall_clock(args.reason)
+        print(json.dumps({"ok": True, "action": "reset-run-clock", **info}, ensure_ascii=False))
+        return 0
     return 2
 
 

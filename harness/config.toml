@@ -229,6 +229,8 @@ inflight_tool_max_sec = 600
 [competition]
 # ISO-8601 competition start time, e.g. "2026-12-27T09:00:00+08:00".
 # Empty means wave gating is disabled (all waves eligible immediately).
+# global_max_wall_sec prefers this start_time when non-empty; otherwise it uses
+# state/coordinator/started_at (see comment near global_max_wall_sec).
 start_time = ""
 wave_start_minutes = [0, 45, 180]
 
@@ -306,6 +308,10 @@ consult_priority_boost = 5000
 # Optional global budgets (0 disables). When exceeded, no further retries are
 # scheduled.
 global_max_tokens = 0
+# Wall-clock cap: uses [competition].start_time when set, else the persisted
+# coordinator run start (state/coordinator/started_at, reused across restarts;
+# reset via `coordinator.py reset-run-clock` or delete the file). Never sums
+# per-challenge elapsed_sec, so parallel challenges/branches cannot amplify it.
 global_max_wall_sec = 0
 # On stall detection, terminate the current attempt and mark stuck. If false,
 # only log worker_stalled and leave the worker running.
@@ -350,8 +356,11 @@ failed_attempts_between_consults = 1
 max_consult_rounds = 3
 extra_attempts_per_consult = 1
 # --- Refusal detection + automatic rewrite retry (RUN6 fix) ----------------
-# Detect full/partial refusals, empty/very-short answers, and disclaimer
-# openings; response meta records refusal_detected/partial_refusal. On refusal,
+# Detect full/partial refusals, empty/very-short answers, disclaimer openings
+# (including soft guideline/policy/safety wording and Chinese equivalents), and
+# provider content-filter/moderation errors; response meta records
+# refusal_detected/partial_refusal/refusal_kind. Refusal/filter responses are
+# never published as advice/knowledge/notes or injected into prompts. On refusal,
 # consult.py automatically rewrites a more abstract high-level methodology/
 # checklist request (still sanitized) and retries up to refusal_retries times;
 # still-refused marks the model failed/refused without blocking other fan-out
@@ -362,9 +371,14 @@ refusal_retries = 2
 # the local worker model ([pi] provider/model/thinking by default) and must NOT
 # be one of the guarded strong consultant models. Flow: raw question+notes are
 # deterministically sanitized first -> broker rewrites into a neutral abstract
-# technical brief -> forced sanitizer + leak scan -> strong model. Any broker
-# failure/timeout/leak falls back to the deterministic sanitized text. Audit
-# trace is stored under state/consult/broker/ and in request.broker.
+# technical brief -> deterministic sanitizer (identifiers/secrets + guardrail
+# term neutralization) -> hard leak scan (flag/title/slug/attachment/host/path/
+# secret/placeholder) + residual guardrail scan on the sanitized output ->
+# strong model. Natural guardrail words that the sanitizer can neutralize do
+# NOT trigger fallback; residual hard leaks / unmappable guardrail terms do.
+# Any broker failure/timeout/leak falls back to the deterministic sanitized
+# text. Audit trace (including trace.fallback=true on every fallback) is stored
+# under state/consult/broker/ and in request.broker.
 broker_enabled = false
 # Empty broker_provider/broker_model/broker_thinking inherit [pi] values.
 broker_provider = ""
@@ -372,6 +386,12 @@ broker_model = ""
 broker_thinking = ""
 broker_executable = ""
 broker_timeout_sec = 120
+# Outer timeout for `consult.py request` subprocesses (which may run the broker
+# first). 0 = auto: max(60, broker_timeout_sec + 60) when broker_enabled, else
+# 60. Positive values are honored but clamped to > broker_timeout_sec (+15s
+# margin) when broker is enabled, so a slow/broker-timeout request can fall back
+# to deterministic sanitized text instead of being killed by the coordinator.
+request_timeout_sec = 0
 # --- Active worker consult requests (RUN6 fix) ------------------------------
 # Workers may call `consult.py request-worker` or write consult_request.json;
 # coordinator consumes pending state/control/worker_consult/<slug>.json through
@@ -398,6 +418,12 @@ consult_extra_attempts = 1
 # interaction=static from distinct consultant advice (default auto: true when
 # [[consult.models]] is configured; remote/local always stay single sequential
 # attempts - Phase 2 target locking/remote parallel).
+# Automatic consult/fan-out (request+broker+model asks) runs as a daemon
+# background task polled by the coordinator main loop; results (advice,
+# knowledge, retry schedule, branch creation) are applied on the main thread.
+# The same challenge never starts duplicate concurrent consult tasks; status
+# carries consult_in_progress while pending. Shutdown interrupts active consult
+# subprocesses and logs consult_interrupted.
 fanout_enabled = true
 # 0 = all enabled models; positive caps how many models are queried in one round.
 max_consultants = 0

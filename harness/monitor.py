@@ -80,6 +80,7 @@ EVENT_CATEGORIES: dict[str, str] = {
     "worker_killed": "worker",
     "worker_stalled": "worker",
     "worker_stopped_by_ops": "worker",
+    "branch_stopped_by_ops": "worker",
     "flag_verified": "flag",
     "flag_rejected": "flag",
     "flag_submission_result": "flag",
@@ -92,6 +93,7 @@ EVENT_CATEGORIES: dict[str, str] = {
     "consult_broker_used": "consult",
     "consult_broker_fallback": "consult",
     "consult_broker_audit": "consult",
+    "consult_interrupted": "consult",
     "worker_consult_requested": "consult",
     "worker_consult_answered": "consult",
     "worker_consult_failed": "consult",
@@ -121,6 +123,8 @@ EVENT_CATEGORIES: dict[str, str] = {
     "rpc_failed": "sandbox",
     "parallel_requested": "control",
     "coordinator_shutdown": "control",
+    "run_wall_clock_started": "control",
+    "run_wall_clock_reset": "control",
 }
 
 # High-frequency/lifecycle noise that is counted but not expanded in digests.
@@ -980,7 +984,17 @@ def _build_alerts(
                 }
             )
 
-        # Consult pending / failed (answered requests are never shown as pending).
+        # Consult pending/failed/refused: terminal requests (answered/failed/
+        # refused/timeout) are never shown as pending alerts.
+        terminal_consult_states = {
+            "answered",
+            "failed",
+            "refused",
+            "timeout",
+            "cancelled",
+            "duplicate",
+            "provider_filter",
+        }
         cr = st.get("consult_request") if isinstance(st.get("consult_request"), dict) else None
         if cr:
             cr_status = str(cr.get("status") or "pending")
@@ -991,14 +1005,20 @@ def _build_alerts(
                 for prec in read_jsonl(pending_path_chk):
                     if str(prec.get("request_file") or "") == req_key:
                         pending_state = str(prec.get("status") or "pending")
-            effective_cr_status = pending_state or cr_status
-            if effective_cr_status in ("pending", "error", "failed") and cr_status not in ("failed", "error"):
-                # Prefer the pending.jsonl terminal update over a stale status field.
-                if pending_state == "answered":
-                    effective_cr_status = "answered"
-            if effective_cr_status in ("pending", "error", "failed") and not (
-                effective_cr_status == "answered" and cr.get("response_file")
-            ):
+            req_state = None
+            if req_key and Path(req_key).is_file():
+                try:
+                    import json as _json
+
+                    req_rec = _json.loads(Path(req_key).read_text(encoding="utf-8"))
+                    if isinstance(req_rec, dict):
+                        req_state = str(req_rec.get("status") or "") or None
+                except Exception:
+                    req_state = None
+            states = [cr_status, pending_state, req_state]
+            terminal_state = next((s for s in states if s in terminal_consult_states), None)
+            effective_cr_status = terminal_state or pending_state or req_state or cr_status
+            if effective_cr_status in ("pending", "processing", "error", "failed") and effective_cr_status not in terminal_consult_states:
                 alerts["consult_pending"].append(
                     {
                         "type": "consult_pending",
@@ -1013,19 +1033,27 @@ def _build_alerts(
                         ),
                     }
                 )
-        elif st.get("consult_auto_attempted") and not st.get("consult_advice") and status in ("stuck", "partial"):
-            alerts["consult_pending"].append(
-                {
-                    "type": "consult_pending",
-                    "challenge_id": cid,
-                    "status": "pending",
-                    "model_configured": consult_model_configured,
-                    "suggestion": (
-                        "consult request is waiting (model unconfigured or error); check state/consult/pending.jsonl; "
-                        "use sanitized ctl consult"
-                    ),
-                }
-            )
+        elif (
+            st.get("consult_auto_attempted")
+            and not st.get("consult_advice")
+            and status in ("stuck", "partial")
+            and not st.get("consult_last_error")
+        ):
+            hist = [h for h in (st.get("consult_history") or []) if isinstance(h, dict)]
+            last_status = str((hist[-1] if hist else {}).get("status") or "")
+            if last_status not in terminal_consult_states:
+                alerts["consult_pending"].append(
+                    {
+                        "type": "consult_pending",
+                        "challenge_id": cid,
+                        "status": "pending",
+                        "model_configured": consult_model_configured,
+                        "suggestion": (
+                            "consult request is waiting (model unconfigured or error); check state/consult/pending.jsonl; "
+                            "use sanitized ctl consult"
+                        ),
+                    }
+                )
 
         # Todo / newly ingested.
         if status == "todo":
@@ -1051,11 +1079,38 @@ def _build_alerts(
         cid = rec.get("challenge_id")
         if not cid or cid in seen_consult:
             continue
-        if str(rec.get("status") or "pending") != "pending":
+        rec_status = str(rec.get("status") or "pending")
+        if rec_status not in ("pending", "processing"):
             continue
+        req_file_rec = str(rec.get("request_file") or "")
+        if req_file_rec and Path(req_file_rec).is_file():
+            try:
+                import json as _json
+
+                _rr = _json.loads(Path(req_file_rec).read_text(encoding="utf-8"))
+                if isinstance(_rr, dict) and str(_rr.get("status") or "") in (
+                    "answered",
+                    "failed",
+                    "refused",
+                    "timeout",
+                    "cancelled",
+                    "duplicate",
+                    "provider_filter",
+                ):
+                    continue
+            except Exception:
+                pass
         st = next((i["_status_obj"] for i in infos if i["id"] == cid), {})
         cr = st.get("consult_request") if isinstance(st.get("consult_request"), dict) else {}
-        if cr.get("status") == "answered" or cr.get("response_file"):
+        if cr.get("status") in (
+            "answered",
+            "failed",
+            "refused",
+            "timeout",
+            "cancelled",
+            "duplicate",
+            "provider_filter",
+        ) or cr.get("response_file"):
             continue
         alerts["consult_pending"].append(
             {

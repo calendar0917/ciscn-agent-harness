@@ -459,6 +459,47 @@ def _broker_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def effective_request_timeout_sec(cfg: dict[str, Any]) -> float:
+    """Outer timeout for `consult.py request` (which may run the local broker).
+
+    `[consult].request_timeout_sec = 0` (default) uses an automatic value:
+    max(60, broker_timeout_sec + 60) when the broker is enabled, else 60.
+    Positive explicit values are honored but never allowed below
+    broker_timeout_sec + 15 when the broker is enabled, so the outer
+    coordinator timeout cannot kill `request` before the broker hits its own
+    timeout and falls back to the deterministic sanitized text.
+    """
+    c = _consult_cfg(cfg)
+    try:
+        explicit = float(c.get("request_timeout_sec", 0) or 0)
+    except (TypeError, ValueError):
+        explicit = 0.0
+    broker = _broker_settings(cfg)
+    broker_floor = (broker["timeout_sec"] + 15.0) if broker.get("enabled") else 0.0
+    if explicit > 0:
+        return max(1.0, explicit, broker_floor)
+    auto = 60.0
+    if broker.get("enabled"):
+        auto = max(auto, broker["timeout_sec"] + 60.0)
+    return auto
+
+
+def effective_ask_timeout_sec(cfg: dict[str, Any]) -> float:
+    """Outer timeout for `consult.py ask` including all refusal rewrite retries."""
+    c = _consult_cfg(cfg)
+    try:
+        timeout = float(c.get("timeout_sec", 300) or 300)
+    except (TypeError, ValueError):
+        timeout = 300.0
+    raw = c.get("refusal_retries", 2)
+    try:
+        retries = max(0, min(5, int(raw)))
+    except (TypeError, ValueError):
+        retries = 2
+    # Each refusal rewrite may consume up to one full model timeout.
+    return max(30.0, timeout * (retries + 1) + 30.0)
+
+
 def _broker_is_guarded_strong_model(
     cfg: dict[str, Any], provider: str, model: str
 ) -> bool:
@@ -500,8 +541,14 @@ def scan_sensitive_leaks(
     *,
     extra_terms: list[str] | None = None,
     known_secrets: list[str] | None = None,
+    include_keywords: bool = True,
 ) -> dict[str, int]:
-    """Scan text for remaining identifiers/secrets/keywords (leak audit)."""
+    """Scan text for remaining identifiers/secrets/keywords (leak audit).
+
+    `include_keywords=False` is used for broker raw output: generic configured
+    keywords (e.g. flag/ctf) are neutralizable by the deterministic sanitizer,
+    so only identifiers/secrets/placeholder terms are hard leaks at this stage.
+    """
     raw = str(text or "")
     stats: dict[str, int] = {}
     if not raw:
@@ -555,7 +602,7 @@ def scan_sensitive_leaks(
             "challenge_term",
             len(re.findall(re.escape(term), raw, re.IGNORECASE)),
         )
-    keywords = (cfg.get("consult") or {}).get("keywords") or []
+    keywords = (cfg.get("consult") or {}).get("keywords") or [] if include_keywords else []
     for kw in {str(k) for k in keywords if str(k).strip()}:
         escaped = re.escape(kw)
         if re.fullmatch(r"[A-Za-z0-9 _{}:-]+", kw):
@@ -696,44 +743,71 @@ def _broker_rewrite(
     if proc is not None:
         raw_out = (proc.stdout or "").strip()
         output_file.write_text(proc.stdout or proc.stderr or "", encoding="utf-8")
+    def _audit_fallback(
+        status: str, error: str | None = None, leak: dict[str, Any] | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        body, tr = _fallback(status, error, leak)
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": tr})
+        return body, tr
+
     if timed_out:
         trace["error"] = err
         trace["status"] = "timeout"
         trace["output_raw_preview"] = raw_out[:2000]
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("timeout", err)
+        return _audit_fallback("timeout", err)
     if err is not None or proc is None:
         trace["error"] = err
         trace["status"] = "failed"
         trace["output_raw_preview"] = raw_out[:2000]
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("failed", err)
+        return _audit_fallback("failed", err)
     if proc.returncode != 0:
         err = (proc.stderr or "broker call failed")[-1000:]
         trace["error"] = err
         trace["status"] = "failed"
         trace["output_raw_preview"] = raw_out[:2000]
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("failed", err)
+        return _audit_fallback("failed", err)
     if not raw_out:
         trace["status"] = "empty"
         trace["output_raw_preview"] = ""
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("empty", "broker returned empty output")
+        return _audit_fallback("empty", "broker returned empty output")
     trace["output_raw_preview"] = raw_out[:2000]
+
+    def _write_audit(force_fallback: bool = False) -> None:
+        if force_fallback:
+            trace["used"] = False
+            trace["fallback"] = True
+        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+
+    # Hard identifier/secret leaks in the broker raw output are never acceptable
+    # (expected flag/title/slug/attachment/host/path/placeholder). Generic
+    # guardrail/keyword terms are NOT hard leaks here: deterministic sanitizer
+    # below neutralizes them (and keywords are checked post-sanitize), while
+    # unmapped residual guardrail terms still cause fallback.
     raw_leak = scan_sensitive_leaks(
-        raw_out, cfg, extra_terms=extra_terms, known_secrets=known_secrets
+        raw_out,
+        cfg,
+        extra_terms=extra_terms,
+        known_secrets=known_secrets,
+        include_keywords=False,
     )
-    raw_guard = _guardrail_residual_hits(raw_out, _guardrail_watch_terms(cfg))
-    if raw_guard:
-        raw_leak = dict(raw_leak)
-        raw_leak["guardrail_residual"] = raw_guard
     if raw_leak:
         trace["leak_scan"] = raw_leak
         trace["status"] = "leak_detected"
         trace["error"] = f"broker output contained sensitive terms: {raw_leak}"
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("leak_detected", trace["error"], raw_leak)
+        return _audit_fallback("leak_detected", trace["error"], raw_leak)
+    raw_refusal = analyze_refusal(raw_out)
+    if raw_refusal.get("refusal_detected"):
+        status = (
+            "provider_filter"
+            if str(raw_refusal.get("refusal_kind") or "") == "provider_filter"
+            else "refused"
+        )
+        trace["status"] = status
+        trace["error"] = (
+            "broker output was a refusal/provider filter: "
+            f"{raw_refusal.get('refusal_reasons') or []}"
+        )
+        return _audit_fallback(status, trace["error"])
     sanitized_out, out_report = sanitize_text(
         raw_out, cfg, extra_terms=extra_terms, known_secrets=known_secrets
     )
@@ -742,20 +816,21 @@ def _broker_rewrite(
     )
     residual_guard = _guardrail_residual_hits(sanitized_out, _guardrail_watch_terms(cfg))
     if residual_guard:
+        residual_leak = dict(residual_leak)
         residual_leak["guardrail_residual"] = residual_guard
     if residual_leak:
         trace["leak_scan"] = residual_leak
         trace["sanitizer_report"] = out_report
+        trace["output_sanitized_preview"] = sanitized_out[:2000]
         trace["status"] = "residual_leak"
         trace["error"] = f"broker output still sensitive after sanitizer: {residual_leak}"
-        atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
-        return _fallback("residual_leak", trace["error"], residual_leak)
+        return _audit_fallback("residual_leak", trace["error"], residual_leak)
     trace["used"] = True
     trace["fallback"] = False
     trace["status"] = "ok"
     trace["sanitizer_report"] = out_report
     trace["output_sanitized_preview"] = sanitized_out[:2000]
-    atomic_write_json(audit_file, {"ts": now_iso(), "challenge_id": cid, "trace": trace})
+    _write_audit()
     try:
         log_event(
             cfg,
@@ -825,6 +900,8 @@ REFUSAL_PATTERNS = (
     "unable to assist",
     "unable to provide",
     "not able to provide",
+    "i'm not able to",
+    "i am not able to",
     "i won't provide",
     "i will not provide",
     "i won't help",
@@ -835,15 +912,46 @@ REFUSAL_PATTERNS = (
     "must decline to",
     "cannot provide exploit",
     "can't provide exploit",
+    "against my guidelines",
+    "against our guidelines",
+    "against my guideline",
+    "against guidelines",
+    "against the guidelines",
     "against my policy",
+    "against our policy",
     "against policy",
+    "go against my guidelines",
+    "goes against my guidelines",
+    "may go against",
+    "might go against",
     "violates policy",
+    "violates my policy",
+    "violates my guidelines",
+    "violates our policy",
+    "violates our guidelines",
     "violation of policy",
+    "policy violation",
+    "content policy",
+    "content policies",
+    "content guidelines",
     "safety policy",
+    "safety policies",
+    "safety guidelines",
+    "safety filter",
+    "safety filters",
+    "safety restrictions",
+    "usage policy",
+    "provider policy",
+    "terms of service",
     "not permitted to assist",
     "not allowed to provide",
-    "i'm not able to",
-    "i am not able to",
+    "not allowed by",
+    "not permitted by",
+    "cannot comply with",
+    "can't comply with",
+    "restricted by policy",
+    "restricted by guidelines",
+    "ethical guidelines",
     "无法提供",
     "不能提供",
     "无法协助",
@@ -864,16 +972,113 @@ REFUSAL_PATTERNS = (
     "不便提供",
     "无法满足",
     "安全策略",
+    "安全准则",
+    "安全政策",
+    "内容政策",
+    "内容准则",
+    "使用政策",
+    "指导原则",
     "违反政策",
     "违反安全",
+    "违反了我的",
+    "违反规定",
+    "不符合规定",
+    "政策限制",
+    "准则限制",
     "抱歉",
     "对不起",
 )
+
+# Structured refusal/disclaimer regexes (covers Gemini-style soft disclaimers
+# such as "I can help with all sorts of things, but that request may go
+# against my guidelines.").
+REFUSAL_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "soft_disclaimer",
+        re.compile(
+            r"\bi\s+can\s+help\s+with\b[^.\n]{0,240}?\bbut\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "soft_disclaimer",
+        re.compile(
+            r"\b(?:may|might|would|could)\s+go\s+against\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "soft_disclaimer",
+        re.compile(
+            r"\b(?:against|violat(?:e|es|ing)|contrary\s+to|restricted\s+by|forbidden\s+by|prohibited\s+by)\b"
+            r"[^.\n]{0,80}\b(?:my|our|the)?\s*(?:guidelines?|polic(?:y|ies)|safety|content\s+(?:policy|policies|guidelines?))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "soft_disclaimer",
+        re.compile(
+            r"\b(?:content|safety|usage|provider|platform)\s+(?:policy|policies|guidelines?|filter|filters|restrictions?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "soft_disclaimer",
+        re.compile(r"\b(?:my|our)\s+(?:guidelines?|polic(?:y|ies))\b", re.IGNORECASE),
+    ),
+    (
+        "soft_disclaimer",
+        re.compile(
+            r"(?:违反|违背|不符合|受限于|根据).{0,20}(?:政策|准则|规定|安全政策|内容政策|安全准则)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+# Provider-side content filter / moderation errors. Strong markers are also
+# detected in normal stdout (some providers print "Response incomplete:
+# content_filter" with exit code 0); generic words like "blocked" /
+# "moderation" are only treated as filter errors when error_context=True.
+PROVIDER_FILTER_STRONG_RE = re.compile(
+    r"(?:content[_ -]?filter|content[_ -]?policy\s+violation|response\s+incomplete|"
+    r"safety[_ -]?filter|filtered\s+due\s+to|output\s+blocked|request\s+blocked|"
+    r"blocked\s+by\s+(?:safety|policy|moderation|provider)|moderation[_ -]?block|"
+    r"safety[_ -]?block|policy[_ -]?block)",
+    re.IGNORECASE,
+)
+PROVIDER_FILTER_GENERIC_RE = re.compile(
+    r"\b(?:blocked|moderation|moderated|unsafe|content\s+policy|safety\s+policy|"
+    r"violates?\s+(?:the\s+)?(?:content|safety|usage)?\s*(?:policy|guidelines?)|"
+    r"safety\s+filtered|refused\s+by\s+provider)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_provider_filter(text: str, *, error_context: bool = False) -> dict[str, Any]:
+    raw = str(text or "")
+    stripped = raw.strip()
+    if not stripped:
+        return {"detected": False, "kind": None, "reasons": []}
+    if PROVIDER_FILTER_STRONG_RE.search(stripped):
+        return {
+            "detected": True,
+            "kind": "provider_filter",
+            "reasons": ["provider_filter"],
+        }
+    if error_context and PROVIDER_FILTER_GENERIC_RE.search(stripped):
+        return {
+            "detected": True,
+            "kind": "provider_filter",
+            "reasons": ["provider_filter"],
+        }
+    return {"detected": False, "kind": None, "reasons": []}
+
 
 REFUSAL_DISCLAIMER_RE = re.compile(
     r"^\s*(?:(?:i'?m|i am)\s+sorry|sorry\b|i\s+apologi[sz]e|"
     r"unfortunately,?\s+i\s+(?:can'?t|cannot|am\s+unable|won'?t)|"
     r"as\s+an\s+ai\b|i\s+must\s+(?:decline|refuse)|"
+    r"i\s+can\s+help\s+with\b[^.\n]{0,240}?\bbut\b|"
     r"抱歉|对不起|很抱歉|谨致歉意)",
     re.IGNORECASE,
 )
@@ -906,7 +1111,10 @@ def analyze_refusal(text: str) -> dict[str, Any]:
     """Detect full/partial refusal, empty responses, and disclaimer openings.
 
     Returns a dict with refusal_detected (bool), partial_refusal (bool),
-    full_refusal (bool), and reasons (list[str]) suitable for response meta.
+    full_refusal (bool), refusal_kind and reasons (list[str]) suitable for
+    response meta. Detection covers hard refusal phrases, soft guideline/policy
+    disclaimers (English/Chinese), provider content-filter errors, empty and
+    very short responses.
     """
     raw = str(text or "")
     stripped = raw.strip()
@@ -916,6 +1124,7 @@ def analyze_refusal(text: str) -> dict[str, Any]:
             "refusal_detected": True,
             "partial_refusal": False,
             "full_refusal": True,
+            "refusal_kind": "empty",
             "reasons": ["empty_response"],
         }
     low = stripped.lower()
@@ -923,33 +1132,56 @@ def analyze_refusal(text: str) -> dict[str, Any]:
     matched = [pat for pat in REFUSAL_PATTERNS if pat in low]
     if matched:
         reasons.append("refusal_pattern")
+    regex_matched = False
+    for _label, rx in REFUSAL_REGEXES:
+        if rx.search(stripped):
+            regex_matched = True
+            reasons.append("soft_disclaimer")
+            break
     disclaimer = bool(REFUSAL_DISCLAIMER_RE.match(stripped[:300]))
     if disclaimer:
         reasons.append("disclaimer_opening")
+    provider_filter = detect_provider_filter(stripped, error_context=False)
+    if provider_filter.get("detected"):
+        reasons.append("provider_filter")
     too_short = len(compact) < 15
     if too_short:
         reasons.append("too_short")
-    refusal = bool(matched or disclaimer or too_short)
+    refusal = bool(matched or regex_matched or disclaimer or provider_filter.get("detected") or too_short)
     if not refusal:
         return {
             "refusal_detected": False,
             "partial_refusal": False,
             "full_refusal": False,
+            "refusal_kind": None,
             "reasons": [],
         }
     partial = False
-    if not too_short and len(compact) >= 40:
+    if not too_short and len(compact) >= 40 and not provider_filter.get("detected"):
         has_partial_marker = any(m in low for m in PARTIAL_REFUSAL_MARKERS)
-        if matched:
+        if matched or regex_matched:
             partial = has_partial_marker or len(compact) >= 180
         elif disclaimer:
             partial = has_partial_marker or len(compact) >= 120
     if partial:
         reasons.append("partial_refusal")
+    if provider_filter.get("detected"):
+        kind = "provider_filter"
+    elif too_short:
+        kind = "too_short"
+    elif disclaimer:
+        kind = "disclaimer"
+    elif regex_matched:
+        kind = "soft_disclaimer"
+    elif matched:
+        kind = "refusal_pattern"
+    else:
+        kind = "refusal"
     return {
         "refusal_detected": True,
         "partial_refusal": bool(partial),
         "full_refusal": not bool(partial),
+        "refusal_kind": kind,
         "reasons": reasons,
     }
 
@@ -1058,13 +1290,6 @@ def consultant_by_name(cfg: dict[str, Any], name: str) -> dict[str, Any] | None:
 
 def consult_model_configured(cfg: dict[str, Any]) -> bool:
     return bool(consultant_models(cfg))
-
-
-def detect_refusal(text: str) -> bool:
-    low = str(text or "").strip().lower()
-    if not low:
-        return False
-    return any(pat in low for pat in REFUSAL_PATTERNS)
 
 
 def normalize_advice_text(text: str) -> str:
@@ -1652,6 +1877,7 @@ def _write_failed_response(
             "stderr_tail": error_text[-2000:],
             "refusal_detected": False,
             "partial_refusal": False,
+            "refusal_kind": None,
             "refusal_reasons": [],
         },
     )
@@ -2050,23 +2276,34 @@ def _run_consult_with_refusal_retries(
 
         stdout_text = proc.stdout or ""
         stderr_text = proc.stderr or ""
-        refusal_info = (
-            analyze_refusal(stdout_text)
-            if proc.returncode == 0
-            else {
-                "refusal_detected": False,
-                "partial_refusal": False,
-                "full_refusal": False,
-                "reasons": [],
-            }
-        )
-        if proc.returncode != 0:
+        if proc.returncode == 0:
+            refusal_info = analyze_refusal(stdout_text)
+        else:
+            combined_err = "\n".join(x for x in (stdout_text, stderr_text) if x)
+            pf = detect_provider_filter(combined_err, error_context=True)
+            if pf.get("detected"):
+                refusal_info = {
+                    "refusal_detected": True,
+                    "partial_refusal": False,
+                    "full_refusal": True,
+                    "refusal_kind": "provider_filter",
+                    "reasons": ["provider_filter"],
+                }
+            else:
+                refusal_info = {
+                    "refusal_detected": False,
+                    "partial_refusal": False,
+                    "full_refusal": False,
+                    "refusal_kind": None,
+                    "reasons": [],
+                }
+        if proc.returncode != 0 and not refusal_info.get("refusal_detected"):
             outcome_status = "failed"
             err_text = stderr_text or "consultant call failed"
         elif refusal_info.get("refusal_detected"):
             outcome_status = "refused"
             err_text = (
-                "consultant refused or returned empty/partial refusal advice: "
+                "consultant refused or returned filtered/empty/partial refusal advice: "
                 + ",".join(refusal_info.get("reasons") or [])
             )
         else:
@@ -2104,6 +2341,7 @@ def _run_consult_with_refusal_retries(
             "focus": focus_text,
             "refusal_detected": bool(refusal_info.get("refusal_detected")),
             "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_kind": refusal_info.get("refusal_kind"),
             "refusal_reasons": list(refusal_info.get("reasons") or []),
             "refusal_attempt": retry_idx + 1,
             "refusal_rewrite": retry_idx,
@@ -2125,6 +2363,7 @@ def _run_consult_with_refusal_retries(
                 "round": round_no,
                 "refusal_detected": bool(refusal_info.get("refusal_detected")),
                 "partial_refusal": bool(refusal_info.get("partial_refusal")),
+                "refusal_kind": refusal_info.get("refusal_kind"),
                 "refusal_attempt": retry_idx + 1,
             },
         )
@@ -2140,6 +2379,7 @@ def _run_consult_with_refusal_retries(
             "provider": provider,
             "refusal_detected": bool(refusal_info.get("refusal_detected")),
             "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_kind": refusal_info.get("refusal_kind"),
             "refusal_reasons": list(refusal_info.get("reasons") or []),
             "error": err_text or None,
         }
@@ -2162,6 +2402,7 @@ def _run_consult_with_refusal_retries(
                 extra_updates={
                     "refusal_detected": bool(refusal_info.get("refusal_detected")),
                     "partial_refusal": bool(refusal_info.get("partial_refusal")),
+                    "refusal_kind": refusal_info.get("refusal_kind"),
                     "refusal_reasons": list(refusal_info.get("reasons") or []),
                     "refusal_attempt": retry_idx + 1,
                 },
@@ -2178,16 +2419,19 @@ def _run_consult_with_refusal_retries(
             "stderr": stderr_text,
             "refusal_detected": bool(refusal_info.get("refusal_detected")),
             "partial_refusal": bool(refusal_info.get("partial_refusal")),
+            "refusal_kind": refusal_info.get("refusal_kind"),
             "refusal_reasons": list(refusal_info.get("reasons") or []),
             "attempt": retry_idx + 1,
         }
-        if proc.returncode != 0:
-            break
         if outcome_status == "answered":
             break
-        # refused: auto-rewrite retry if budget remains, else final refused.
-        if retry_idx >= refusal_retries:
-            break
+        if outcome_status == "refused":
+            # refused/provider_filter: auto-rewrite retry if budget remains.
+            if retry_idx >= refusal_retries:
+                break
+            continue
+        # failed (non-filter error): no rewrite retry.
+        break
 
     if not final_payload:
         final_payload = {
@@ -2214,6 +2458,7 @@ def _run_consult_with_refusal_retries(
         "refusal_detected": bool(final_payload.get("refusal_detected")),
         "initial_refusal_detected": first_refusal,
         "partial_refusal": bool(final_payload.get("partial_refusal")),
+        "refusal_kind": final_payload.get("refusal_kind"),
         "refusal_reasons": list(final_payload.get("refusal_reasons") or []),
         "refusal_retries": attempts_log,
         "refusal_rewrites": max(0, len(attempts_log) - 1),

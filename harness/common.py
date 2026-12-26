@@ -2015,6 +2015,86 @@ def normalize_blocked_reason(value: Any) -> str | None:
     return raw[:80]
 
 
+def _nonneg_int(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def root_main_tokens_total(st: dict[str, Any]) -> int:
+    """Root/main-attempt token total, excluding static fan-out branches.
+
+    New statuses persist `tokens_total_main`; legacy statuses without it fall
+    back to non-branch attempt_history entries (then to tokens_total when no
+    branches exist), so branch aggregation never double counts.
+    """
+    if st.get("tokens_total_main") is not None:
+        return _nonneg_int(st.get("tokens_total_main"))
+    branches = [b for b in (st.get("branches") or []) if isinstance(b, dict)]
+    if branches:
+        vals: list[int] = []
+        for e in st.get("attempt_history") or []:
+            if not isinstance(e, dict) or e.get("branch_id"):
+                continue
+            if e.get("tokens_total") is not None:
+                vals.append(_nonneg_int(e.get("tokens_total")))
+        if vals:
+            return max(vals)
+    return _nonneg_int(st.get("tokens_total"))
+
+
+def root_main_cumulative_tokens(st: dict[str, Any]) -> int:
+    """Root/main session cumulative tokens, excluding static branches."""
+    if st.get("cumulative_tokens_main") is not None:
+        return _nonneg_int(st.get("cumulative_tokens_main"))
+    branches = [b for b in (st.get("branches") or []) if isinstance(b, dict)]
+    if branches:
+        vals: list[int] = []
+        for e in st.get("attempt_history") or []:
+            if not isinstance(e, dict) or e.get("branch_id"):
+                continue
+            if e.get("cumulative_tokens") is not None:
+                vals.append(_nonneg_int(e.get("cumulative_tokens")))
+        if vals:
+            return max(vals)
+    return _nonneg_int(st.get("cumulative_tokens"))
+
+
+def recompute_root_token_totals(st: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate branch tokens/cumulative into root status idempotently.
+
+    Root `tokens_total`/`cumulative_tokens` include ALL attempts/sessions
+    (main + static fan-out branches). The split fields preserve compatibility
+    and make the composition explicit:
+      tokens_total_main + tokens_total_branches == tokens_total
+      cumulative_tokens_main + cumulative_tokens_branches == cumulative_tokens
+    """
+    main_t = root_main_tokens_total(st)
+    branch_t = 0
+    main_c = root_main_cumulative_tokens(st)
+    branch_c = 0
+    branches = [b for b in (st.get("branches") or []) if isinstance(b, dict)]
+    for b in branches:
+        branch_t += _nonneg_int(b.get("tokens_total"))
+        branch_c += _nonneg_int(b.get("cumulative_tokens"))
+    if not branches:
+        # Root-only/legacy mutators may set tokens_total/cumulative_tokens
+        # directly; keep them as main totals instead of clobbering with a
+        # previously-normalized split field.
+        main_t = max(main_t, _nonneg_int(st.get("tokens_total")))
+        main_c = max(main_c, _nonneg_int(st.get("cumulative_tokens")))
+    st["tokens_total_main"] = main_t
+    st["tokens_total_branches"] = branch_t
+    st["branches_tokens_total"] = branch_t
+    st["tokens_total"] = main_t + branch_t
+    st["cumulative_tokens_main"] = main_c
+    st["cumulative_tokens_branches"] = branch_c
+    st["cumulative_tokens_all"] = main_c + branch_c
+    st["cumulative_tokens"] = main_c + branch_c
+    return st
+
+
 def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(st, dict):
         return st
@@ -2072,6 +2152,12 @@ def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
         st["main_attempts"] = max(0, int(st.get("attempts") or 0) - branches_used)
     if "tokens_total" not in st or st.get("tokens_total") is None:
         st["tokens_total"] = int((st.get("last_usage") or {}).get("totalTokens") or 0) if isinstance(st.get("last_usage"), dict) else 0
+    # Root aggregate tokens/cumulative always include branches; recomputation
+    # is idempotent so repeated normalize/update cycles never double count.
+    # Branch-local status files have their own `branch_id` and must keep
+    # branch-local totals untouched (their tokens_total_main is not root main).
+    if not st.get("branch_id"):
+        recompute_root_token_totals(st)
     return st
 
 
@@ -2155,6 +2241,7 @@ def update_status(
             raise FileNotFoundError(f"status.json missing for {cid}: {path}")
         if mutator is not None:
             mutator(st)
+        st = normalize_status(st)
         st["updated_at"] = now_iso()
         atomic_write_json(path, st)
         return st
@@ -2175,8 +2262,14 @@ RUNTIME_STATUS_KEYS = frozenset(
         "heartbeat_at",
         "context_tokens",
         "cumulative_tokens",
+        "cumulative_tokens_main",
+        "cumulative_tokens_branches",
+        "cumulative_tokens_all",
         "attempt_cumulative_tokens",
         "tokens_total",
+        "tokens_total_main",
+        "tokens_total_branches",
+        "branches_tokens_total",
         "last_activity_at",
         "notes_updated_at",
         "wrapup",

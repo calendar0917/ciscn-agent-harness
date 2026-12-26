@@ -1070,6 +1070,24 @@ def _parse_saved_paths(stdout: str, cfg: dict[str, Any], cid: str) -> dict[str, 
     return {"request_file": request_file, "prompt_file": prompt_file, "sanitizer_report": report}
 
 
+def _consult_request_timeout(cfg: dict[str, Any]) -> float:
+    try:
+        import consult as consult_mod
+
+        return float(consult_mod.effective_request_timeout_sec(cfg))
+    except Exception:
+        return 60.0
+
+
+def _consult_ask_timeout(cfg: dict[str, Any]) -> float:
+    try:
+        import consult as consult_mod
+
+        return float(consult_mod.effective_ask_timeout_sec(cfg))
+    except Exception:
+        return 360.0
+
+
 def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str | None) -> tuple[dict[str, Any], int]:
     consult_cfg = cfg.get("consult") or {}
     try:
@@ -1078,6 +1096,8 @@ def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str |
         model_configured = consult_mod.consult_model_configured(cfg)
     except Exception:
         model_configured = bool(str(consult_cfg.get("model") or "").strip())
+    req_timeout = _consult_request_timeout(cfg)
+    ask_timeout = _consult_ask_timeout(cfg)
     if args.consult_cmd == "skip":
         cid = args.challenge
         if read_status(cfg, cid) is None:
@@ -1160,7 +1180,7 @@ def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str |
             subargs += ["--term", term]
         if args.print_prompt:
             subargs.append("--print-prompt")
-        rc, out, err = _run_consult_script(cfg, top_config, subargs, timeout=60)
+        rc, out, err = _run_consult_script(cfg, top_config, subargs, timeout=req_timeout)
         paths = _parse_saved_paths(out, cfg, args.challenge)
         payload: dict[str, Any] = {
             "ok": rc == 0,
@@ -1217,14 +1237,26 @@ def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str |
                 },
                 0,
             )
-        rc, out, err = _run_consult_script(cfg, top_config, ["ask", "--request", req_file], timeout=360)
+        rc, out, err = _run_consult_script(cfg, top_config, ["ask", "--request", req_file], timeout=ask_timeout)
+        ask_status = "answered" if rc == 0 else "failed"
+        if rc == 0:
+            try:
+                rec_after = json.loads(Path(req_file).read_text(encoding="utf-8"))
+                if isinstance(rec_after, dict) and str(rec_after.get("status") or "") in (
+                    "refused",
+                    "failed",
+                    "timeout",
+                ):
+                    ask_status = str(rec_after.get("status"))
+            except Exception:
+                pass
         return (
             {
                 "ok": rc == 0,
                 "action": "consult-ask",
                 "challenge": cid or None,
                 "sanitized": True,
-                "status": "answered" if rc == 0 else "failed",
+                "status": ask_status,
                 "pending": False,
                 "model_configured": True,
                 "returncode": rc,
@@ -1244,7 +1276,7 @@ def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str |
         req_subargs += ["--question-file", args.question_file]
     elif args.question:
         req_subargs += ["--question", args.question]
-    rc_req, out_req, err_req = _run_consult_script(cfg, top_config, req_subargs, timeout=60)
+    rc_req, out_req, err_req = _run_consult_script(cfg, top_config, req_subargs, timeout=req_timeout)
     if rc_req != 0:
         return _error(
             "consult-ask",
@@ -1273,14 +1305,26 @@ def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str |
         )
     if not req_file:
         return _error("consult-ask", "sanitized request saved but request_file could not be resolved")
-    rc, out, err = _run_consult_script(cfg, top_config, ["ask", "--request", str(req_file)], timeout=360)
+    rc, out, err = _run_consult_script(cfg, top_config, ["ask", "--request", str(req_file)], timeout=ask_timeout)
+    ask_status = "answered" if rc == 0 else "failed"
+    if rc == 0:
+        try:
+            rec_after = json.loads(Path(str(req_file)).read_text(encoding="utf-8"))
+            if isinstance(rec_after, dict) and str(rec_after.get("status") or "") in (
+                "refused",
+                "failed",
+                "timeout",
+            ):
+                ask_status = str(rec_after.get("status"))
+        except Exception:
+            pass
     return (
         {
             "ok": rc == 0,
             "action": "consult-ask",
             "challenge": args.challenge,
             "sanitized": True,
-            "status": "answered" if rc == 0 else "failed",
+            "status": ask_status,
             "pending": False,
             "model_configured": True,
             "returncode": rc,

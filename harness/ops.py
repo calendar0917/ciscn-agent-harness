@@ -391,6 +391,45 @@ def _stop_single_branch(
     )
     bst = read_status_path(challenge_dir(cfg, cid, branch_id) / "status.json") or {}
     pid = bst.get("worker_pid") or (rec.get("worker_pid") if rec else None)
+    now = now_iso()
+    # Mark terminal ops state BEFORE killing the worker so a concurrent
+    # coordinator monitor/finalize or worker exit can never overwrite it.
+    try:
+        def bmut_pre(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["status"] = terminal_status
+            s["terminal_status"] = terminal_status
+            s["terminal_source"] = "ops"
+            s["stopped_by_ops"] = True
+            s["stop_reason"] = reason
+            s["phase"] = "finished"
+            s["phase_since"] = now
+            s["heartbeat_at"] = now
+            s["finished_at"] = now
+            s["last_error"] = reason
+            s["wrapup"] = None
+            s["wrapup_reason"] = None
+        update_status(cfg, cid, bmut_pre, branch_id=branch_id)
+    except Exception:
+        pass
+
+    def rmut_pre(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
+        for b in s.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("branch_id") or "") == branch_id:
+                b["status"] = terminal_status
+                b["terminal_status"] = terminal_status
+                b["terminal_source"] = "ops"
+                b["stopped_by_ops"] = True
+                b["stop_reason"] = reason
+                b["phase"] = "finished"
+                b["finished_at"] = now
+                b["last_error"] = reason
+    try:
+        update_status(cfg, cid, rmut_pre)
+    except Exception:
+        pass
+
     kill_info: dict[str, Any] = {"pid": pid, "killed": False}
     if pid and _pid_alive(int(pid)):
         kill_info = _kill_pid_if_worker(coord, cid, int(pid), branch_id=branch_id)
@@ -407,11 +446,14 @@ def _stop_single_branch(
         extra={"attempt": attempt_no, "branch_id": branch_id} if attempt_no > 0 else {"branch_id": branch_id},
         branch_id=branch_id,
     )
-    now = now_iso()
     try:
         def bmut(s: dict[str, Any]) -> None:
             s = normalize_status(s)
             s["status"] = terminal_status
+            s["terminal_status"] = terminal_status
+            s["terminal_source"] = "ops"
+            s["stopped_by_ops"] = True
+            s["stop_reason"] = reason
             s["phase"] = "finished"
             s["phase_since"] = now
             s["heartbeat_at"] = now
@@ -431,6 +473,10 @@ def _stop_single_branch(
         for b in s.get("branches") or []:
             if isinstance(b, dict) and str(b.get("branch_id") or "") == branch_id:
                 b["status"] = terminal_status
+                b["terminal_status"] = terminal_status
+                b["terminal_source"] = "ops"
+                b["stopped_by_ops"] = True
+                b["stop_reason"] = reason
                 b["phase"] = "finished"
                 b["finished_at"] = now
                 b["worker_pid"] = None

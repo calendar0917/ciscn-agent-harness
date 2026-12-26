@@ -68,6 +68,9 @@ from common import (
     normalize_flag_confidence,
     normalize_flags,
     normalize_status,
+    recompute_root_token_totals,
+    root_main_cumulative_tokens,
+    root_main_tokens_total,
     now_iso,
     parse_iso,
     path_cfg,
@@ -1588,11 +1591,16 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
     stderr_path = logs_dir / f"{slug}.stderr.log"
     prompt_path.write_text(prompt, encoding="utf-8")
 
-    base_tokens = int(st.get("tokens_total") or 0)
-    try:
-        base_cumulative_tokens = max(0, int(st.get("cumulative_tokens") or 0))
-    except (TypeError, ValueError):
-        base_cumulative_tokens = 0
+    branch_mode = bool(branch_id or st.get("branch_id"))
+    if branch_mode:
+        base_tokens = int(st.get("tokens_total") or 0)
+        try:
+            base_cumulative_tokens = max(0, int(st.get("cumulative_tokens") or 0))
+        except (TypeError, ValueError):
+            base_cumulative_tokens = 0
+    else:
+        base_tokens = root_main_tokens_total(st)
+        base_cumulative_tokens = root_main_cumulative_tokens(st)
     notes_path = cdir / "notes.md"
     notes_sig = _file_signature(notes_path)
 
@@ -1687,12 +1695,16 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
 
     def update_tokens_status(parser_obj: StreamParser) -> None:
         total = base_tokens + parser_obj.attempt_tokens
+
+        def mut(s: dict[str, Any]) -> None:
+            if branch_mode:
+                s["tokens_total"] = max(int(s.get("tokens_total") or 0), total)
+            else:
+                s["tokens_total_main"] = max(root_main_tokens_total(s), total)
+                recompute_root_token_totals(s)
+
         try:
-            update_status(
-                cfg,
-                cid,
-                lambda s: s.__setitem__("tokens_total", max(int(s.get("tokens_total") or 0), total)),
-            )
+            update_status(cfg, cid, mut)
         except FileNotFoundError:
             pass
 
@@ -2173,10 +2185,18 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
                 s["last_tool_event_at"] = last_tool_event_at
                 s["heartbeat_at"] = heartbeat_at
                 s["context_tokens"] = int(parser_obj.context_tokens)
-                s["cumulative_tokens"] = int(max(int(s.get("cumulative_tokens") or 0), cumulative_now))
                 s["attempt_cumulative_tokens"] = int(parser_obj.cumulative_tokens)
-                if total_now > 0:
-                    s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_now)
+                if branch_mode:
+                    s["cumulative_tokens"] = int(max(int(s.get("cumulative_tokens") or 0), cumulative_now))
+                    if total_now > 0:
+                        s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_now)
+                else:
+                    s["cumulative_tokens_main"] = int(
+                        max(root_main_cumulative_tokens(s), cumulative_now)
+                    )
+                    if total_now > 0:
+                        s["tokens_total_main"] = max(root_main_tokens_total(s), total_now)
+                    recompute_root_token_totals(s)
                 if last_activity_ts and str(last_activity_ts) >= str(s.get("last_activity_at") or ""):
                     s["last_activity_at"] = last_activity_ts
                 if wrap_state.get("active"):
@@ -3607,16 +3627,40 @@ def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = N
         s["last_duration_sec"] = duration
         s["last_usage"] = parsed.get("usage")
         s["last_stop_reason"] = parsed.get("stop_reason")
-        s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_tokens)
+        if branch_mode:
+            s["tokens_total"] = max(int(s.get("tokens_total") or 0), total_tokens)
+        else:
+            s["tokens_total_main"] = max(root_main_tokens_total(s), total_tokens)
         s["last_activity_at"] = now_end
         s["phase"] = "finished"
         s["phase_since"] = now_end
         s["heartbeat_at"] = now_end
         s["last_event_at"] = s.get("last_event_at") or now_end
         s["context_tokens"] = context_tokens
-        s["cumulative_tokens"] = max(int(s.get("cumulative_tokens") or 0), cumulative_tokens)
+        if branch_mode:
+            s["cumulative_tokens"] = max(int(s.get("cumulative_tokens") or 0), cumulative_tokens)
+        else:
+            s["cumulative_tokens_main"] = max(
+                root_main_cumulative_tokens(s), cumulative_tokens
+            )
         s["attempt_cumulative_tokens"] = attempt_cumulative_tokens
+        if not branch_mode:
+            recompute_root_token_totals(s)
         s["wrapup"] = wrapup_info
+        # Explicit ops/terminal status must win over worker exit finalization:
+        # only supplement process/usage fields, never overwrite terminal
+        # cancelled/abandoned/solved state (also covers ops stop racing exit).
+        cur_terminal = str(s.get("status") or "")
+        protected_terminal = bool(
+            s.get("stopped_by_ops")
+            or str(s.get("terminal_source") or "") == "ops"
+            or str(s.get("terminal_status") or "") in ("cancelled", "abandoned", "cancelled_winner")
+            or cur_terminal in ("cancelled", "abandoned", "cancelled_winner", "solved")
+        )
+        if protected_terminal:
+            s["worker_pid"] = None
+            s["finished_at"] = s.get("finished_at") or now_end
+            return
         if rpc_enabled:
             hs = (rpc_outcome or {}).get("handshake_state")
             hs = hs if isinstance(hs, dict) else {}

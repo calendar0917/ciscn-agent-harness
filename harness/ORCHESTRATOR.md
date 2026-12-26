@@ -169,6 +169,16 @@ python3 harness/monitor.py watch --once
 - `partial`：只把缺失子题列给 worker/用户；有平台结果就 `flag-result`；重试会自动聚焦缺失子题。
 - 向用户汇报要简洁：进度（已验证/平台确认/运行中/等待数）、异常（卡点/资源/环境）、需要人工做的事（给平台靶机地址、平台提交/确认 flag、配置 consult model），不要贴大段日志或完整 notes。
 
+
+### RUN7 行为补充（consult/broker/拒答/异步/墙钟/分支 tokens/stop）
+
+- 自动 consult/fan-out 异步后台执行，主循环不再被 broker/强模型阻塞；同一题同时只有一个 consult 任务（`consult_in_progress=true`），完成结果在主线程应用到 advice/knowledge/retry/branch。观测到 `consult_interrupted` 表示 coordinator shutdown 中断了在途咨询，不是解题失败。
+- `[consult].request_timeout_sec=0` 自动覆盖 broker 超时+余量；broker 输出先确定性 sanitize（标识符+guardrail 词中性化）再做硬泄漏/残余扫描，自然 guardrail 词不再误报 fallback；fallback 原因以 `request.broker`/audit `trace.fallback` 为准（`leak_detected` 也写入 `fallback=true`）。
+- 拒答检测覆盖软性 guidelines/policy/safety 声明和 provider `content_filter`/`blocked`/`moderation` 错误，并继续 `refusal_retries` 抽象改写；拒答/过滤文本永不进入 advice/knowledge/notes/下一 attempt prompt，模型状态为 `refused`/`failed`。
+- 根 `status.tokens_total`/`cumulative_tokens` 已汇总 main+所有分支（拆分字段 `tokens_total_main/branches`、`cumulative_tokens_main/branches/all`），多分支/重复 finalize 不双计。
+- `global_max_wall_sec` 在无 `competition.start_time` 时按 `state/coordinator/started_at` 真实墙钟计算（不再累加各题 elapsed）；需要显式新 run 用 `coordinator.py reset-run-clock`（或删该文件），wave gating 仍独立按 competition.start_time。
+- `ctl stop --branch`/abandon 的终态优先：worker 退出/协调器 finalize 不会把已 `cancelled`/`abandoned` 分支覆盖为 failed，分支记录保留 `stopped_by_ops=true`/`stop_reason`；monitor 不再把 failed/refused/answered 的 request 当 `consult_pending`。
+
 ## 5. 禁止事项
 
 - 不伪造 flag、不自证 solved、不把本地验证当平台确认；`flag-result --ok` 只在平台/人类确认后执行。

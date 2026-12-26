@@ -311,6 +311,7 @@ class HarnessTestBase(unittest.TestCase):
             "broker_thinking",
             "broker_executable",
             "broker_timeout_sec",
+            "request_timeout_sec",
             "worker_requests_enabled",
             "worker_max_requests_per_attempt",
         ):
