@@ -1,6 +1,6 @@
 ---
 name: ctf-orchestrator
-description: 接管并调度 CISCN CTF harness 全流水线：环境预检、收题/平台靶机授权、启动 coordinator、用 monitor/ctl 做态势监控与策略/重试/并行/脱敏咨询决策。当用户要求接管 CTF 编排、丢题给 harness、查看/调度比赛进度或人工介入时使用。
+description: 接管并调度 CISCN CTF harness 全流水线：环境预检、收题/平台靶机授权、启动 coordinator、用 monitor/ctl 做态势监控与策略/重试/并行/脱敏咨询决策；Phase 1 支持多强模型 fan-out、static 隔离并行分支/共享知识、分支级 pause/stop 与主管 consult 覆盖。当用户要求接管 CTF 编排、丢题给 harness、查看/调度比赛进度或人工介入时使用。
 ---
 
 # CTF Orchestrator（控制面会话）
@@ -112,12 +112,15 @@ python3 harness/monitor.py watch --once
   - 换 thinking：第一次失败后默认策略阶梯会到 `max`；手动可用 `ctl retry --challenge <id> --thinking max`。
   - 换模型：同一模型连续无进展可 `ctl retry --challenge <id> --model <alt-model>`（先确认 doctor/`pi --list-models` 有该模型）。
   - 调整预算/次数/波次：`ctl retry --challenge <id> --max-attempts N --max-wall-sec S --max-tokens N --priority P --wave W`。
-  - 单题暂停调度：`ctl pause/resume --challenge <id>`（暂停不打断正在跑的 worker；要终止用 `stop`）。
+  - 单题暂停调度：`ctl pause/resume --challenge <id>`（暂停不打断正在跑的 worker；要终止用 `stop`）；只暂停/恢复某个隔离分支调度：`ctl pause/resume --challenge <id> --branch <branch_id>`（同样不打断正在运行的 branch worker）。
+  - 单分支停止：`ctl stop --challenge <id> --branch <branch_id> --reason "..."`（只停该分支，其他分支继续；不带 `--branch` 停全部活跃分支/main）；`requeue`/`abandon` 会清理所有分支状态（`requeue` 清空 root `branches[]`/`fanout_attempts_total`，`abandon` 将活跃分支标记 `abandoned`）。
 - 失败类型提示（看 `last_failure_type`）：`flag_format_rejected` 换 flag 来源不要包装；`sandbox_infra` 先修环境再 retry；`partial_incomplete` 只补缺失子题；`pi_error/no_result` 要求增量保存并结构化收尾。
 
-### 4.3 同题多路并行（`ctl parallel`，当前为占位接口）
+### 4.3 同题多路并行（Phase 1 static consult 分支；`ctl parallel` 仍为旧占位）
 
-- 当前 scheduler/worker **尚不支持**同题并发尝试；`ctl parallel` 只保存请求并返回 `supported=false, applied=false`，不要假装已并行。
+- **Phase 1 已实现真实同题并行**：automatic/manual consult fan-out（`[[consult.models]]`）在 `interaction=static` 题上会为去重后的独特建议创建隔离分支尝试（`challenges/<cat>/<name>/attempts/<branch_id>/`，私有 `notes.md/work/exp/`、共享只读 `dist/` symlink、独立 session `state/sessions/<slug>/<branch_id>/`）；`policy.max_parallel_attempts`、`max_workers`、`max_fanout_branches`、`branch_attempts_per_branch`、`max_fanout_total_attempts` 以及内存/磁盘守卫限制并发；首个验证通过分支获胜，其他分支优雅取消为 `cancelled_winner`；低置信/`needs_review` 分支不会取消其他分支。共享知识 `knowledge.jsonl/knowledge.md` 会记录咨询建议、dead ends/confirmed facts/open ideas/artifacts/human note，并在分支 prompt 注入摘要。详见 `harness/PARALLEL_ATTEMPTS.md`。
+- **`remote`/`local` 仍保持单路顺序 attempt**（Phase 2 再加 target 锁/远端并行）；fan-out 在这些题型只合并多模型建议到 next sequential retry/extra attempt，不创建分支。
+- **`ctl parallel` 仍是旧占位接口**：只保存请求并返回 `supported=false, applied=false`，不要假装它创建了分支；真实 Phase 1 并行由 consult fan-out 自动/manual 触发。
 - **共享单靶机策略（重要）**：
   - `remote` 动态题只有**一个平台靶机实例**，所有 attempt 共享它；并发可能互相干扰、打崩服务或改变状态。默认**拒绝**（`ok=false, requires_shared_target_ack=true`）；必须显式 `--allow-shared-target` 才记录请求，且应优先先停掉当前 attempt/协调好时序。
   - `local` 本地 benchmark 靶机同样被多 attempt 共享，需要显式确认。
@@ -136,20 +139,25 @@ python3 harness/monitor.py watch --once
 **铁律：强模型只能收到脱敏后的技术片段。** 绝不能把原始题面/description、附件内容、flag、target `host:port`、题名/challenge id 等发给强模型。Orchestrator 本地会话可以看题面/notes；需要强模型时只提炼方法与缺口。
 
 - 必须走 `consult.py` 的 sanitizer/request/ask（`ctl consult` 只提供这些入口，自动清洗 question + notes 尾部摘录并输出 `sanitizer_report`）。
+- Phase 1 多模型：`[[consult.models]]` 列出多个强模型（name/provider/model/thinking/focus/enabled），每次咨询并行调用并各自保存独立 request/prompt/response/pending/sanitizer_report/duration/error；单模型失败/拒绝/超时互不影响；建议去重标注 `duplicate_of`；legacy `[consult].provider/model/thinking` 仅在 `models` 缺失/为空时回退。咨询 question 与每个模型 focus 都会脱敏。
 - 问题形态：**方法/思路/缺口**，例如“给定某类约束方程，有哪些标准求解路线/常见实现陷阱？”而不是“给我完整 exploit/答案”，也不要粘贴原题。
 - 常用命令：
   ```bash
   # 先看/构造脱敏请求（不会调用模型；未配 model 也返回 pending）
   python3 harness/ctl.py consult request --challenge <id> \
     --question "技术问题片段（不含题名/地址/flag/原题原文）" --print-prompt
-  # 发起咨询（[consult].model 未配置时 status=pending，不会报错）
+  # 发起咨询（models 与 legacy model 都未配置时 status=pending，不会报错）
   python3 harness/ctl.py consult ask --challenge <id> \
     --question "技术问题片段..."
   # 已有脱敏 request 文件时：
   python3 harness/ctl.py consult ask --request state/consult/requests/<...>.json
+  # 主管覆盖：跳过自动咨询/fan-out / 恢复自动 / 手工立即 fan-out（均记审计）
+  python3 harness/ctl.py consult skip --challenge <id>
+  python3 harness/ctl.py consult auto --challenge <id>
+  python3 harness/ctl.py consult fanout --challenge <id> [--question "技术片段..."]
   ```
 - 何时问：多次尝试耗尽/同一失败类型重复、明确需要新方向的算法/协议建议、人工提示也难推进；先看 notes/attempt_history，避免重复问相同问题。收到 advice 后它会进入 notes/`status.consult_advice`，再 `ctl retry` 让 worker 使用新方向。
-- 若 `consult_model` doctor 报 warn/未配置：record 保持 pending，在向用户汇报里说明“需要配置 [consult].provider/model 或人工给思路”。
+- 若 `consult_model` doctor 报 warn/未配置：record 保持 pending，在向用户汇报里说明“需要配置 [[consult.models]] 或 legacy [consult].provider/model，或人工给思路”。自动 consult/fan-out 对某题被主管 `consult skip` 后保持跳过，直到 `consult auto`；自动 fan-out 创建分支后可在 `status.branches[]`/dashboard 分支卡查看，用 `ctl stop --branch` 单独止损。
 
 ### 4.5 Flag 复核、人工提交与放弃
 
@@ -188,9 +196,9 @@ python3 harness/ctl.py target-release --challenge <cat/name>
 
 # 单题动作
 python3 harness/ctl.py retry --challenge <cat/name> [--thinking max] [--model M] [--max-attempts N] [--max-wall-sec S] [--max-tokens N] [--priority P] [--wave W]
-python3 harness/ctl.py pause --challenge <cat/name>
-python3 harness/ctl.py resume --challenge <cat/name>
-python3 harness/ctl.py stop --challenge <cat/name> [--reason ...]
+python3 harness/ctl.py pause --challenge <cat/name> [--branch <branch_id>]
+python3 harness/ctl.py resume --challenge <cat/name> [--branch <branch_id>]
+python3 harness/ctl.py stop --challenge <cat/name> [--branch <branch_id>] [--reason ...]
 python3 harness/ctl.py abandon --challenge <cat/name> [--reason ...]
 python3 harness/ctl.py note --challenge <cat/name> --text "..."
 python3 harness/ctl.py steer --challenge <cat/name> --text "..."   # 入队；运行中 RPC worker 消费并 ack，未送达时 delivered=false
@@ -207,9 +215,12 @@ python3 harness/ctl.py status
 python3 harness/ctl.py schema
 python3 harness/ctl.py help --json
 
-# 脱敏咨询
+# 脱敏咨询 / Phase 1 multi-model fan-out + overrides
 python3 harness/ctl.py consult request --challenge <id> --question "技术片段..."
 python3 harness/ctl.py consult ask --challenge <id> --question "技术片段..."
+python3 harness/ctl.py consult skip --challenge <id>
+python3 harness/ctl.py consult auto --challenge <id>
+python3 harness/ctl.py consult fanout --challenge <id> [--question "技术片段..."]
 
 # 启动/管理底层
 python3 harness/coordinator.py run
@@ -228,13 +239,23 @@ python3 harness/ctl.py target start <id>|--all
 python3 harness/ctl.py target stop <id>|--all
 ```
 
+## 6.5 Phase 1 多强模型咨询与静态隔离分支（主管要点）
+
+- 配置：`harness/config.toml` 的 `[[consult.models]]`（`name/provider/model/thinking/focus/enabled`）与 `fanout_enabled`、`max_consultants`、`max_fanout_branches`、`branch_attempts_per_branch`、`max_fanout_total_attempts`；`[knowledge]` 控制 prompt 摘要长度/每类条数；`policy.max_parallel_attempts` 控制每题同时运行的 static 分支数（shipped 默认 3；并发还要过 `+max_workers` 与内存/磁盘守卫）。
+- 触发：首次失败（或配置的 between 阈值）自动并行询问所有配置强模型；建议去重（`duplicate_of`）后，static 题按上限创建隔离分支，remote/local 只合并 advice 走单路重试；全分支失败会进入下一轮 consult/重试，直至 `max_consult_rounds`/`max_fanout_total_attempts` 或 exhausted。
+- 共享知识：`knowledge.jsonl`（append-only 锁）+ `knowledge.md`，kinds `confirmed_fact/dead_end/open_idea/artifact/consult_advice/human_note`；自动写入 consult advice、attempt/branch 终止结论/结构化 worker 字段（`confirmed_facts/dead_ends/open_ideas/artifacts`）、exp artifacts；`ctl note` 写 `human_note`。分支 prompt 注入 assigned strategy + 紧凑共享知识摘要，后续分支能读取前面分支写入的知识（按调度顺序）。
+- 主管动作：`ctl consult skip/auto/fanout`（审计 `consult-skip`/`consult-auto`/`consult-fanout`）；`ctl pause/resume --branch`；`ctl stop --branch` 单分支止损或 `ctl stop` 停全部活跃分支；`requeue` 清空分支状态；dashboard 详情抽屉有分支卡（含单分支停止）与共享知识卡；monitor/board 带分支摘要。`ctl parallel` 仍是旧占位，不要用它代替 consult fan-out。
+- 状态：root `status.branches[]`（branch_id/consultant/model/strategy/status/attempts/tokens/dir/session 等）、`main_attempts`、`fanout_attempts_total`；root `flags[]`/`state/flags.jsonl`/`attempt_history[]` 分支条目带 branch/consultant/model/strategy/source=`consult_branch`。`needs_review`/低置信分支不取消其他分支；首个验证通过分支胜出，其余 `cancelled_winner`。
+- 边界：Phase 1 仅 `interaction=static` 并行；`remote`/`local` 保持单路顺序（生产 remote 仍共享单个平台靶机，Phase 2 再加 target 锁/协调）。永远只走脱敏 consult 通道，不把题面原文/附件/flag/target 地址发给强模型或外部服务。
+- 完整数据契约/布局/状态机/Phase 2 TODO 见 `harness/PARALLEL_ATTEMPTS.md`。
+
 ## 7. 文件与状态位置
 
 - 配置：`harness/config.toml`；动态策略：`state/policy.json`（`ctl policy`）
 - 审计：`state/control/actions.jsonl`；steer 队列：`state/control/steer/<slug>.jsonl`；parallel 请求：`state/control/parallel/` + `parallel_requests.jsonl`
 - 监控游标：`state/orchestrator/cursor.json`；coordinator pid/log：`state/orchestrator/`；coordinator 单实例锁：`state/locks/coordinator.lock`
 - 事件：`state/events.jsonl`；flag 账本：`state/flags.jsonl`；平台回执：`state/submissions.jsonl`；consult：`state/consult/`
-- 每题目录：`challenges/<cat>/<name>/`（`status.json`、`notes.md`、`activity.jsonl`、`exp/`、`work/`、`dist/`）
+- 每题目录：`challenges/<cat>/<name>/`（`status.json`、`notes.md`、`activity.jsonl`、`exp/`、`work/`、`dist/`、`knowledge.jsonl`、`knowledge.md`；static 隔离分支在 `attempts/<branch_id>/` 下拥有私有 `notes.md/work/exp/` 与只读共享 `dist` symlink、分支 `status.json`）；分支独立 session：`state/sessions/<slug>/<branch_id>/`
 - 结果：`state/results/<slug>.json` 及 `.attempt<N>.json`；日志：`state/logs/<slug>.*`
 - 人类消息/聊天：`state/supervisor/inbox.jsonl`、`state/supervisor/chat.jsonl`
 - 本地 benchmark 靶机：`benchmark/2025-quals/targets/targets.json` 与 `start_target.sh`/`stop_target.sh`（生产不使用）

@@ -13,6 +13,7 @@ Responsibilities:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -28,9 +29,11 @@ from typing import Any
 from common import (
     active_wave,
     append_activity,
+    append_knowledge,
     apply_policy_to_config,
     append_human_note,
     append_jsonl,
+    artifact_slug,
     atomic_write_json,
     challenge_dir,
     classify_failure,
@@ -49,6 +52,10 @@ from common import (
     extract_rejected_flags,
     get_interaction,
     get_subquestions,
+    knowledge_paths,
+    read_knowledge,
+    root_challenge_dir,
+    safe_component,
     inspect_activity,
     iter_challenge_status_paths,
     load_config,
@@ -68,6 +75,7 @@ from common import (
     resolve_attempt_limits,
     resolve_wrapup_limits,
     read_status_path,
+    sandbox_container_name,
     select_attempt_model,
     select_attempt_thinking,
     slug_of,
@@ -76,6 +84,8 @@ from common import (
     update_status,
     upsert_attempt_history,
     usage_total,
+    worker_session_dir,
+    worker_session_id,
     verify_flag_format,
     default_sub_id,
     InstanceLock,
@@ -234,6 +244,336 @@ class Coordinator:
         except (TypeError, ValueError):
             return 2
 
+    # ---------- Phase 1: multi-model consult / static branch / knowledge ----------
+    def _consult_cfg(self) -> dict[str, Any]:
+        c = self.cfg.get("consult")
+        return c if isinstance(c, dict) else {}
+
+    def consult_models(self) -> list[dict[str, Any]]:
+        try:
+            from consult import consultant_models
+
+            return consultant_models(self.cfg)
+        except Exception:
+            return []
+
+    def consult_model_configured(self) -> bool:
+        c = self._consult_cfg()
+        if bool(self.consult_models()):
+            return True
+        # Legacy tolerance if a malformed test config only sets model.
+        return bool(str(c.get("model") or "").strip())
+
+    def _consult_override_skip(self, st: dict[str, Any]) -> bool:
+        if st.get("consult_disabled") is True:
+            return True
+        return str(st.get("consult_override") or "").strip().lower() == "skip"
+
+    def _fanout_mode(self, st: dict[str, Any]) -> bool:
+        """Whether parallel multi-model consult fan-out is enabled.
+
+        Static challenges turn unique advice into isolated branch attempts;
+        remote/local keep single sequential attempts and only merge advice.
+        """
+        c = self._consult_cfg()
+        explicit = c.get("fanout_enabled")
+        if explicit is not None:
+            if isinstance(explicit, str):
+                return explicit.strip().lower() in ("1", "true", "yes", "on")
+            return bool(explicit)
+        raw_models = c.get("models")
+        return isinstance(raw_models, list) and bool(raw_models)
+
+    def _branch_attempts_per_branch(self) -> int:
+        c = self._consult_cfg()
+        try:
+            return max(1, int(c.get("branch_attempts_per_branch", 1) or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def _max_fanout_branches(self) -> int:
+        c = self._consult_cfg()
+        try:
+            return max(0, int(c.get("max_fanout_branches", c.get("fanout_branches", 3)) or 0))
+        except (TypeError, ValueError):
+            return 3
+
+    def _max_fanout_total_attempts(self) -> int:
+        c = self._consult_cfg()
+        try:
+            return max(0, int(c.get("max_fanout_total_attempts", 6) or 0))
+        except (TypeError, ValueError):
+            return 6
+
+    def _fanout_used_attempts(self, st: dict[str, Any]) -> int:
+        total = 0
+        try:
+            total = max(total, int(st.get("fanout_attempts_total") or 0))
+        except (TypeError, ValueError):
+            pass
+        # Count branch attempts as a safety floor even if the root counter is
+        # missing/old status.
+        branch_sum = 0
+        for b in st.get("branches") or []:
+            if not isinstance(b, dict):
+                continue
+            try:
+                branch_sum += int(b.get("attempts") or 0)
+            except (TypeError, ValueError):
+                pass
+        return max(total, branch_sum)
+
+    def _children_for_cid(self, cid: str) -> list[dict[str, Any]]:
+        out = []
+        for key, child in self.children.items():
+            if child.get("cid") == cid or key == cid:
+                out.append(child)
+        return out
+
+    def _child_key(self, cid: str, branch_id: str | None = None) -> str:
+        return f"{cid}::{branch_id}" if branch_id else cid
+
+    def _branch_record(
+        self, st: dict[str, Any], branch_id: str
+    ) -> dict[str, Any] | None:
+        for b in st.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("branch_id") or "") == str(branch_id):
+                return b
+        return None
+
+    def _status_branch_cancel_requested(self, cid: str, branch_id: str) -> str | None:
+        for child in self._children_for_cid(cid):
+            if str(child.get("branch_id") or "") == str(branch_id):
+                return child.get("cancel_reason")
+        return None
+
+    def _next_branch_id(self, cid: str, st: dict[str, Any], consultant: str) -> str:
+        existing = {
+            str(b.get("branch_id") or "")
+            for b in (st.get("branches") or [])
+            if isinstance(b, dict)
+        }
+        max_seq = 1
+        for bid in existing:
+            m = re.match(r"^b(\d+)-", bid)
+            if m:
+                try:
+                    max_seq = max(max_seq, int(m.group(1)))
+                except ValueError:
+                    pass
+        seq = max_seq + 1
+        safe = re.sub(r"[^A-Za-z0-9]+", "-", str(consultant or "consultant").lower()).strip("-")
+        safe = safe[:24] or "consultant"
+        root = root_challenge_dir(self.cfg, cid)
+        while True:
+            cand = f"b{seq}-{safe}"
+            if cand not in existing and not (root / "attempts" / cand).exists():
+                return cand
+            seq += 1
+
+    def _ensure_branch_layout(self, cid: str, branch_id: str) -> Path:
+        root = root_challenge_dir(self.cfg, cid)
+        bdir = root / "attempts" / branch_id
+        (bdir / "work").mkdir(parents=True, exist_ok=True)
+        (bdir / "exp").mkdir(parents=True, exist_ok=True)
+        notes = bdir / "notes.md"
+        if not notes.exists():
+            notes.write_text(
+                f"# Branch notes: {branch_id}\n\n"
+                "- Isolated workspace for this parallel attempt; shared knowledge at "
+                f"`{root / 'knowledge.md'}` (read-only for workers).\n",
+                encoding="utf-8",
+            )
+        dist_src = root / "dist"
+        dist_link = bdir / "dist"
+        if dist_src.exists() and not dist_link.exists() and not dist_link.is_symlink():
+            try:
+                os.symlink(dist_src, dist_link, target_is_directory=dist_src.is_dir())
+            except Exception:
+                pass
+        return bdir
+
+    def _record_attempt_knowledge(
+        self,
+        cid: str,
+        st: dict[str, Any],
+        result_data: dict[str, Any] | None,
+        *,
+        branch_id: str | None = None,
+        outcome_status: str | None = None,
+        failure_type: str | None = None,
+        attempt_no: int | None = None,
+        source: str | None = None,
+        consultant: str | None = None,
+        consultant_model: str | None = None,
+        strategy: str | None = None,
+        cdir: Path | None = None,
+    ) -> None:
+        """Auto-write structured shared knowledge at attempt/branch termination."""
+        result_data = result_data if isinstance(result_data, dict) else {}
+        structured = (
+            result_data.get("structured_result")
+            if isinstance(result_data.get("structured_result"), dict)
+            else {}
+        )
+        status_now = str(outcome_status or st.get("status") or "").lower()
+        b = branch_id
+        src = source or (f"branch:{b}" if b else "main")
+        extra_base: dict[str, Any] = {}
+        if attempt_no is not None:
+            extra_base["attempt"] = attempt_no
+        if consultant:
+            extra_base["consultant"] = consultant
+        if consultant_model:
+            extra_base["consultant_model"] = consultant_model
+        if strategy:
+            extra_base["strategy"] = str(strategy)[:400]
+        workdir = cdir or challenge_dir(self.cfg, cid, b)
+        result_file = st.get("last_result_file") or result_data.get("result_file")
+        exp_files: list[str] = []
+        exp_dir = workdir / "exp"
+        if exp_dir.is_dir():
+            try:
+                for p in sorted(exp_dir.rglob("*")):
+                    if p.is_file():
+                        rel = p.relative_to(workdir)
+                        if any(part.startswith("attempt-") for part in rel.parts):
+                            continue
+                        exp_files.append(str(rel))
+            except Exception:
+                exp_files = []
+        exp_files = exp_files[:40]
+
+        def _add(kind: str, text: str, *, summary: str | None = None, evidence: Any = None, paths: Any = None, **extra: Any) -> None:
+            payload = dict(extra_base)
+            payload.update(extra)
+            try:
+                append_knowledge(
+                    self.cfg,
+                    cid,
+                    kind,
+                    text,
+                    summary=summary or text,
+                    source=src,
+                    branch_id=b,
+                    evidence=evidence,
+                    paths=paths,
+                    **payload,
+                )
+            except Exception:
+                pass
+
+        def _list_items(value: Any) -> list[Any]:
+            if value is None or value == "":
+                return []
+            if isinstance(value, (list, tuple)):
+                return [x for x in value if x not in (None, "")]
+            return [value]
+
+        # Explicit structured lists (worker optional contract).
+        for item in _list_items(structured.get("confirmed_facts")):
+            txt = item.get("text") or item.get("summary") or item.get("fact") if isinstance(item, dict) else str(item)
+            ev = item.get("evidence") if isinstance(item, dict) else None
+            if txt:
+                _add("confirmed_fact", str(txt), evidence=ev)
+        for item in _list_items(structured.get("dead_ends")):
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("summary") or item.get("reason") or json.dumps(item, ensure_ascii=False)
+                ev = item.get("evidence")
+            else:
+                txt = str(item)
+                ev = None
+            if txt:
+                _add("dead_end", str(txt), evidence=ev)
+        for item in _list_items(structured.get("open_ideas")):
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("summary") or item.get("idea") or json.dumps(item, ensure_ascii=False)
+            else:
+                txt = str(item)
+            if txt:
+                _add("open_idea", str(txt))
+        explicit_artifacts: dict[str, str] = {}
+        for item in _list_items(structured.get("artifacts")):
+            if isinstance(item, dict):
+                pth = str(item.get("path") or item.get("file") or "").strip()
+                purpose = str(item.get("purpose") or item.get("description") or item.get("summary") or "").strip()
+                if pth:
+                    explicit_artifacts[pth] = purpose or "produced artifact"
+                    _add("artifact", f"{pth}: {explicit_artifacts[pth]}", summary=f"{pth} ({explicit_artifacts[pth]})", paths=[pth])
+            elif str(item).strip():
+                pth = str(item).strip()
+                explicit_artifacts[pth] = "produced artifact"
+                _add("artifact", pth, summary=pth, paths=[pth])
+        for item in _list_items(structured.get("files")):
+            if isinstance(item, dict):
+                pth = str(item.get("path") or item.get("file") or "").strip()
+                purpose = str(item.get("purpose") or item.get("description") or "").strip()
+            else:
+                pth = str(item).strip()
+                purpose = ""
+            if pth and pth not in explicit_artifacts and "/exp/" in f"/{pth}":
+                explicit_artifacts[pth] = purpose or "produced artifact"
+                _add("artifact", f"{pth}: {explicit_artifacts[pth]}", summary=f"{pth} ({explicit_artifacts[pth]})", paths=[pth])
+
+        flags_now = normalize_flags(st)
+        verified_flags = [it for it in flags_now if it.get("verified") and it.get("flag")]
+        if status_now in ("solved", "partial"):
+            facts = []
+            for it in verified_flags:
+                facts.append(f"flag[{it.get('id')}]={it.get('flag')} ({it.get('reason') or 'verified'}; evidence={it.get('evidence') or 'n/a'})")
+            if facts:
+                _add("confirmed_fact", "; ".join(facts), evidence=result_file, paths=exp_files)
+            elif structured.get("summary"):
+                _add("confirmed_fact", str(structured.get("summary")), evidence=result_file, paths=exp_files)
+            next_steps = structured.get("next_steps") or st.get("last_next_steps")
+            if status_now == "partial" and next_steps:
+                _add("open_idea", str(next_steps), evidence=result_file)
+        elif status_now in ("stuck", "failed", "needs_review") or failure_type not in (None, "solved", "abandoned", "cancelled_winner"):
+            summary = (
+                structured.get("summary")
+                or st.get("last_summary")
+                or st.get("last_error")
+                or f"attempt {attempt_no or '?'} failed"
+            )
+            err = st.get("last_error") or result_data.get("error_message")
+            if not structured.get("dead_ends"):
+                _add(
+                    "dead_end",
+                    str(summary),
+                    summary=str(summary)[:600],
+                    evidence=err or result_file,
+                    paths=exp_files,
+                    failure_type=failure_type or st.get("last_failure_type"),
+                    next_steps=structured.get("next_steps") or st.get("last_next_steps"),
+                )
+            next_steps = structured.get("next_steps") or st.get("last_next_steps")
+            if next_steps and not structured.get("open_ideas"):
+                _add("open_idea", str(next_steps), evidence=result_file)
+
+        # Register exp/ artifacts not already known (path -> purpose from summary).
+        if exp_files:
+            known_artifacts: set[str] = set()
+            try:
+                for rec in read_knowledge(self.cfg, cid):
+                    if rec.get("kind") != "artifact":
+                        continue
+                    for pth in rec.get("paths") or []:
+                        known_artifacts.add(str(pth))
+            except Exception:
+                pass
+            summary_hint = str(
+                structured.get("summary") or st.get("last_summary") or f"attempt {attempt_no or '?'}"
+            )[:120]
+            for pth in exp_files:
+                if pth in explicit_artifacts or pth in known_artifacts:
+                    continue
+                _add(
+                    "artifact",
+                    f"{pth}: produced by {src} ({summary_hint})",
+                    summary=f"{pth} ({summary_hint})",
+                    paths=[pth],
+                )
+
     CONSULT_NEW_KEYS = (
         "auto_on_attempt_failure",
         "first_consult_after_failed_attempts",
@@ -311,17 +651,31 @@ class Coordinator:
     def _normal_attempt_failures(self, st: dict[str, Any]) -> int:
         entries = [
             e for e in self._history_entries(st)
-            if str(e.get("status") or "") != "running"
+            if not e.get("branch_id")
+            and str(e.get("status") or "") != "running"
             and not (not e.get("finished_at") and not e.get("failure_type"))
         ]
         # Legacy statuses (pre-attempt_history) can have attempts=N without
         # matching history entries. Never undercount the quota from an
-        # incomplete history; attempts/infra_failures is the floor.
+        # incomplete history; main attempts/infra_failures is the floor.
+        # Phase 1 fan-out branch attempts are tracked separately and do not
+        # consume the challenge's normal sequential attempt quota.
         try:
             infra = max(0, int(st.get("infra_failures") or 0))
         except (TypeError, ValueError):
             infra = 0
-        from_attempts = max(0, int(st.get("attempts") or 0) - infra)
+        main_attempts = st.get("main_attempts")
+        if main_attempts is None:
+            # Legacy status without main_attempts: subtract attempted branches.
+            branch_attempts = 0
+            for b in st.get("branches") or []:
+                if isinstance(b, dict):
+                    try:
+                        branch_attempts += int(b.get("attempts") or 0)
+                    except (TypeError, ValueError):
+                        pass
+            main_attempts = max(0, int(st.get("attempts") or 0) - branch_attempts)
+        from_attempts = max(0, int(main_attempts or 0) - infra)
         from_history = sum(
             1 for e in entries if str(e.get("failure_type") or "") not in INFRA_FAILURE_TYPES
         )
@@ -330,7 +684,8 @@ class Coordinator:
     def _infra_failure_count(self, st: dict[str, Any]) -> int:
         entries = [
             e for e in self._history_entries(st)
-            if str(e.get("status") or "") != "running"
+            if not e.get("branch_id")
+            and str(e.get("status") or "") != "running"
         ]
         try:
             counted = max(0, int(st.get("infra_failures") or 0))
@@ -485,11 +840,17 @@ class Coordinator:
         return extract_rejected_flags(st, ledger)
 
     def write_kill_result(
-        self, cid: str, reason: str, *, returncode: int | None = None, extra: dict[str, Any] | None = None
+        self,
+        cid: str,
+        reason: str,
+        *,
+        returncode: int | None = None,
+        extra: dict[str, Any] | None = None,
+        branch_id: str | None = None,
     ) -> tuple[Path, dict[str, Any]]:
         results_dir = path_cfg(self.cfg, "results_dir")
         results_dir.mkdir(parents=True, exist_ok=True)
-        result_file = results_dir / f"{slug_of(cid)}.json"
+        result_file = results_dir / f"{artifact_slug(cid, branch_id)}.json"
         data: dict[str, Any] = {}
         incoming_attempt = None
         if isinstance(extra, dict) and extra.get("attempt") is not None:
@@ -514,7 +875,7 @@ class Coordinator:
         # Preserve any streamed partial usage from the current attempt's events
         # file when the worker was killed before writing its result JSON.
         try:
-            events_file = path_cfg(self.cfg, "logs_dir") / f"{slug_of(cid)}.events.jsonl"
+            events_file = path_cfg(self.cfg, "logs_dir") / f"{artifact_slug(cid, branch_id)}.events.jsonl"
             if events_file.exists():
                 from worker import parse_events  # lazy import to avoid module cycles
 
@@ -560,7 +921,9 @@ class Coordinator:
             data["timed_out"] = True
         if "budget" in reason_low:
             data["budget_exceeded"] = reason
-        data.setdefault("events_file", str(path_cfg(self.cfg, "logs_dir") / f"{slug_of(cid)}.events.jsonl"))
+        data.setdefault("events_file", str(path_cfg(self.cfg, "logs_dir") / f"{artifact_slug(cid, branch_id)}.events.jsonl"))
+        if branch_id:
+            data["branch_id"] = branch_id
         data.setdefault("tool_counts", {})
         data.setdefault("final_text", "")
         data.setdefault("structured_result", None)
@@ -722,6 +1085,353 @@ class Coordinator:
                 failed.append(att)
         return sorted(set(failed))
 
+    def _consult_question(
+        self, st: dict[str, Any], round_no: int, max_rounds: int, trigger_attempt: int, legacy: bool
+    ) -> str:
+        if legacy:
+            return (
+                "I am working on an offline technical exercise / systems analysis task with repeated failed attempts. "
+                "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below. "
+                f"Last failure type: {st.get('last_failure_type') or 'max_attempts'}. "
+                f"Last error: {str(st.get('last_error') or '')[:300]}. "
+                f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
+            )
+        return (
+            f"Technical consultation round {round_no}/{max_rounds}: attempt #{trigger_attempt} did not succeed "
+            f"(failure_type={st.get('last_failure_type') or 'unknown'}). "
+            "Please provide a concrete new technical direction or hypothesis based on the sanitized notes below "
+            "and any previous consultant advice; avoid repeating already-tried ideas. "
+            f"Last error: {str(st.get('last_error') or '')[:300]}. "
+            f"Last next steps: {str(st.get('last_next_steps') or '')[:300]}."
+        )
+
+    def _ask_one_consultant(
+        self,
+        cid: str,
+        model: dict[str, Any],
+        question: str,
+        round_no: int,
+        base_cmd: list[str],
+        ask_timeout: float,
+    ) -> dict[str, Any]:
+        """Create one sanitized request for a consultant and ask it (isolated)."""
+        name = str(model.get("name") or "consultant")
+        provider = str(model.get("provider") or "")
+        model_id = str(model.get("model") or "")
+        thinking = str(model.get("thinking") or "high")
+        focus = str(model.get("focus") or "")
+        result: dict[str, Any] = {
+            "name": name,
+            "consultant": name,
+            "provider": provider,
+            "model": model_id,
+            "thinking": thinking,
+            "focus": focus,
+            "round": round_no,
+            "status": "failed",
+            "request_file": None,
+            "prompt_file": None,
+            "response_file": None,
+            "sanitizer_report": None,
+            "duration_sec": 0.0,
+            "error": None,
+            "advice": "",
+            "duplicate_of": None,
+        }
+        req_cmd = base_cmd + [
+            "request",
+            "--challenge",
+            cid,
+            "--question",
+            question,
+            "--consultant",
+            name,
+            "--round",
+            str(round_no),
+        ]
+        if focus:
+            req_cmd += ["--focus", focus]
+        t0 = time.monotonic()
+        try:
+            req_res = subprocess.run(
+                req_cmd, capture_output=True, text=True, timeout=60, cwd=str(HARNESS_DIR)
+            )
+        except Exception as exc:
+            result["error"] = f"request failed: {exc}"
+            result["duration_sec"] = round(time.monotonic() - t0, 2)
+            return result
+        req_file = None
+        for line in (req_res.stdout or "").splitlines():
+            if line.startswith("request saved:"):
+                req_file = line.split(":", 1)[1].strip()
+                break
+        if req_res.returncode != 0 or not req_file or not Path(req_file).exists():
+            err = (req_res.stderr or req_res.stdout or "request failed")[-500:]
+            result["error"] = err
+            result["duration_sec"] = round(time.monotonic() - t0, 2)
+            return result
+        result["request_file"] = str(req_file)
+        try:
+            req_data = json.loads(Path(str(req_file)).read_text(encoding="utf-8"))
+            if isinstance(req_data, dict):
+                result["prompt_file"] = req_data.get("prompt_file")
+                result["sanitizer_report"] = req_data.get("sanitizer_report")
+                # Prefer the actual sanitized request identity/model fields.
+                result["provider"] = req_data.get("provider") or provider
+                result["model"] = req_data.get("model") or model_id
+                result["thinking"] = req_data.get("thinking") or thinking
+                result["focus"] = req_data.get("focus") or focus
+        except Exception:
+            pass
+        ask_cmd = base_cmd + ["ask", "--request", str(req_file)]
+        ask_started = time.monotonic()
+        timed_out_outer = False
+        try:
+            ask_res = subprocess.run(
+                ask_cmd, capture_output=True, text=True, timeout=ask_timeout, cwd=str(HARNESS_DIR)
+            )
+        except subprocess.TimeoutExpired:
+            timed_out_outer = True
+            ask_res = None
+        except Exception as exc:
+            result["error"] = f"ask failed: {exc}"
+            result["duration_sec"] = round(time.monotonic() - t0, 2)
+            result["status"] = "failed"
+            return result
+        measured = round(time.monotonic() - ask_started, 2)
+        if timed_out_outer:
+            err = f"consultant call timed out after {int(ask_timeout)}s"
+            try:
+                from consult import _update_request_record, update_pending_record
+
+                answered_at = now_iso()
+                update_pending_record(
+                    self.cfg,
+                    str(req_file),
+                    {
+                        "status": "failed",
+                        "answered_at": answered_at,
+                        "returncode": None,
+                        "duration_sec": measured,
+                        "model": result["model"],
+                        "provider": result["provider"],
+                        "timed_out": True,
+                        "error": err,
+                        "consultant_name": name,
+                    },
+                )
+                _update_request_record(
+                    self.cfg,
+                    Path(str(req_file)),
+                    {
+                        "status": "failed",
+                        "answered_at": answered_at,
+                        "returncode": None,
+                        "duration_sec": measured,
+                        "model": result["model"],
+                        "provider": result["provider"],
+                        "timed_out": True,
+                        "error": err,
+                        "consultant_name": name,
+                    },
+                )
+            except Exception:
+                pass
+            result.update(
+                {
+                    "status": "timeout",
+                    "error": err,
+                    "duration_sec": measured,
+                    "timed_out": True,
+                }
+            )
+            return result
+        # Reload request/response metadata written by consult.py.
+        req_after: dict[str, Any] = {}
+        try:
+            loaded = json.loads(Path(str(req_file)).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                req_after = loaded
+        except Exception:
+            req_after = {}
+        status = str(req_after.get("status") or "failed")
+        response_file = req_after.get("response_file")
+        duration = req_after.get("duration_sec")
+        try:
+            duration_f = float(duration) if duration is not None else measured
+        except (TypeError, ValueError):
+            duration_f = measured
+        advice = ""
+        meta: dict[str, Any] = {}
+        if response_file and Path(str(response_file)).exists():
+            try:
+                advice = Path(str(response_file)).read_text(encoding="utf-8", errors="replace").strip()
+            except Exception:
+                advice = ""
+            try:
+                loaded_meta = json.loads(Path(str(response_file)).with_suffix(".json").read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    meta = loaded_meta
+            except Exception:
+                meta = {}
+        if not advice and ask_res is not None and ask_res.returncode == 0:
+            advice = (ask_res.stdout or "").strip()
+            if not response_file:
+                response_file = req_after.get("response_file") or meta.get("response_file")
+        rc = getattr(ask_res, "returncode", None) if ask_res is not None else None
+        if status == "answered" and (not advice or self._consult_refused(advice)):
+            status = "refused"
+            result["error"] = "consultant refused or returned empty advice"
+        elif rc not in (0, None) and status == "answered":
+            status = "failed"
+            result["error"] = (getattr(ask_res, "stderr", "") or "consultant call failed")[-500:]
+        if status != "answered" and not result.get("error"):
+            result["error"] = (
+                req_after.get("error")
+                or meta.get("stderr_tail")
+                or (getattr(ask_res, "stderr", "") if ask_res is not None else "")
+                or "consultant call failed"
+            )
+        if status != "answered":
+            advice_out = ""
+        else:
+            advice_out = advice
+        result.update(
+            {
+                "status": status,
+                "response_file": response_file,
+                "advice": advice_out,
+                "duration_sec": round(duration_f, 2),
+                "error": (str(result.get("error"))[-500:] if result.get("error") else None),
+                "returncode": rc,
+                "timed_out": bool(req_after.get("timed_out") or meta.get("timed_out")),
+                "sanitizer_report": req_after.get("sanitizer_report") or result.get("sanitizer_report"),
+            }
+        )
+        return result
+
+    @staticmethod
+    def _consult_refused(text: str) -> bool:
+        try:
+            from consult import detect_refusal
+
+            return detect_refusal(text)
+        except Exception:
+            low = str(text or "").lower()
+            return "i can't help" in low or "i cannot help" in low or "无法提供" in low
+
+    def _schedule_consult_retry(
+        self,
+        cid: str,
+        pol: dict[str, Any],
+        round_no: int,
+        trigger_attempt: int,
+        advice_text: str,
+        *,
+        extra_history_patch: dict[str, Any] | None = None,
+        force_exhausted_on_fail: bool = False,
+    ) -> bool:
+        """Apply cumulative consult advice and schedule the next normal/extra retry."""
+        current = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        scheduled = False
+        use_extra = False
+        retry_at = None
+        extra_left_to_set = int(current.get("consult_extra_attempts_left") or 0)
+        normal_left = False
+        if pol.get("mode") == "legacy":
+            extra = int(pol.get("extra_attempts") or 0)
+            scheduled = extra > 0
+            use_extra = scheduled
+            extra_left_to_set = max(int(current.get("consult_extra_attempts_left") or 0), extra) if scheduled else extra_left_to_set
+            retry_at = now_iso() if scheduled else None
+        else:
+            normal_failed_now = self._normal_attempt_failures(current)
+            max_att = self.effective_max_attempts(current)
+            normal_left = normal_failed_now < max_att
+            extra_per = int(pol.get("extra_attempts") or 0)
+            max_r = int(pol.get("max_rounds") or 0)
+            total_cap = max_att + max_r * extra_per
+            can_retry_now, _reason_now = self._can_retry_status(cid, current)
+            if normal_left and can_retry_now:
+                scheduled = True
+                use_extra = False
+                if current.get("auto_retry_scheduled") and current.get("next_retry_at"):
+                    retry_at = current.get("next_retry_at")
+                else:
+                    retry_at = now_iso()
+            elif not normal_left:
+                remaining_cap = max(0, total_cap - normal_failed_now)
+                desired = min(extra_per, remaining_cap) if advice_text.strip() else 0
+                new_extra = min(max(extra_left_to_set, desired), remaining_cap)
+                if new_extra > 0 and advice_text.strip():
+                    scheduled = True
+                    use_extra = True
+                    extra_left_to_set = new_extra
+                    retry_at = now_iso()
+
+        def apply_consult(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["consult_auto_attempted"] = True
+            s["consult_last_error"] = None
+            existing_advice = str(s.get("consult_advice") or "").strip()
+            if advice_text.strip():
+                chunk = f"### Consult round {round_no}\n{advice_text.strip()}"
+                s["consult_advice"] = existing_advice + "\n\n" + chunk if existing_advice else chunk
+                s.pop("consult_model_unconfigured", None)
+            cr2 = dict(s.get("consult_request") or {})
+            cr2.update(
+                {
+                    "request_file": (extra_history_patch or {}).get("request_file") or cr2.get("request_file"),
+                    "status": "answered" if advice_text.strip() else "failed",
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "used_for_retry": scheduled,
+                }
+            )
+            s["consult_request"] = cr2
+            if scheduled:
+                s["consult_retry"] = True
+                s["auto_retry_scheduled"] = True
+                s["next_retry_at"] = retry_at
+                s["retry_source"] = "consult"
+                s["retry_uses_extra_attempt"] = bool(use_extra)
+                s["auto_retry_exhausted"] = False
+                s["consult_extra_attempts_left"] = int(extra_left_to_set)
+                s["consult_pending_round"] = round_no
+                s["next_strategy"] = (
+                    "Consultant advice is available (see Consultant advice section / shared knowledge). "
+                    "Try the suggested new direction; do not repeat prior failed methods."
+                )
+            else:
+                s["consult_retry"] = False
+                s["retry_uses_extra_attempt"] = False
+                s["consult_pending_round"] = None
+                if force_exhausted_on_fail or not s.get("auto_retry_scheduled") or not advice_text.strip():
+                    if not s.get("auto_retry_scheduled") or force_exhausted_on_fail:
+                        s["auto_retry_exhausted"] = True
+            s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+            if extra_history_patch:
+                hist = [h for h in (s.get("consult_history") or []) if isinstance(h, dict)]
+                found_round = False
+                for i, h in enumerate(hist):
+                    if int(h.get("round") or 0) == round_no:
+                        merged = dict(h)
+                        merged.update(extra_history_patch)
+                        hist[i] = merged
+                        found_round = True
+                if not found_round:
+                    entry = dict(extra_history_patch)
+                    entry["round"] = round_no
+                    hist.append(entry)
+                hist.sort(key=lambda h: int(h.get("round") or 0))
+                s["consult_history"] = hist
+
+        try:
+            update_status(self.cfg, cid, apply_consult)
+        except FileNotFoundError:
+            pass
+        return scheduled
+
     def _maybe_auto_consult(self, cid: str, st: dict[str, Any]) -> bool:
         """Escalate a failed attempt through the sanitized consult channel.
 
@@ -738,6 +1448,8 @@ class Coordinator:
         pol = self.consult_policy()
         if not pol.get("enabled"):
             return False
+        if self._consult_override_skip(st):
+            return False
         if str(st.get("status") or "") not in ("stuck", "partial"):
             return False
         if self._global_budget_reason(current_st=st, current_cid=cid):
@@ -746,7 +1458,7 @@ class Coordinator:
         consult_cfg = self.cfg.get("consult") or {}
         model = str(consult_cfg.get("model") or "").strip()
         provider = str(consult_cfg.get("provider") or "").strip()
-        model_configured = bool(model)
+        model_configured = self.consult_model_configured()
         history = [
             dict(h)
             for h in (st.get("consult_history") or [])
@@ -793,6 +1505,22 @@ class Coordinator:
                 return False
             trigger_attempt = latest_failed
             round_no = rounds_done + 1
+
+        if self._fanout_mode(st) and self.consult_models():
+            question = self._consult_question(
+                st, round_no, max_rounds, trigger_attempt, legacy=(pol.get("mode") == "legacy")
+            )
+            return self._maybe_auto_consult_fanout(
+                cid,
+                st,
+                pol,
+                round_no=round_no,
+                max_rounds=max_rounds,
+                trigger_attempt=trigger_attempt,
+                failed_since=failed_since,
+                question=question,
+                manual=False,
+            )
 
         if pol.get("mode") == "legacy":
             question = (
@@ -1108,6 +1836,23 @@ class Coordinator:
             return False
 
         advice = advice[:4000]
+        try:
+            append_knowledge(
+                self.cfg,
+                cid,
+                "consult_advice",
+                advice[:2400],
+                summary=advice[:360],
+                source=f"consultant:{model_used}",
+                branch_id=None,
+                consultant=model_used,
+                consultant_model=model_used,
+                round=round_no,
+                request_file=req_file,
+                response_file=response_file,
+            )
+        except Exception:
+            pass
         append_human_note(
             self.cfg,
             cid,
@@ -1271,6 +2016,558 @@ class Coordinator:
                 uses_extra_attempt=bool(use_extra),
             )
         return scheduled
+
+    def _maybe_auto_consult_fanout(
+        self,
+        cid: str,
+        st: dict[str, Any],
+        pol: dict[str, Any],
+        *,
+        round_no: int,
+        max_rounds: int,
+        trigger_attempt: int,
+        failed_since: int,
+        question: str,
+        manual: bool = False,
+    ) -> bool:
+        """Parallel multi-model consult fan-out + static branch creation."""
+        models = self.consult_models()
+        cur = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+        if not models:
+            return False
+        consult_cfg = self._consult_cfg()
+        cfg_path = self.config_path or self.cfg.get("_config_path")
+        base_cmd = [sys.executable, str(CONSULT_SCRIPT)]
+        if cfg_path:
+            base_cmd += ["--config", str(cfg_path)]
+        try:
+            base_timeout = int(consult_cfg.get("timeout_sec", 300) or 300)
+        except (TypeError, ValueError):
+            base_timeout = 300
+        ask_timeout = float(base_timeout + 30)
+        created_at = now_iso()
+        results_by_idx: dict[int, dict[str, Any]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(models), 8))) as ex:
+            future_map = {
+                ex.submit(self._ask_one_consultant, cid, m, question, round_no, base_cmd, ask_timeout): idx
+                for idx, m in enumerate(models)
+            }
+            for fut in concurrent.futures.as_completed(future_map):
+                idx = future_map[fut]
+                model = models[idx]
+                try:
+                    results_by_idx[idx] = fut.result()
+                except Exception as exc:
+                    results_by_idx[idx] = {
+                        "name": model.get("name"),
+                        "consultant": model.get("name"),
+                        "provider": model.get("provider"),
+                        "model": model.get("model"),
+                        "thinking": model.get("thinking"),
+                        "focus": model.get("focus"),
+                        "round": round_no,
+                        "status": "failed",
+                        "request_file": None,
+                        "prompt_file": None,
+                        "response_file": None,
+                        "sanitizer_report": None,
+                        "duration_sec": 0.0,
+                        "error": str(exc),
+                        "advice": "",
+                        "duplicate_of": None,
+                    }
+        ordered = [results_by_idx[i] for i in sorted(results_by_idx)]
+        try:
+            from consult import dedupe_advice_suggestions
+
+            results = dedupe_advice_suggestions(ordered)
+        except Exception:
+            results = ordered
+        # Publish each consultant/round advice into shared challenge knowledge.
+        for res in results:
+            if str(res.get("status") or "").lower() in ("answered", "duplicate") and str(res.get("advice") or "").strip():
+                advice_txt = str(res.get("advice"))
+                try:
+                    append_knowledge(
+                        self.cfg,
+                        cid,
+                        "consult_advice",
+                        advice_txt[:2400],
+                        summary=f"[{res.get('name')}] {advice_txt[:360]}",
+                        source=f"consultant:{res.get('name')}",
+                        branch_id=None,
+                        consultant=res.get("name"),
+                        consultant_model=res.get("model"),
+                        round=round_no,
+                        duplicate_of=res.get("duplicate_of"),
+                        request_file=res.get("request_file"),
+                        response_file=res.get("response_file"),
+                        duration_sec=res.get("duration_sec"),
+                        status=res.get("status"),
+                    )
+                except Exception:
+                    pass
+        answered = [
+            r
+            for r in results
+            if str(r.get("status") or "").lower() in ("answered", "duplicate")
+            and str(r.get("advice") or "").strip()
+        ]
+        unique = [
+            r
+            for r in answered
+            if not r.get("duplicate_of") and str(r.get("status") or "").lower() == "answered"
+        ]
+        advice_sections: list[str] = []
+        for r in unique:
+            advice_sections.append(
+                f"### Consultant {r.get('name')} (model {r.get('model')}, round {round_no})\n"
+                + str(r.get("advice") or "").strip()[:4000]
+            )
+        combined_advice = "\n\n".join(advice_sections)
+        finished_at = now_iso()
+        round_entry: dict[str, Any] = {
+            "round": round_no,
+            "trigger_attempt": trigger_attempt,
+            "failed_attempts_since_previous": failed_since,
+            "status": "answered" if unique else ("refused" if answered else "failed"),
+            "created_at": created_at,
+            "finished_at": finished_at,
+            "request_file": results[0].get("request_file") if results else None,
+            "prompt_file": results[0].get("prompt_file") if results else None,
+            "response_file": results[0].get("response_file") if results else None,
+            "sanitizer_report": results[0].get("sanitizer_report") if results else None,
+            "models": results,
+            "results": results,
+            "unique_advice_count": len(unique),
+            "duplicate_count": sum(1 for r in results if r.get("duplicate_of")),
+            "failed_count": sum(1 for r in results if str(r.get("status") or "") == "failed"),
+            "refused_count": sum(1 for r in results if str(r.get("status") or "") == "refused"),
+            "timeout_count": sum(1 for r in results if str(r.get("status") or "") == "timeout"),
+            "branch_ids": [],
+            "used_for_retry": False,
+            "used_by_attempt": None,
+            "manual": bool(manual),
+        }
+        if advice_sections:
+            try:
+                append_human_note(
+                    self.cfg,
+                    cid,
+                    f"consultant fan-out advice (round {round_no}): " + combined_advice[:4000],
+                    marker="[consult]",
+                )
+            except Exception:
+                pass
+
+        def upsert_history_list(hist_in: Any, entry: dict[str, Any]) -> list[dict[str, Any]]:
+            hist = [h for h in (hist_in or []) if isinstance(h, dict)]
+            hist = [h for h in hist if int(h.get("round") or 0) != round_no]
+            hist.append(dict(entry))
+            hist.sort(key=lambda h: int(h.get("round") or 0))
+            return hist
+
+        if not unique:
+            # All models failed/refused/timed out: explicit failure, keep any
+            # already-scheduled normal retry; otherwise exhausted marker.
+            err_summary = "; ".join(
+                f"{r.get('name')}={r.get('status')}:{str(r.get('error') or '')[:120]}"
+                for r in results
+            )[:900]
+
+            def apply_failed_round(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                round_entry_local = dict(round_entry)
+                round_entry_local["used_for_retry"] = False
+                round_entry_local["error"] = err_summary
+                s["consult_history"] = upsert_history_list(s.get("consult_history"), round_entry_local)
+                s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+                s["consult_auto_attempted"] = True
+                s["consult_last_error"] = err_summary
+                s["consult_request"] = {
+                    "ts": finished_at,
+                    "request_file": round_entry_local.get("request_file"),
+                    "prompt_file": round_entry_local.get("prompt_file"),
+                    "response_file": None,
+                    "status": "failed",
+                    "round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "error": err_summary,
+                    "models": results,
+                }
+                if not s.get("auto_retry_scheduled"):
+                    s["auto_retry_exhausted"] = True
+                    s["consult_retry"] = False
+
+            try:
+                update_status(self.cfg, cid, apply_failed_round)
+            except FileNotFoundError:
+                return False
+            log_event(
+                self.cfg,
+                "consult_error",
+                challenge_id=cid,
+                round=round_no,
+                reason=err_summary,
+                fanout=True,
+                results=[
+                    {"name": r.get("name"), "status": r.get("status"), "error": r.get("error")}
+                    for r in results
+                ],
+            )
+            return False
+
+        # Determine static branch creation vs sequential/remote advice merge.
+        branch_mode = self._fanout_mode(cur) and get_interaction(cur) == "static"
+        branches_to_create: list[tuple[dict[str, Any], str]] = []
+        skipped_for_budget = 0
+        if branch_mode:
+            max_branches = self._max_fanout_branches()
+            remaining_total = max(0, self._max_fanout_total_attempts() - self._fanout_used_attempts(cur))
+            cap = min(len(unique), max_branches, remaining_total)
+            skipped_for_budget = max(0, len(unique) - cap)
+            branches_to_create = [(r, "") for r in unique[:cap]]
+        if branches_to_create:
+            created_ids: list[str] = []
+            for res, _unused in branches_to_create:
+                fresh_root = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or cur
+                name = str(res.get("name") or res.get("consultant") or "consultant")
+                branch_id = self._next_branch_id(cid, fresh_root, name)
+                bdir = self._ensure_branch_layout(cid, branch_id)
+                advice_full = str(res.get("advice") or "").strip()
+                first_line = advice_full.splitlines()[0].strip() if advice_full else ""
+                strategy = first_line[:240] or f"Follow consultant {name} advice"
+                branch_st: dict[str, Any] = {
+                    "id": cid,
+                    "category": fresh_root.get("category"),
+                    "name": fresh_root.get("name"),
+                    "title": fresh_root.get("title"),
+                    "description": fresh_root.get("description"),
+                    "difficulty": fresh_root.get("difficulty"),
+                    "wave": fresh_root.get("wave"),
+                    "points": fresh_root.get("points"),
+                    "tags": list(fresh_root.get("tags") or []),
+                    "metadata": dict(fresh_root.get("metadata") or {}),
+                    "subquestions": fresh_root.get("subquestions") or [],
+                    "interaction": "static",
+                    "target": None,
+                    "target_request": None,
+                    "status": "queued",
+                    "attempts": 0,
+                    "flags": [],
+                    "flags_progress": compute_flag_progress({"flags": [], "subquestions": fresh_root.get("subquestions") or []}),
+                    "attempt_history": [],
+                    "tokens_total": 0,
+                    "prior_attempts": [],
+                    "last_failure_type": None,
+                    "auto_retry_scheduled": False,
+                    "next_retry_at": None,
+                    "infra_failures": 0,
+                    "consult_history": [],
+                    "consult_rounds": 0,
+                    "branches": [],
+                    "main_attempts": 0,
+                    "fanout_attempts_total": 0,
+                    "branch_id": branch_id,
+                    "branch_root_id": cid,
+                    "branch_consultant": name,
+                    "branch_model": res.get("model"),
+                    "branch_provider": res.get("provider"),
+                    "branch_thinking": res.get("thinking"),
+                    "branch_focus": res.get("focus"),
+                    "branch_strategy": strategy,
+                    "branch_strategy_brief": strategy,
+                    "branch_advice": advice_full[:8000],
+                    "branch_round": round_no,
+                    "branch_trigger_attempt": trigger_attempt,
+                    "branch_request_file": res.get("request_file"),
+                    "branch_response_file": res.get("response_file"),
+                    "started_at": None,
+                    "finished_at": None,
+                    "worker_pid": None,
+                    "phase": "queued",
+                    "phase_since": created_at,
+                    "created_at": created_at,
+                }
+                branch_st = normalize_status(branch_st)
+                # normalize_status persists branch fields (branch_id is not a
+                # status default key but is preserved by the dict merge).
+                branch_st["branch_id"] = branch_id
+                atomic_write_json(bdir / "status.json", branch_st)
+                record = {
+                    "branch_id": branch_id,
+                    "consultant": name,
+                    "model": res.get("model"),
+                    "provider": res.get("provider"),
+                    "thinking": res.get("thinking"),
+                    "focus": res.get("focus"),
+                    "strategy": strategy,
+                    "strategy_brief": strategy,
+                    "consult_round": round_no,
+                    "trigger_attempt": trigger_attempt,
+                    "request_file": res.get("request_file"),
+                    "response_file": res.get("response_file"),
+                    "duplicate_of": res.get("duplicate_of"),
+                    "status": "queued",
+                    "phase": "queued",
+                    "attempts": 0,
+                    "max_attempts": self._branch_attempts_per_branch(),
+                    "started_at": None,
+                    "finished_at": None,
+                    "elapsed_sec": 0.0,
+                    "tokens_total": 0,
+                    "flags": [],
+                    "last_error": None,
+                    "failure_type": None,
+                    "worker_pid": None,
+                    "session_id": worker_session_id(cid, branch_id),
+                    "session_dir": str(worker_session_dir(self.cfg, cid, branch_id)),
+                    "dir": str(bdir),
+                    "created_at": created_at,
+                    "cancelled": False,
+                }
+                created_ids.append(branch_id)
+                round_entry.setdefault("branch_ids", []).append(branch_id)
+
+                def apply_branch_create(s: dict[str, Any], rec: dict[str, Any] = record, bid: str = branch_id) -> None:
+                    s = normalize_status(s)
+                    branches = [b for b in (s.get("branches") or []) if isinstance(b, dict)]
+                    branches = [b for b in branches if str(b.get("branch_id") or "") != bid]
+                    branches.append(dict(rec))
+                    s["branches"] = branches
+                    s["fanout_attempts_total"] = max(
+                        int(s.get("fanout_attempts_total") or 0),
+                        int(fresh_root.get("fanout_attempts_total") or 0) + 1,
+                    )
+                    s["status"] = "queued"
+                    s["finished_at"] = None
+                    s["last_error"] = None
+                    s["auto_retry_scheduled"] = False
+                    s["next_retry_at"] = None
+                    s["retry_source"] = None
+                    s["retry_uses_extra_attempt"] = False
+                    s["auto_retry_exhausted"] = False
+                    s["consult_retry"] = False
+                    s["consult_pending_round"] = None
+                    s["consult_auto_attempted"] = True
+                    s["consult_last_error"] = None
+                    s["consult_rounds"] = max(int(s.get("consult_rounds") or 0), round_no)
+                    s["consult_advice"] = (
+                        (str(s.get("consult_advice") or "").strip() + "\n\n" if str(s.get("consult_advice") or "").strip() else "")
+                        + combined_advice
+                    ).strip()
+                    entry = dict(round_entry)
+                    entry["used_for_retry"] = True
+                    s["consult_history"] = upsert_history_list(s.get("consult_history"), entry)
+                    s["consult_request"] = {
+                        "ts": finished_at,
+                        "request_file": entry.get("request_file"),
+                        "prompt_file": entry.get("prompt_file"),
+                        "response_file": entry.get("response_file"),
+                        "status": "answered",
+                        "round": round_no,
+                        "trigger_attempt": trigger_attempt,
+                        "used_for_retry": True,
+                        "models": results,
+                        "branch_ids": entry.get("branch_ids") or [],
+                        "branch_id": bid,
+                    }
+                    s["next_strategy"] = f"Parallel branches created from consultant fan-out round {round_no}; see branch strategy."
+
+                try:
+                    update_status(self.cfg, cid, apply_branch_create)
+                except FileNotFoundError:
+                    pass
+                log_event(
+                    self.cfg,
+                    "branch_created",
+                    challenge_id=cid,
+                    branch_id=branch_id,
+                    consultant=name,
+                    model=res.get("model"),
+                    round=round_no,
+                    strategy=strategy[:300],
+                    request_file=res.get("request_file"),
+                )
+            # Update request records used_for_retry
+            try:
+                from consult import _update_request_record
+
+                for r in unique:
+                    rf = r.get("request_file")
+                    if rf and Path(str(rf)).exists():
+                        _update_request_record(
+                            self.cfg,
+                            Path(str(rf)),
+                            {
+                                "round": round_no,
+                                "trigger_attempt": trigger_attempt,
+                                "used_for_retry": True,
+                                "used_by_attempt": None,
+                                "branch_ids": created_ids,
+                            },
+                        )
+            except Exception:
+                pass
+            log_event(
+                self.cfg,
+                "consult_auto_answered",
+                challenge_id=cid,
+                round=round_no,
+                trigger_attempt=trigger_attempt,
+                fanout=True,
+                unique_advice_count=len(unique),
+                branch_ids=created_ids,
+                branch_count=len(created_ids),
+                skipped_for_budget=skipped_for_budget,
+                manual=bool(manual),
+                results=[
+                    {
+                        "name": r.get("name"),
+                        "model": r.get("model"),
+                        "status": r.get("status"),
+                        "duplicate_of": r.get("duplicate_of"),
+                        "duration_sec": r.get("duration_sec"),
+                        "request_file": r.get("request_file"),
+                        "response_file": r.get("response_file"),
+                    }
+                    for r in results
+                ],
+            )
+            return True
+
+        # Non-branch path (remote/local, fanout disabled, or budget exhausted):
+        # merge unique advice and schedule the next ordinary retry/extra attempt.
+        scheduled = self._schedule_consult_retry(
+            cid,
+            pol,
+            round_no,
+            trigger_attempt,
+            combined_advice,
+            extra_history_patch={
+                **round_entry,
+                "used_for_retry": True,
+            },
+        )
+        try:
+            from consult import _update_request_record
+
+            for r in unique:
+                rf = r.get("request_file")
+                if rf and Path(str(rf)).exists():
+                    _update_request_record(
+                        self.cfg,
+                        Path(str(rf)),
+                        {
+                            "round": round_no,
+                            "trigger_attempt": trigger_attempt,
+                            "used_for_retry": scheduled,
+                            "used_by_attempt": None,
+                        },
+                    )
+        except Exception:
+            pass
+        log_event(
+            self.cfg,
+            "consult_auto_answered",
+            challenge_id=cid,
+            round=round_no,
+            trigger_attempt=trigger_attempt,
+            fanout=True,
+            unique_advice_count=len(unique),
+            retry_scheduled=bool(scheduled),
+            manual=bool(manual),
+            skipped_for_budget=skipped_for_budget,
+            results=[
+                {
+                    "name": r.get("name"),
+                    "model": r.get("model"),
+                    "status": r.get("status"),
+                    "duplicate_of": r.get("duplicate_of"),
+                    "duration_sec": r.get("duration_sec"),
+                }
+                for r in results
+            ],
+        )
+        return bool(scheduled)
+
+    def manual_consult_fanout(self, cid: str, question: str | None = None) -> dict[str, Any]:
+        """Operator override: run a sanitized multi-model consult fan-out now."""
+        st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+        if st is None:
+            return {"ok": False, "error": f"unknown challenge: {cid}"}
+        active = self._children_for_cid(cid)
+        active_branches = [
+            b
+            for b in (st.get("branches") or [])
+            if isinstance(b, dict)
+            and str(b.get("status") or "") in ("queued", "running")
+        ]
+        if active or active_branches:
+            return {
+                "ok": False,
+                "error": "challenge already has a running attempt/branches; stop or wait before manual fan-out",
+                "active_branches": [b.get("branch_id") for b in active_branches],
+            }
+        models = self.consult_models()
+        if not models:
+            return {
+                "ok": True,
+                "status": "pending",
+                "pending": True,
+                "model_configured": False,
+                "message": "no consultant models configured; configure [[consult.models]] or [consult].provider/model",
+            }
+        pol = self.consult_policy()
+        hist = [h for h in (st.get("consult_history") or []) if isinstance(h, dict)]
+        try:
+            rounds_done = max(int(st.get("consult_rounds") or 0), len(hist))
+        except (TypeError, ValueError):
+            rounds_done = len(hist)
+        round_no = rounds_done + 1
+        max_rounds = max(int(pol.get("max_rounds") or 1), round_no)
+        failed_attempts = self._failed_attempt_numbers(st)
+        trigger_attempt = max(failed_attempts) if failed_attempts else max(1, int(st.get("attempts") or 1))
+        failed_since = len(failed_attempts)
+        q = (
+            question.strip()
+            if question and str(question).strip()
+            else self._consult_question(
+                st, round_no, max_rounds, trigger_attempt, legacy=(pol.get("mode") == "legacy")
+            )
+        )
+        ok = self._maybe_auto_consult_fanout(
+            cid,
+            st,
+            pol,
+            round_no=round_no,
+            max_rounds=max_rounds,
+            trigger_attempt=trigger_attempt,
+            failed_since=failed_since,
+            question=q,
+            manual=True,
+        )
+        fresh = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+        new_branches = [
+            b.get("branch_id")
+            for b in (fresh.get("branches") or [])
+            if isinstance(b, dict) and int(b.get("consult_round") or 0) == round_no
+        ]
+        return {
+            "ok": True,
+            "action": "consult-fanout",
+            "challenge": cid,
+            "manual": True,
+            "model_configured": True,
+            "consultants": [m.get("name") for m in models],
+            "round": round_no,
+            "status": fresh.get("status"),
+            "branches_created": new_branches,
+            "retry_scheduled": bool(fresh.get("auto_retry_scheduled")),
+            "consult_rounds": fresh.get("consult_rounds"),
+            "advice_available": bool(fresh.get("consult_advice")),
+            "scheduled": ok,
+        }
 
     def _mark_consult_round_failed(
         self,
@@ -1757,7 +3054,7 @@ class Coordinator:
         self._disk_blocked_last_schedule = False
         return True
 
-    def _pid_matches_worker(self, pid: int, cid: str) -> bool:
+    def _pid_matches_worker(self, pid: int, cid: str, branch_id: str | None = None) -> bool:
         cmdline = _proc_cmdline(pid)
         if not cmdline:
             return False
@@ -1767,11 +3064,16 @@ class Coordinator:
                 if "--challenge" in cmdline:
                     idx = cmdline.index("--challenge")
                     if idx + 1 < len(cmdline) and cmdline[idx + 1] == cid:
+                        if branch_id:
+                            if "--branch" in cmdline:
+                                bi = cmdline.index("--branch")
+                                return bi + 1 < len(cmdline) and cmdline[bi + 1] == branch_id
+                            return False
                         return True
-                return cid in joined
+                return cid in joined and (not branch_id or branch_id in joined)
         exe = os.path.basename(cmdline[0])
         if exe == "pi" or exe.startswith("pi-"):
-            cdir = challenge_dir(self.cfg, cid)
+            cdir = challenge_dir(self.cfg, cid, branch_id)
             cwd = _proc_cwd(pid)
             if cwd:
                 try:
@@ -1779,6 +3081,8 @@ class Coordinator:
                         return True
                 except Exception:
                     pass
+            if branch_id:
+                return branch_id in joined or worker_session_id(cid, branch_id) in joined
             return cid in joined
         return False
 
@@ -1793,7 +3097,92 @@ class Coordinator:
         """
         for st in self.all_statuses():
             cid = st.get("id")
-            if not cid or st.get("status") != "running":
+            if not cid:
+                continue
+            active_branches = [
+                b for b in (st.get("branches") or [])
+                if isinstance(b, dict) and str(b.get("status") or "") in ("queued", "running")
+            ]
+            if active_branches:
+                # Phase 1 branch recovery: adopt live branch workers, close dead
+                # running branch attempts as host_crash, leave queued branches to
+                # the scheduler. Never treat the root challenge as a crashed
+                # main attempt just because it has branches.
+                any_live = False
+                for b in active_branches:
+                    bid = str(b.get("branch_id") or "")
+                    if not bid:
+                        continue
+                    bstatus = str(b.get("status") or "")
+                    bst = read_status_path(challenge_dir(self.cfg, cid, bid) / "status.json") or {}
+                    bpid = bst.get("worker_pid") or b.get("worker_pid")
+                    if bstatus == "running" and bpid and _pid_alive(int(bpid)) and self._pid_matches_worker(int(bpid), cid, bid):
+                        k = self._child_key(cid, bid)
+                        if k in self.children:
+                            any_live = True
+                            continue
+                        started_epoch = parse_iso(bst.get("started_at")) or parse_iso(b.get("started_at")) or now_ts()
+                        self.children[k] = {
+                            "cid": cid,
+                            "branch_id": bid,
+                            "proc": AdoptedProc(int(bpid)),
+                            "started": time.monotonic(),
+                            "started_epoch": started_epoch,
+                            "log_fh": None,
+                            "log_path": str(path_cfg(self.cfg, "logs_dir") / f"{artifact_slug(cid, bid)}.worker.log"),
+                            "adopted": True,
+                        }
+                        any_live = True
+                        log_event(self.cfg, "worker_adopted", challenge_id=cid, branch_id=bid, pid=int(bpid))
+                        continue
+                    if bstatus == "running" or bpid:
+                        reason = f"host crash: stale running branch worker recovered (branch={bid})"
+                        try:
+                            if bpid:
+                                cleanup_sandbox(self.cfg, cid, force=True, branch_id=bid)
+                            kill_orphan_worker_rpc_children(self.cfg, cid, branch_id=bid)
+                        except Exception:
+                            pass
+                        try:
+                            def bmut(sb: dict[str, Any]) -> None:
+                                sb = normalize_status(sb)
+                                sb["status"] = "stuck"
+                                sb["last_error"] = reason
+                                sb["failure_type"] = "host_crash"
+                                sb["last_failure_type"] = "host_crash"
+                                sb["worker_pid"] = None
+                                sb["finished_at"] = now_iso()
+                            update_status(self.cfg, cid, bmut, branch_id=bid)
+                        except Exception:
+                            pass
+                        self._finalize_branch(
+                            cid,
+                            bid,
+                            exit_code=None,
+                            kill_reason=reason,
+                        )
+                if any_live:
+                    continue
+                fresh = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or st
+                if self._has_active_branches(fresh):
+                    # queued branches remain for schedule(); derive root state.
+                    try:
+                        update_status(self.cfg, cid, lambda s: self._derive_root_from_branches_locked(s))
+                    except Exception:
+                        pass
+                    continue
+                # All branches handled; if root still running refresh it below only
+                # when there is a real main worker_pid.
+                if st.get("status") != "running":
+                    continue
+                if not st.get("worker_pid"):
+                    try:
+                        update_status(self.cfg, cid, lambda s: self._derive_root_from_branches_locked(s))
+                    except Exception:
+                        pass
+                    self._after_branches_idle(cid)
+                    continue
+            if st.get("status") != "running":
                 continue
             if cid in self.children:
                 continue
@@ -1821,7 +3210,14 @@ class Coordinator:
             self._recover_stale_cid(cid, reason, pid=pid)
         # Clean sandbox containers left behind by crashes/restarts while keeping
         # containers belonging to adopted (still live) workers.
-        removed = cleanup_orphan_sandboxes(self.cfg, list(self.children.keys()))
+        keep_names = []
+        for child in self.children.values():
+            ccid = str(child.get("cid") or "")
+            if ccid:
+                keep_names.append(sandbox_container_name(self.cfg, ccid, child.get("branch_id")))
+        removed = cleanup_orphan_sandboxes(
+            self.cfg, list(self.children.keys()), keep_names=keep_names
+        )
         if removed:
             log_event(self.cfg, "sandbox_orphans_cleaned", containers=removed)
 
@@ -2049,6 +3445,7 @@ class Coordinator:
         name: str | None = None,
         confidence: str | None = None,
         evidence: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
         if flag is None:
             flag = (st.get("flag") or st.get("candidate_flag") or "").strip()
@@ -2080,6 +3477,9 @@ class Coordinator:
                 rec["flag_confidence"] = conf
             if evidence is not None:
                 rec["evidence"] = normalize_evidence(evidence)
+            for k, v in (extra or {}).items():
+                if v is not None:
+                    rec[k] = v
             append_jsonl(ledger, rec)
         return valid, reason
 
@@ -2452,6 +3852,17 @@ class Coordinator:
             auto_retry_scheduled=updated.get("auto_retry_scheduled"),
             next_retry_at=updated.get("next_retry_at"),
         )
+        self._record_attempt_knowledge(
+            cid,
+            updated,
+            result_data,
+            branch_id=None,
+            outcome_status=updated.get("status"),
+            failure_type=updated.get("last_failure_type"),
+            attempt_no=pre_attempt,
+            source="main",
+            cdir=cdir,
+        )
         if updated.get("status") in ("stuck", "partial"):
             self._maybe_auto_consult(cid, updated)
 
@@ -2471,6 +3882,8 @@ class Coordinator:
             if not eligible:
                 continue
             if st.get("paused"):
+                continue
+            if self._has_active_branches(st):
                 continue
             interaction = get_interaction(st)
             status = st.get("status")
@@ -2620,37 +4033,64 @@ class Coordinator:
                     pass
 
         queued = []
+        branch_tasks: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for s in statuses:
+            cid = s.get("id")
+            if not cid or s.get("paused"):
+                continue
+            if active is not None and int(s.get("wave") or 1) > active:
+                continue
+            if self._has_active_branches(s):
+                for b in s.get("branches") or []:
+                    if (
+                        isinstance(b, dict)
+                        and str(b.get("status") or "") == "queued"
+                        and not b.get("paused")
+                    ):
+                        branch_tasks.append((s, b))
             if (
                 s.get("status") == "queued"
-                and not s.get("paused")
-                and (active is None or int(s.get("wave") or 1) <= active)
-                and s.get("id") not in self.children
+                and not self._has_active_branches(s)
+                and cid not in self.children
             ):
                 if get_interaction(s) == "remote" and not target_present(s):
                     continue
                 queued.append(s)
         queued.sort(key=lambda s: (self.priority_score(s), s.get("created_at") or ""), reverse=True)
+        branch_tasks.sort(
+            key=lambda item: (
+                self.priority_score(item[0]),
+                (item[0].get("created_at") or ""),
+                item[1].get("created_at") or "",
+            ),
+            reverse=True,
+        )
         max_workers = int((self.cfg.get("scheduling") or {}).get("max_workers", 6))
         free = max_workers - len(self.children)
         spawned = 0
         self._mem_blocked_last_schedule = False
         pause_all = bool((self.cfg.get("_policy_effective") or {}).get("pause_all", False))
+        pending_total = len(queued) + len(branch_tasks)
         if pause_all:
-            if queued and not self._policy_paused_logged:
+            if pending_total and not self._policy_paused_logged:
                 self._policy_paused_logged = True
                 log_event(
                     self.cfg,
                     "policy_pause_active",
-                    queued=len(queued),
+                    queued=pending_total,
                     running_workers=len(self.children),
                     reason="policy pause_all=true; existing workers continue",
                 )
             return 0
         if self._policy_paused_logged:
             self._policy_paused_logged = False
-            log_event(self.cfg, "policy_resumed", queued=len(queued), running_workers=len(self.children))
-        if queued and free > 0:
+            log_event(
+                self.cfg,
+                "policy_resumed",
+                queued=pending_total,
+                running_workers=len(self.children),
+            )
+        if pending_total and free > 0:
             if not self._memory_allows_spawn():
                 return 0
             if not self._disk_allows_spawn():
@@ -2662,6 +4102,42 @@ class Coordinator:
             if self._spawn_worker(cid):
                 spawned += 1
                 free -= 1
+        if branch_tasks and free > 0:
+            try:
+                max_parallel = max(
+                    1,
+                    int(
+                        (self.cfg.get("_policy_effective") or {}).get("max_parallel_attempts", 1)
+                        or 1
+                    ),
+                )
+            except (TypeError, ValueError):
+                max_parallel = 1
+            active_by_cid: dict[str, int] = {}
+            for child in self.children.values():
+                ccid = child.get("cid") or ""
+                if ccid:
+                    active_by_cid[ccid] = active_by_cid.get(ccid, 0) + 1
+            for root_st, branch in branch_tasks:
+                if free <= 0:
+                    break
+                cid = str(root_st.get("id") or "")
+                bid = str(branch.get("branch_id") or "")
+                if not cid or not bid:
+                    continue
+                if active_by_cid.get(cid, 0) >= max_parallel:
+                    continue
+                # Re-read branch record status to avoid spawning a cancelled branch.
+                fresh_root = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+                fresh_b = self._branch_record(fresh_root or {}, bid) if fresh_root else None
+                if not fresh_b or str(fresh_b.get("status") or "") != "queued":
+                    continue
+                if fresh_b.get("paused"):
+                    continue
+                if self._spawn_branch(cid, bid):
+                    spawned += 1
+                    free -= 1
+                    active_by_cid[cid] = active_by_cid.get(cid, 0) + 1
         return spawned
 
     def _spawn_worker(self, cid: str) -> bool:
@@ -2692,6 +4168,7 @@ class Coordinator:
             st["status"] = "running"
             st["worker_pid"] = proc.pid
             st["attempts"] = int(st.get("attempts") or 0) + 1
+            st["main_attempts"] = int(st.get("main_attempts") or 0) + 1
             attempt_no = st["attempts"]
             st["started_at"] = now_iso()
             st["dispatched_at"] = now_iso()
@@ -2812,6 +4289,354 @@ class Coordinator:
         log_event(self.cfg, "worker_spawned", challenge_id=cid, pid=proc.pid, log=str(log_path))
         return True
 
+    def _has_active_branches(self, st: dict[str, Any]) -> bool:
+        for b in st.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("status") or "") in ("queued", "running"):
+                return True
+        return False
+
+    def _root_attempt_for_branch(self, st: dict[str, Any]) -> int:
+        return max(1, int(st.get("attempts") or 0) + 1)
+
+    def _spawn_branch(self, cid: str, branch_id: str) -> bool:
+        root_st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        bdir = challenge_dir(self.cfg, cid, branch_id)
+        bstatus_path = bdir / "status.json"
+        branch_st = read_status_path(bstatus_path)
+        if branch_st is None:
+            return False
+        rec = self._branch_record(root_st, branch_id) or {}
+        logs_dir = path_cfg(self.cfg, "logs_dir")
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        art = artifact_slug(cid, branch_id)
+        log_path = logs_dir / f"{art}.worker.log"
+        log_fh = log_path.open("a", encoding="utf-8")
+        cmd = [
+            sys.executable,
+            str(WORKER_SCRIPT),
+            "--challenge",
+            cid,
+            "--branch",
+            branch_id,
+        ]
+        if self.config_path:
+            cmd += ["--config", str(self.config_path)]
+        clear_wrapup_request(self.cfg, cid, branch_id)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd=str(HARNESS_DIR),
+            )
+        except Exception as exc:
+            log_fh.close()
+            self._mark_branch_spawn_failed(cid, branch_id, f"failed to spawn branch worker: {exc}")
+            return False
+        root_attempt_no = self._root_attempt_for_branch(root_st)
+        worker_model = select_attempt_model(self.cfg, branch_st, max(1, int(branch_st.get("attempts") or 0) + 1))
+
+        def mark_branch(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["status"] = "running"
+            s["worker_pid"] = proc.pid
+            s["attempts"] = int(s.get("attempts") or 0) + 1
+            att_no = s["attempts"]
+            s["root_attempt_no"] = root_attempt_no
+            now = now_iso()
+            s["started_at"] = now
+            s["dispatched_at"] = now
+            s["phase"] = "starting"
+            s["phase_since"] = now
+            s["last_event_at"] = now
+            s["heartbeat_at"] = now
+            s["last_token_at"] = None
+            s["last_tool"] = None
+            s["wrapup"] = None
+            s["wrapup_reason"] = None
+            s["finished_at"] = None
+            s["auto_retry_scheduled"] = False
+            s["next_retry_at"] = None
+            s["failure_type"] = None
+            s["last_failure_type"] = None
+            s["last_error"] = None
+            s["last_summary"] = None
+            s["last_next_steps"] = None
+            s["last_usage"] = None
+            s["last_result_file"] = None
+            s["branch_id"] = branch_id
+            s["branch_root_id"] = cid
+            upsert_attempt_history(
+                s,
+                {
+                    "attempt": att_no,
+                    "started_at": now,
+                    "finished_at": None,
+                    "status": "running",
+                    "failure_type": None,
+                    "last_error": None,
+                    "summary": None,
+                    "next_steps": None,
+                    "flag_candidate": None,
+                    "rejected_flags": [],
+                    "tokens": 0,
+                    "duration_sec": None,
+                    "result_file": None,
+                    "exit_reason": None,
+                    "thinking": select_attempt_thinking(self.cfg, s, att_no),
+                    "model": worker_model,
+                    "worker_model": worker_model,
+                    "branch_id": branch_id,
+                    "consultant": rec.get("consultant") or s.get("branch_consultant"),
+                    "consultant_model": rec.get("model") or s.get("branch_model"),
+                    "strategy": rec.get("strategy") or s.get("branch_strategy"),
+                    "source": "consult_branch",
+                },
+            )
+
+        try:
+            update_status(self.cfg, cid, mark_branch, branch_id=branch_id)
+        except Exception:
+            pass
+
+        def mark_root(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            now = now_iso()
+            s["status"] = "running"
+            s["finished_at"] = None
+            s["last_error"] = None
+            s["auto_retry_scheduled"] = False
+            s["next_retry_at"] = None
+            s["retry_source"] = None
+            s["retry_uses_extra_attempt"] = False
+            s["attempts"] = max(int(s.get("attempts") or 0), root_attempt_no)
+            branch_rec = None
+            branches = []
+            for b in s.get("branches") or []:
+                if not isinstance(b, dict):
+                    continue
+                if str(b.get("branch_id") or "") == branch_id:
+                    b = dict(b)
+                    b.update(
+                        {
+                            "status": "running",
+                            "phase": "starting",
+                            "attempts": int(b.get("attempts") or 0) + 1,
+                            "started_at": b.get("started_at") or now,
+                            "worker_pid": proc.pid,
+                            "last_error": None,
+                            "finished_at": None,
+                        }
+                    )
+                    branch_rec = b
+                branches.append(b)
+            s["branches"] = branches
+            if branch_rec is None:
+                branch_rec = dict(rec)
+                branch_rec.update(
+                    {
+                        "branch_id": branch_id,
+                        "status": "running",
+                        "phase": "starting",
+                        "attempts": int(branch_rec.get("attempts") or 0) + 1,
+                        "started_at": now,
+                        "worker_pid": proc.pid,
+                    }
+                )
+                s["branches"] = [*branches, branch_rec]
+            entry = {
+                "attempt": root_attempt_no,
+                "started_at": now,
+                "finished_at": None,
+                "status": "running",
+                "failure_type": None,
+                "last_error": None,
+                "summary": None,
+                "next_steps": None,
+                "flag_candidate": None,
+                "rejected_flags": [],
+                "tokens": 0,
+                "duration_sec": None,
+                "result_file": None,
+                "exit_reason": None,
+                "thinking": select_attempt_thinking(self.cfg, root_st, root_attempt_no),
+                "model": branch_rec.get("model"),
+                "worker_model": worker_model,
+                "branch_id": branch_id,
+                "consultant": branch_rec.get("consultant"),
+                "consultant_model": branch_rec.get("model"),
+                "strategy": branch_rec.get("strategy"),
+                "source": "consult_branch",
+                "branch_dir": str(bdir),
+            }
+            upsert_attempt_history(s, entry)
+
+        try:
+            update_status(self.cfg, cid, mark_root)
+        except FileNotFoundError:
+            pass
+        key = self._child_key(cid, branch_id)
+        self.children[key] = {
+            "cid": cid,
+            "branch_id": branch_id,
+            "proc": proc,
+            "started": time.monotonic(),
+            "started_epoch": now_ts(),
+            "log_fh": log_fh,
+            "log_path": str(log_path),
+        }
+        log_event(
+            self.cfg,
+            "worker_spawned",
+            challenge_id=cid,
+            branch_id=branch_id,
+            pid=proc.pid,
+            log=str(log_path),
+            source="consult_branch",
+        )
+        return True
+
+    def _mark_branch_spawn_failed(self, cid: str, branch_id: str, reason: str) -> None:
+        now = now_iso()
+        try:
+            def bmut(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                s["status"] = "stuck"
+                s["last_error"] = reason
+                s["failure_type"] = "sandbox_infra"
+                s["last_failure_type"] = "sandbox_infra"
+                s["finished_at"] = now
+                s["phase"] = "finished"
+                s["worker_pid"] = None
+            update_status(self.cfg, cid, bmut, branch_id=branch_id)
+        except Exception:
+            pass
+
+        def rmut(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            for b in s.get("branches") or []:
+                if isinstance(b, dict) and str(b.get("branch_id")) == branch_id:
+                    b["status"] = "failed"
+                    b["phase"] = "finished"
+                    b["last_error"] = reason
+                    b["failure_type"] = "sandbox_infra"
+                    b["finished_at"] = now
+            self._derive_root_from_branches_locked(s)
+
+        try:
+            update_status(self.cfg, cid, rmut)
+        except Exception:
+            pass
+        self._after_branches_idle(cid)
+
+    def _sync_branch_runtime_to_root(self, cid: str, branch_id: str) -> None:
+        bst = read_status_path(challenge_dir(self.cfg, cid, branch_id) / "status.json")
+        if bst is None:
+            return
+        try:
+            def mut(s: dict[str, Any]) -> None:
+                for b in s.get("branches") or []:
+                    if not isinstance(b, dict) or str(b.get("branch_id")) != branch_id:
+                        continue
+                    b["phase"] = bst.get("phase")
+                    b["phase_since"] = bst.get("phase_since")
+                    b["heartbeat_at"] = bst.get("heartbeat_at")
+                    b["last_activity_at"] = bst.get("last_activity_at")
+                    b["elapsed_sec"] = (
+                        bst.get("elapsed_sec")
+                        if bst.get("elapsed_sec") is not None
+                        else b.get("elapsed_sec")
+                    )
+                    if bst.get("tokens_total") is not None:
+                        b["tokens_total"] = max(int(b.get("tokens_total") or 0), int(bst.get("tokens_total") or 0))
+                    if b.get("status") == "running":
+                        b["status"] = "running"
+            update_status(self.cfg, cid, mut)
+        except Exception:
+            pass
+
+    def _kill_branch_worker(self, cid: str, branch_id: str, reason: str) -> None:
+        key = self._child_key(cid, branch_id)
+        child = self.children.get(key)
+        if not child:
+            return
+        bstatus_path = challenge_dir(self.cfg, cid, branch_id) / "status.json"
+        bst = read_status_path(bstatus_path) or {}
+        proc = child["proc"]
+        if proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+        cleanup_sandbox(self.cfg, cid, force=True, branch_id=branch_id)
+        self._cleanup_branch_agent_dirs(cid, branch_id, bst)
+        try:
+            kill_orphan_worker_rpc_children(self.cfg, cid, branch_id=branch_id)
+        except Exception:
+            pass
+        clear_wrapup_request(self.cfg, cid, branch_id)
+        log_event(
+            self.cfg,
+            "worker_killed",
+            challenge_id=cid,
+            branch_id=branch_id,
+            reason=reason,
+        )
+        child["kill_reason"] = reason
+        child["hard_timeout"] = reason.startswith("worker hard timeout")
+
+    def _cleanup_branch_agent_dirs(
+        self, cid: str, branch_id: str, bst: dict[str, Any] | None = None
+    ) -> bool:
+        removed = False
+        st_obj = bst or read_status_path(challenge_dir(self.cfg, cid, branch_id) / "status.json") or {}
+        for key in ("sandbox_agent_dir", "agent_dir"):
+            path = st_obj.get(key)
+            if path and cleanup_agent_dir_path(path):
+                removed = True
+        if st_obj.get("sandbox_agent_dir") or st_obj.get("agent_dir"):
+            try:
+                update_status(
+                    self.cfg,
+                    cid,
+                    lambda s: (s.pop("sandbox_agent_dir", None), s.pop("agent_dir", None)),
+                    branch_id=branch_id,
+                )
+            except Exception:
+                pass
+        return removed
+
     def _kill_worker(self, cid: str, reason: str) -> None:
         child = self.children.get(cid)
         if not child:
@@ -2917,6 +4742,727 @@ class Coordinator:
         child["kill_reason"] = reason
         child["hard_timeout"] = reason.startswith("worker hard timeout")
 
+    def _derive_root_from_branches_locked(self, st: dict[str, Any]) -> str:
+        """Derive root challenge status from branch records + verified flags."""
+        current = str(st.get("status") or "")
+        if current in ("abandoned", "waiting_target"):
+            return current
+        branches = [b for b in (st.get("branches") or []) if isinstance(b, dict)]
+        flags = normalize_flags(st)
+        progress = compute_flag_progress(st)
+        st["flags_progress"] = {
+            "verified": progress["verified"],
+            "total": progress["total"],
+            "complete": progress["complete"],
+            "partial": progress["partial"],
+            "progress": progress["progress"],
+        }
+        review_items = [
+            it for it in flags
+            if it.get("flag") and it.get("verified") and it.get("needs_review") and not it.get("platform_verified")
+        ]
+        if progress["complete"] and not review_items:
+            st["status"] = "solved"
+            st["last_error"] = None
+            st["finished_at"] = st.get("finished_at") or now_iso()
+            return "solved"
+        if any(str(b.get("status") or "") == "running" for b in branches):
+            st["status"] = "running"
+            st["finished_at"] = None
+            return "running"
+        if any(str(b.get("status") or "") in ("queued", "running") for b in branches):
+            st["status"] = "queued"
+            st["finished_at"] = None
+            return "queued"
+        # All branches terminal.
+        if review_items and not progress["verified"]:
+            st["status"] = "needs_review"
+            if not st.get("last_error"):
+                reasons = "; ".join(str(it.get("review_reason") or "needs review") for it in review_items)
+                st["last_error"] = "flag candidate needs manual review (" + reasons[:260] + "); confirm with ops.py flag-result --ok/--fail"
+            st["finished_at"] = st.get("finished_at") or now_iso()
+            return "needs_review"
+        if progress["complete"] and review_items:
+            st["status"] = "needs_review"
+            st["finished_at"] = st.get("finished_at") or now_iso()
+            return "needs_review"
+        if progress["partial"]:
+            st["status"] = "partial"
+            st["last_error"] = f"partial: {progress['progress']} subquestions verified"
+            st["finished_at"] = st.get("finished_at") or now_iso()
+            return "partial"
+        if branches:
+            st["status"] = "stuck"
+            st["finished_at"] = st.get("finished_at") or now_iso()
+            return "stuck"
+        return str(st.get("status") or current)
+
+    def _cancel_branches_for_winner(self, cid: str, winner_branch_id: str) -> list[str]:
+        """Gracefully cancel all other queued/running branches after a verified win."""
+        root_st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        now = now_iso()
+        cancelled: list[str] = []
+        reason = f"cancelled_winner: branch {winner_branch_id} solved the challenge"
+        graceful, _grace = self._worker_wrapup_settings()
+        for b in root_st.get("branches") or []:
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("branch_id") or "")
+            if not bid or bid == winner_branch_id:
+                continue
+            bstatus = str(b.get("status") or "")
+            if bstatus not in ("queued", "running"):
+                continue
+            cancelled.append(bid)
+            if bstatus == "queued":
+                try:
+                    def bmut(s: dict[str, Any]) -> None:
+                        s = normalize_status(s)
+                        s["status"] = "cancelled_winner"
+                        s["phase"] = "finished"
+                        s["finished_at"] = now
+                        s["last_error"] = reason
+                    update_status(self.cfg, cid, bmut, branch_id=bid)
+                except Exception:
+                    pass
+                continue
+            key = self._child_key(cid, bid)
+            child = self.children.get(key)
+            if child is not None:
+                child["cancel_reason"] = reason
+                if graceful:
+                    self._request_graceful_wrapup(cid, child, reason, trigger="winner", branch_id=bid)
+                else:
+                    self._kill_branch_worker(cid, bid, reason)
+            else:
+                try:
+                    def bmut2(s: dict[str, Any]) -> None:
+                        s = normalize_status(s)
+                        s["status"] = "cancelled_winner"
+                        s["phase"] = "finished"
+                        s["finished_at"] = now
+                        s["last_error"] = reason
+                    update_status(self.cfg, cid, bmut2, branch_id=bid)
+                except Exception:
+                    pass
+
+        def rmut(s: dict[str, Any]) -> None:
+            for b in s.get("branches") or []:
+                if not isinstance(b, dict):
+                    continue
+                bid = str(b.get("branch_id") or "")
+                if bid == winner_branch_id:
+                    continue
+                if str(b.get("status") or "") == "queued" and bid in cancelled:
+                    b["status"] = "cancelled_winner"
+                    b["phase"] = "finished"
+                    b["finished_at"] = now
+                    b["last_error"] = reason
+                elif bid in cancelled:
+                    b["cancel_requested"] = True
+                    b["cancel_reason"] = reason
+            self._derive_root_from_branches_locked(s)
+
+        try:
+            update_status(self.cfg, cid, rmut)
+        except Exception:
+            pass
+        if cancelled:
+            log_event(
+                self.cfg,
+                "branches_cancelled_for_winner",
+                challenge_id=cid,
+                winner_branch_id=winner_branch_id,
+                cancelled_branches=cancelled,
+                reason=reason,
+            )
+        return cancelled
+
+    def _finalize_branch(
+        self,
+        cid: str,
+        branch_id: str,
+        *,
+        exit_code: int | None,
+        hard_timeout: bool = False,
+        kill_reason: str | None = None,
+        cancel_reason: str | None = None,
+    ) -> None:
+        bdir = challenge_dir(self.cfg, cid, branch_id)
+        bst = read_status_path(bdir / "status.json") or {}
+        art = artifact_slug(cid, branch_id)
+        result_file = path_cfg(self.cfg, "results_dir") / f"{art}.json"
+        result_data: dict[str, Any] = {}
+        if result_file.exists():
+            try:
+                loaded = json.loads(result_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    result_data = loaded
+            except Exception:
+                result_data = {}
+        root_pre = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        rec_pre = self._branch_record(root_pre, branch_id) or {}
+        root_attempt_no = int(bst.get("root_attempt_no") or rec_pre.get("root_attempt_no") or 0)
+        if root_attempt_no <= 0:
+            root_attempt_no = max(1, int(root_pre.get("attempts") or 1))
+        branch_attempt_no = max(1, int(bst.get("attempts") or rec_pre.get("attempts") or 1))
+        consultant = bst.get("branch_consultant") or rec_pre.get("consultant")
+        consultant_model = bst.get("branch_model") or rec_pre.get("model")
+        strategy = bst.get("branch_strategy") or rec_pre.get("strategy")
+        branch_attempts_max = self._branch_attempts_per_branch()
+
+        # Determine branch attempt failure classification from the branch result.
+        b_status_for_classify = dict(bst)
+        failure_type = classify_failure(
+            b_status_for_classify,
+            result=result_data,
+            kill_reason=kill_reason,
+            exit_code=exit_code,
+            rejected_flags=extract_rejected_flags(bst),
+        )
+        if str(bst.get("status") or "") == "needs_review":
+            failure_type = "needs_review"
+
+        outcome: dict[str, Any] = {}
+
+        def mut_root(s: dict[str, Any]) -> None:
+            nonlocal failure_type
+            s = normalize_status(s)
+            now = now_iso()
+            previous_rejected = self._collect_rejected(cid, s)
+            branch_flags_in = normalize_flags(bst)
+            flags_out: list[dict[str, Any]] = []
+            root_flags = normalize_flags(s)
+            for item in branch_flags_in:
+                flag = str(item.get("flag") or "").strip()
+                if not flag:
+                    continue
+                sub_id = str(item.get("id") or "main")
+                sub_name = item.get("name") or sub_id
+                confidence = normalize_flag_confidence(
+                    item.get("flag_confidence", item.get("confidence"))
+                )
+                evidence = normalize_evidence(item.get("evidence"))
+                platform_status = self._platform_flag_status(cid, sub_id, flag)
+                review_reasons: list[str] = []
+                if platform_status == "ok":
+                    valid, reason = True, "platform_confirmed"
+                    item["platform_verified"] = True
+                    item["platform_status"] = "ok"
+                    item["review_status"] = "confirmed"
+                elif platform_status == "fail":
+                    valid, reason = False, "platform rejected"
+                    item["platform_verified"] = False
+                    item["platform_status"] = "fail"
+                    item["review_status"] = "rejected"
+                else:
+                    already = self._already_logged_valid(cid, flag, sub_id=sub_id)
+                    if already:
+                        valid, reason = True, "already verified"
+                    else:
+                        valid, reason = self.verify_and_record(
+                            cid,
+                            s,
+                            source=f"branch:{branch_id}",
+                            sub_id=sub_id,
+                            flag=flag,
+                            name=sub_name,
+                            confidence=confidence,
+                            evidence=evidence,
+                            extra={
+                                "branch_id": branch_id,
+                                "consultant": consultant,
+                                "model": consultant_model,
+                                "strategy": str(strategy or "")[:300],
+                            },
+                        )
+                        if valid:
+                            log_event(
+                                self.cfg,
+                                "flag_verified",
+                                challenge_id=cid,
+                                sub_id=sub_id,
+                                flag=flag,
+                                confidence=confidence,
+                                evidence=evidence,
+                                branch_id=branch_id,
+                                consultant=consultant,
+                                model=consultant_model,
+                            )
+                        else:
+                            log_event(
+                                self.cfg,
+                                "flag_rejected",
+                                challenge_id=cid,
+                                sub_id=sub_id,
+                                reason=reason,
+                                branch_id=branch_id,
+                                consultant=consultant,
+                            )
+                item["flag_confidence"] = confidence
+                item["confidence"] = confidence
+                if evidence:
+                    item["evidence"] = evidence
+                if valid:
+                    item["verified"] = True
+                    item["verified_at"] = item.get("verified_at") or now
+                    item["reason"] = reason if reason in ("platform_confirmed", "ok", "already verified") else "ok"
+                    if platform_status != "ok":
+                        wrapped = detect_flag_wrapping(flag, previous_rejected)
+                        if wrapped:
+                            review_reasons.append(wrapped)
+                        if confidence == "low":
+                            review_reasons.append("low flag confidence")
+                    if review_reasons and not item.get("platform_verified"):
+                        item["needs_review"] = True
+                        item["review_status"] = "pending"
+                        item["review_reason"] = "; ".join(review_reasons)
+                    elif platform_status == "ok":
+                        item.pop("needs_review", None)
+                        item.pop("review_reason", None)
+                        item["review_status"] = "confirmed"
+                else:
+                    item["verified"] = False
+                    item["verified_at"] = None
+                    item["reason"] = f"flag rejected: {reason}"
+                    item.pop("needs_review", None)
+                item["source"] = f"branch:{branch_id}"
+                item["branch_id"] = branch_id
+                item["consultant"] = consultant
+                item["model"] = consultant_model
+                item["strategy"] = strategy
+                item["branch_dir"] = str(bdir)
+                flags_out.append(item)
+                # Merge into root flags (dedup by sub_id/flag).
+                existing = next(
+                    (
+                        rf for rf in root_flags
+                        if str(rf.get("id") or "main") == sub_id and str(rf.get("flag") or "") == flag
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    if item.get("verified") and not existing.get("verified"):
+                        existing.update(
+                            {
+                                "verified": True,
+                                "verified_at": item.get("verified_at"),
+                                "reason": item.get("reason"),
+                                "source": item.get("source"),
+                                "branch_id": branch_id,
+                                "consultant": consultant,
+                                "model": consultant_model,
+                                "strategy": strategy,
+                                "flag_confidence": confidence,
+                                "confidence": confidence,
+                                "evidence": evidence,
+                            }
+                        )
+                    if item.get("needs_review"):
+                        existing["needs_review"] = True
+                        existing["review_reason"] = item.get("review_reason")
+                else:
+                    root_flags.append(item)
+            s["flags"] = [it for it in root_flags if str(it.get("flag") or "").strip()]
+            sync_legacy_from_flags(s)
+            progress = compute_flag_progress(s)
+            s["flags_progress"] = {
+                "verified": progress["verified"],
+                "total": progress["total"],
+                "complete": progress["complete"],
+                "partial": progress["partial"],
+                "progress": progress["progress"],
+            }
+            review_items_all = [
+                it for it in s["flags"]
+                if it.get("flag") and it.get("verified") and it.get("needs_review") and not it.get("platform_verified")
+            ]
+
+            # Accumulate root token/elapsed deltas from this branch attempt.
+            b_tokens_now = int(bst.get("tokens_total") or 0)
+            b_tokens_prev = int(rec_pre.get("tokens_total") or 0)
+            token_delta = max(0, b_tokens_now - b_tokens_prev)
+            s["tokens_total"] = int(s.get("tokens_total") or 0) + token_delta
+            b_elapsed_now = float(bst.get("elapsed_sec") or (result_data.get("duration_sec") or 0) or 0)
+            b_elapsed_prev = float(rec_pre.get("elapsed_sec") or 0)
+            elapsed_delta = max(0.0, b_elapsed_now - b_elapsed_prev)
+            s["total_elapsed_sec"] = round(float(s.get("total_elapsed_sec") or 0) + elapsed_delta, 2)
+
+            # Decide branch result status.
+            cancel_txt = str(cancel_reason or "").lower()
+            if cancel_txt:
+                branch_status = "cancelled_winner" if "winner" in cancel_txt else "cancelled"
+            else:
+                branch_verified = any(
+                    it.get("verified") and not it.get("needs_review") for it in flags_out
+                )
+                branch_review = any(it.get("needs_review") for it in flags_out)
+                if branch_verified and progress["complete"]:
+                    branch_status = "solved"
+                elif branch_verified:
+                    branch_status = "partial"
+                elif branch_review:
+                    branch_status = "needs_review"
+                else:
+                    branch_status = "failed"
+            if branch_status in ("failed", "needs_review") and failure_type in ("solved", "unknown", None):
+                rej_now = extract_rejected_flags({"flags": flags_out})
+                failure_type = (
+                    "flag_format_rejected"
+                    if rej_now
+                    else (bst.get("last_failure_type") or "worker_reported_stuck")
+                )
+            outcome["failure_type_resolved"] = failure_type
+            # Retry inside the same branch (same session) if configured and budget allows.
+            retry_branch = False
+            if not cancel_reason and branch_status in ("failed", "stuck") and branch_attempt_no < branch_attempts_max:
+                used_now = self._fanout_used_attempts(s)
+                if used_now < self._max_fanout_total_attempts():
+                    retry_branch = True
+                    s["fanout_attempts_total"] = max(int(s.get("fanout_attempts_total") or 0), used_now) + 1
+            if retry_branch:
+                branch_status = "queued"
+
+            s["last_failure_type"] = (
+                None if branch_status == "solved" else (failure_type or s.get("last_failure_type"))
+            )
+            if branch_status not in ("solved", "queued", "cancelled_winner", "cancelled"):
+                s["last_error"] = bst.get("last_error") or kill_reason or (
+                    f"branch {branch_id} failed: {failure_type}"
+                )
+            elif branch_status in ("solved", "cancelled_winner", "cancelled"):
+                s["last_error"] = None if progress["complete"] else s.get("last_error")
+
+            # Update branch record in root status.
+            branches = []
+            for b in s.get("branches") or []:
+                if not isinstance(b, dict):
+                    continue
+                if str(b.get("branch_id") or "") == branch_id:
+                    b = dict(b)
+                    b.update(
+                        {
+                            "status": branch_status,
+                            "phase": "finished" if branch_status != "queued" else "queued",
+                            "attempts": branch_attempt_no,
+                            "tokens_total": b_tokens_now,
+                            "elapsed_sec": round(b_elapsed_now, 2),
+                            "finished_at": None if branch_status == "queued" else now,
+                            "worker_pid": None,
+                            "flags": flags_out,
+                            "flag_candidates": [
+                                {
+                                    "id": it.get("id"),
+                                    "flag": it.get("flag"),
+                                    "verified": bool(it.get("verified")),
+                                    "needs_review": bool(it.get("needs_review")),
+                                    "confidence": it.get("flag_confidence"),
+                                }
+                                for it in flags_out
+                            ],
+                            "last_error": cancel_reason or bst.get("last_error") or kill_reason,
+                            "failure_type": failure_type,
+                            "summary": bst.get("last_summary"),
+                            "next_steps": bst.get("last_next_steps"),
+                            "result_file": str(result_file) if result_file.exists() else bst.get("last_result_file"),
+                            "root_attempt_no": root_attempt_no,
+                            "cancel_requested": bool(cancel_reason),
+                        }
+                    )
+                    if branch_status == "queued":
+                        b["started_at"] = b.get("started_at") or now
+                    branches.append(b)
+                else:
+                    branches.append(b)
+            s["branches"] = branches
+
+            # Root attempt_history entry (branch metadata preserved).
+            if root_attempt_no > 0:
+                flag_candidate = next((it.get("flag") for it in flags_out if it.get("verified")), None) or next(
+                    (it.get("flag") for it in flags_out if it.get("flag")), None
+                )
+                upsert_attempt_history(
+                    s,
+                    {
+                        "attempt": root_attempt_no,
+                        "started_at": bst.get("started_at") or rec_pre.get("started_at"),
+                        "finished_at": now,
+                        "status": branch_status,
+                        "failure_type": failure_type,
+                        "last_error": cancel_reason or bst.get("last_error") or kill_reason,
+                        "summary": bst.get("last_summary"),
+                        "next_steps": bst.get("last_next_steps"),
+                        "flag_candidate": flag_candidate,
+                        "rejected_flags": extract_rejected_flags(bst),
+                        "tokens": max(0, b_tokens_now - b_tokens_prev),
+                        "tokens_total": int(s.get("tokens_total") or 0),
+                        "duration_sec": b_elapsed_now,
+                        "result_file": str(result_file) if result_file.exists() else bst.get("last_result_file"),
+                        "exit_reason": kill_reason or bst.get("last_error") or failure_type,
+                        "thinking": select_attempt_thinking(self.cfg, bst, branch_attempt_no),
+                        "model": consultant_model,
+                        "worker_model": select_attempt_model(self.cfg, bst, branch_attempt_no),
+                        "branch_id": branch_id,
+                        "consultant": consultant,
+                        "consultant_model": consultant_model,
+                        "strategy": strategy,
+                        "branch_dir": str(bdir),
+                        "source": "consult_branch",
+                    },
+                )
+
+            if branch_status in ("queued", "running"):
+                s["status"] = "queued" if branch_status == "queued" else "running"
+                s["finished_at"] = None
+            elif branch_status == "cancelled_winner" or branch_status == "cancelled":
+                self._derive_root_from_branches_locked(s)
+            else:
+                self._derive_root_from_branches_locked(s)
+                if progress["complete"] and not review_items_all and branch_status == "solved":
+                    s["status"] = "solved"
+                    s["last_error"] = None
+                    s["finished_at"] = now
+            if s.get("status") in ("stuck", "partial", "needs_review", "solved"):
+                s["finished_at"] = s.get("finished_at") or now
+                s["auto_retry_scheduled"] = False
+                s["next_retry_at"] = None
+            s["next_strategy"] = self._next_strategy_text(s)
+            outcome["status"] = s.get("status")
+            outcome["branch_status"] = branch_status
+            outcome["retry_branch"] = retry_branch
+            outcome["progress"] = progress["progress"]
+            outcome["root_attempt_no"] = root_attempt_no
+            outcome["branch_flags"] = flags_out
+
+        try:
+            updated_root = update_status(self.cfg, cid, mut_root)
+        except FileNotFoundError:
+            cleanup_sandbox(self.cfg, cid, force=True, branch_id=branch_id)
+            clear_wrapup_request(self.cfg, cid, branch_id)
+            return
+        branch_status = outcome.get("branch_status") or "failed"
+        # Update branch-local status file with final branch result summary.
+        try:
+            def bmut(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                now = now_iso()
+                s["status"] = branch_status
+                s["branch_status"] = branch_status
+                s["phase"] = "finished"
+                s["phase_since"] = now
+                s["heartbeat_at"] = now
+                s["finished_at"] = now if branch_status != "queued" else None
+                s["worker_pid"] = None
+                s["flags"] = outcome.get("branch_flags") or s.get("flags") or []
+                s["flags_progress"] = compute_flag_progress(s)
+                resolved_ft = outcome.get("failure_type_resolved", failure_type)
+                s["last_failure_type"] = None if branch_status in ("solved", "queued", "cancelled_winner", "cancelled") else resolved_ft
+                s["failure_type"] = s["last_failure_type"]
+                s["branch_id"] = branch_id
+                s["branch_root_id"] = cid
+                s["root_attempt_no"] = root_attempt_no
+                if branch_status == "queued":
+                    s["last_error"] = None
+                elif cancel_reason:
+                    s["last_error"] = cancel_reason
+            update_status(self.cfg, cid, bmut, branch_id=branch_id)
+        except Exception:
+            pass
+        cleanup_sandbox(self.cfg, cid, force=True, branch_id=branch_id)
+        clear_wrapup_request(self.cfg, cid, branch_id)
+        try:
+            kill_orphan_worker_rpc_children(self.cfg, cid, branch_id=branch_id)
+        except Exception:
+            pass
+        self._cleanup_branch_agent_dirs(cid, branch_id, bst)
+
+        resolved_failure_type = outcome.get("failure_type_resolved", failure_type)
+        knowledge_outcome = (
+            "cancelled_winner"
+            if branch_status == "cancelled_winner"
+            else (
+                "solved"
+                if branch_status == "solved"
+                else (
+                    "partial"
+                    if branch_status == "partial"
+                    else ("needs_review" if branch_status == "needs_review" else "failed")
+                )
+            )
+        )
+        bst_final = read_status_path(bdir / "status.json") or bst
+        self._record_attempt_knowledge(
+            cid,
+            bst_final,
+            result_data,
+            branch_id=branch_id,
+            outcome_status=knowledge_outcome,
+            failure_type=resolved_failure_type,
+            attempt_no=branch_attempt_no,
+            source=f"branch:{branch_id}",
+            consultant=consultant,
+            consultant_model=consultant_model,
+            strategy=strategy,
+            cdir=bdir,
+        )
+        log_event(
+            self.cfg,
+            "branch_finalized",
+            challenge_id=cid,
+            branch_id=branch_id,
+            branch_status=branch_status,
+            root_status=updated_root.get("status"),
+            failure_type=resolved_failure_type,
+            consultant=consultant,
+            model=consultant_model,
+            root_attempt_no=root_attempt_no,
+            retry_branch=bool(outcome.get("retry_branch")),
+            cancelled=bool(cancel_reason),
+        )
+        if updated_root.get("status") == "solved" and branch_status == "solved":
+            self._cancel_branches_for_winner(cid, branch_id)
+            return
+        if outcome.get("retry_branch"):
+            return
+        if not self._children_for_cid(cid) and not self._has_active_branches(read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}):
+            self._after_branches_idle(cid)
+
+    def _after_branches_idle(self, cid: str) -> None:
+        st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+        if st is None:
+            return
+        if self._children_for_cid(cid) or self._has_active_branches(st):
+            return
+        if str(st.get("status") or "") in ("abandoned", "waiting_target", "solved"):
+            return
+        now = now_iso()
+        progress = compute_flag_progress(st)
+        flags = normalize_flags(st)
+        review_items = [
+            it for it in flags
+            if it.get("flag") and it.get("verified") and it.get("needs_review") and not it.get("platform_verified")
+        ]
+        if progress["complete"] and not review_items:
+            try:
+                update_status(
+                    self.cfg,
+                    cid,
+                    lambda s: (
+                        s.__setitem__("status", "solved"),
+                        s.__setitem__("last_error", None),
+                        s.__setitem__("finished_at", now),
+                        s.__setitem__("auto_retry_scheduled", False),
+                        s.__setitem__("next_retry_at", None),
+                    ),
+                )
+            except FileNotFoundError:
+                pass
+            return
+        if review_items or progress["partial"]:
+            def mut_review(s: dict[str, Any]) -> None:
+                s = normalize_status(s)
+                s["flags_progress"] = {
+                    "verified": progress["verified"],
+                    "total": progress["total"],
+                    "complete": progress["complete"],
+                    "partial": progress["partial"],
+                    "progress": progress["progress"],
+                }
+                if review_items and not progress["verified"]:
+                    s["status"] = "needs_review"
+                    reasons = "; ".join(str(it.get("review_reason") or "needs review") for it in review_items)
+                    s["last_error"] = (
+                        "flag candidate needs manual review (" + reasons[:260] + "); "
+                        "confirm with ops.py flag-result --ok/--fail"
+                    )
+                elif progress["partial"]:
+                    s["status"] = "partial"
+                    s["last_error"] = f"partial: {progress['progress']} subquestions verified"
+                s["finished_at"] = now
+                s["auto_retry_scheduled"] = False
+                s["next_retry_at"] = None
+            try:
+                update_status(self.cfg, cid, mut_review)
+            except FileNotFoundError:
+                pass
+            return
+
+        # All branches failed with no verified flags -> derive stuck, then try
+        # next consult round / normal retry / exhausted.
+        last_branches = [
+            b for b in (st.get("branches") or []) if isinstance(b, dict) and b.get("finished_at")
+        ]
+        last_branch = last_branches[-1] if last_branches else {}
+        last_err = last_branch.get("last_error") or st.get("last_error") or "all parallel branches failed"
+        last_ft = last_branch.get("failure_type") or st.get("last_failure_type") or "worker_reported_stuck"
+
+        def mut_stuck(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["status"] = "stuck"
+            s["last_error"] = last_err
+            s["last_failure_type"] = last_ft
+            s["failure_type"] = last_ft
+            s["finished_at"] = now
+            s["auto_retry_scheduled"] = False
+            s["next_retry_at"] = None
+            s["retry_source"] = None
+            s["retry_uses_extra_attempt"] = False
+            s["last_retry_blocked_reason"] = None
+            s["auto_retry_exhausted"] = False
+            s["next_strategy"] = self._next_strategy_text(s)
+
+        try:
+            updated = update_status(self.cfg, cid, mut_stuck)
+        except FileNotFoundError:
+            return
+        # Next consult round (if rounds/attempts/fanout budget allow).
+        if updated.get("status") in ("stuck", "partial"):
+            try:
+                if self._maybe_auto_consult(cid, updated):
+                    return
+            except Exception as exc:
+                log_event(self.cfg, "consult_error", challenge_id=cid, reason=f"auto consult error: {exc}")
+            fresh = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or updated
+            if self._has_active_branches(fresh) or str(fresh.get("status")) in ("queued", "running"):
+                return
+            if self.auto_retry_enabled():
+                can, retry_reason = self._can_retry_status(cid, fresh)
+                if can:
+                    normal_failed = self._normal_attempt_failures(fresh)
+                    delay = self._retry_backoff_seconds(fresh, max(1, normal_failed + 1))
+                    def mut_retry(s: dict[str, Any]) -> None:
+                        s = normalize_status(s)
+                        s["auto_retry_scheduled"] = True
+                        s["next_retry_at"] = _iso_from_ts(now_ts() + delay)
+                        s["retry_source"] = "consult" if retry_reason == "consult_retry" else "auto_retry"
+                        s["retry_uses_extra_attempt"] = self._retry_needs_extra_attempt(s, retry_reason)
+                        s["auto_retry_exhausted"] = False
+                        s["last_retry_reason"] = retry_reason
+                        s["last_retry_blocked_reason"] = None
+                    try:
+                        update_status(self.cfg, cid, mut_retry)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    def mut_exhaust(s: dict[str, Any]) -> None:
+                        s = normalize_status(s)
+                        s["auto_retry_scheduled"] = False
+                        s["next_retry_at"] = None
+                        s["retry_source"] = None
+                        s["retry_uses_extra_attempt"] = False
+                        s["auto_retry_exhausted"] = True
+                        s["last_retry_blocked_reason"] = retry_reason
+                    try:
+                        update_status(self.cfg, cid, mut_exhaust)
+                    except FileNotFoundError:
+                        pass
+        log_event(
+            self.cfg,
+            "branches_idle",
+            challenge_id=cid,
+            status=(read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}).get("status"),
+        )
+
     def _notify_stall(self, cid: str, reason: str) -> None:
         log_event(
             self.cfg,
@@ -2954,6 +5500,7 @@ class Coordinator:
         st: dict[str, Any],
         now_mono: float,
         grace: float,
+        branch_id: str | None = None,
     ) -> None:
         """Synchronize coordinator wrapup deadline with worker wall-clock state.
 
@@ -3037,7 +5584,7 @@ class Coordinator:
         except (TypeError, ValueError):
             started_attempt_epoch = float(now_wall)
         try:
-            info = inspect_activity(challenge_dir(self.cfg, cid), since=started_attempt_epoch)
+            info = inspect_activity(challenge_dir(self.cfg, cid, branch_id), since=started_attempt_epoch)
         except Exception:
             info = {}
         if not info.get("in_flight"):
@@ -3060,7 +5607,13 @@ class Coordinator:
             _set_child_deadline(candidate_epoch)
 
     def _request_graceful_wrapup(
-        self, cid: str, child: dict[str, Any], reason: str, *, trigger: str
+        self,
+        cid: str,
+        child: dict[str, Any],
+        reason: str,
+        *,
+        trigger: str,
+        branch_id: str | None = None,
     ) -> bool:
         """Ask the RPC worker to wrap up gracefully instead of force-killing it."""
         graceful, grace = self._worker_wrapup_settings()
@@ -3070,7 +5623,7 @@ class Coordinator:
         max_wait = float(limits.get("max_wait_sec") or 0.0)
         now_mono = time.monotonic()
         now_wall = now_ts()
-        st = read_status_path(challenge_dir(self.cfg, cid) / "status.json") or {}
+        st = read_status_path(challenge_dir(self.cfg, cid, branch_id) / "status.json") or {}
         phase = str(st.get("phase") or "")
         if phase == "wrapping_up":
             w = st.get("wrapup") if isinstance(st.get("wrapup"), dict) else {}
@@ -3095,6 +5648,7 @@ class Coordinator:
                 self.cfg,
                 "worker_wrapup_observed",
                 challenge_id=cid,
+                branch_id=branch_id,
                 trigger=trigger,
                 reason=reason,
                 grace_sec=grace,
@@ -3114,6 +5668,7 @@ class Coordinator:
                 trigger=trigger,
                 deadline_epoch=deadline_epoch,
                 started_epoch=started_epoch,
+                branch_id=branch_id,
             )
         except Exception:
             return False
@@ -3131,6 +5686,7 @@ class Coordinator:
                 "worker",
                 f"graceful wrapup requested by coordinator: {reason[:160]}",
                 update=False,
+                branch_id=branch_id,
             )
         except Exception:
             pass
@@ -3138,6 +5694,7 @@ class Coordinator:
             self.cfg,
             "worker_wrapup_requested",
             challenge_id=cid,
+            branch_id=branch_id,
             trigger=trigger,
             reason=reason,
             grace_sec=grace,
@@ -3148,7 +5705,9 @@ class Coordinator:
         )
         return True
 
-    def _check_stall(self, cid: str, st: dict[str, Any], child: dict[str, Any], now: float) -> str | None:
+    def _check_stall(
+        self, cid: str, st: dict[str, Any], child: dict[str, Any], now: float, branch_id: str | None = None
+    ) -> str | None:
         worker_cfg = self.cfg.get("worker") or {}
         stall_sec = float(worker_cfg.get("stall_sec") or 0)
         if stall_sec <= 0:
@@ -3157,7 +5716,7 @@ class Coordinator:
             inflight_max = float(worker_cfg.get("inflight_tool_max_sec", 600) or 600)
         except (TypeError, ValueError):
             inflight_max = 600.0
-        cdir = challenge_dir(self.cfg, cid)
+        cdir = challenge_dir(self.cfg, cid, branch_id)
         phase = str(st.get("phase") or "").strip()
         if phase in ("wrapping_up", "finished"):
             return None
@@ -3252,15 +5811,43 @@ class Coordinator:
         except (TypeError, ValueError):
             grace = 45.0
         graceful_wrapup, wrapup_grace = self._worker_wrapup_settings()
-        kill_on_stall = bool((self.cfg.get("scheduling") or {}).get("kill_on_stall", True))
-        for cid, child in list(self.children.items()):
+        kill_on_stall = bool((self._sched_cfg().get("kill_on_stall", True)))
+        for key, child in list(self.children.items()):
+            cid = str(child.get("cid") or key)
+            branch_id = child.get("branch_id")
             proc = child["proc"]
             rc = proc.poll()
             if rc is None:
                 now_mono = time.monotonic()
-                st = read_status_path(challenge_dir(self.cfg, cid) / "status.json")
+                st_path = challenge_dir(self.cfg, cid, branch_id) / "status.json"
+                st = read_status_path(st_path)
+                if branch_id:
+                    last_sync = float(child.get("_last_root_sync") or 0.0)
+                    if now_mono - last_sync >= 0.5:
+                        self._sync_branch_runtime_to_root(cid, branch_id)
+                        child["_last_root_sync"] = now_mono
+                cancel_reason = child.get("cancel_reason")
+                if cancel_reason and not child.get("cancel_requested_logged"):
+                    child["cancel_requested_logged"] = True
+                    if graceful_wrapup:
+                        if not child.get("wrapup_requested"):
+                            self._request_graceful_wrapup(
+                                cid,
+                                child,
+                                str(cancel_reason),
+                                trigger="winner",
+                                branch_id=branch_id,
+                            )
+                    elif branch_id:
+                        self._kill_branch_worker(cid, branch_id, str(cancel_reason))
+                        rc = proc.poll()
+                    else:
+                        self._kill_worker(cid, str(cancel_reason))
+                        rc = proc.poll()
                 if st and child.get("wrapup_requested"):
-                    self._sync_wrapup_deadline(cid, child, st, now_mono, wrapup_grace)
+                    self._sync_wrapup_deadline(
+                        cid, child, st, now_mono, wrapup_grace, branch_id=branch_id
+                    )
                 elapsed = now_mono - float(child.get("started") or now_mono)
                 started_epoch = child.get("started_epoch")
                 if started_epoch:
@@ -3269,12 +5856,19 @@ class Coordinator:
                 limits = resolve_attempt_limits(self.cfg, st or {}, attempt_no)
                 timeout = float(limits["timeout_sec"])
                 hard_limit = timeout + grace if timeout > 0 else 0.0
-                if hard_limit > 0 and elapsed > hard_limit:
+
+                def _kill_this(reason: str) -> None:
+                    if branch_id:
+                        self._kill_branch_worker(cid, branch_id, reason)
+                    else:
+                        self._kill_worker(cid, reason)
+
+                if rc is None and hard_limit > 0 and elapsed > hard_limit:
                     hard_reason = f"worker hard timeout after {int(elapsed)}s"
                     if graceful_wrapup:
                         if not child.get("wrapup_requested"):
                             self._request_graceful_wrapup(
-                                cid, child, hard_reason, trigger="hard_timeout"
+                                cid, child, hard_reason, trigger="hard_timeout", branch_id=branch_id
                             )
                         if (
                             child.get("wrapup_requested")
@@ -3284,19 +5878,20 @@ class Coordinator:
                                 self.cfg,
                                 "worker_wrapup_timeout",
                                 challenge_id=cid,
+                                branch_id=branch_id,
                                 reason=hard_reason,
                                 phase=(st or {}).get("phase"),
                             )
-                            self._kill_worker(
-                                cid, child.get("wrapup_kill_reason") or hard_reason
-                            )
+                            _kill_this(child.get("wrapup_kill_reason") or hard_reason)
                             rc = proc.poll()
                     else:
-                        self._kill_worker(cid, hard_reason)
+                        _kill_this(hard_reason)
                         rc = proc.poll()
-                else:
+                elif rc is None:
                     if st and st.get("status") not in ("abandoned", "waiting_target"):
-                        stall_reason = self._check_stall(cid, st, child, now_ts())
+                        stall_reason = self._check_stall(
+                            cid, st, child, now_ts(), branch_id=branch_id
+                        )
                         if stall_reason:
                             if not child.get("stall_logged"):
                                 self._notify_stall(cid, stall_reason)
@@ -3309,6 +5904,7 @@ class Coordinator:
                                             child,
                                             f"worker stalled: {stall_reason}",
                                             trigger="stall",
+                                            branch_id=branch_id,
                                         )
                                     if (
                                         child.get("wrapup_requested")
@@ -3319,19 +5915,17 @@ class Coordinator:
                                             self.cfg,
                                             "worker_wrapup_timeout",
                                             challenge_id=cid,
+                                            branch_id=branch_id,
                                             reason=f"worker stalled: {stall_reason}",
                                             phase=(st or {}).get("phase"),
                                         )
-                                        self._kill_worker(
-                                            cid,
+                                        _kill_this(
                                             child.get("wrapup_kill_reason")
-                                            or f"worker stalled: {stall_reason}",
+                                            or f"worker stalled: {stall_reason}"
                                         )
                                         rc = proc.poll()
                                 else:
-                                    self._kill_worker(
-                                        cid, f"worker stalled: {stall_reason}"
-                                    )
+                                    _kill_this(f"worker stalled: {stall_reason}")
                                     rc = proc.poll()
                             else:
                                 child["stall_detected"] = stall_reason
@@ -3352,23 +5946,35 @@ class Coordinator:
                             self.cfg,
                             "worker_wrapup_timeout",
                             challenge_id=cid,
+                            branch_id=branch_id,
                             reason=kill_reason,
                             phase=(st or {}).get("phase"),
                         )
-                        self._kill_worker(cid, kill_reason)
+                        _kill_this(kill_reason)
                         rc = proc.poll()
                 if rc is None:
                     continue
             hard_timeout = bool(child.get("hard_timeout"))
             kill_reason = child.get("kill_reason")
+            cancel_reason = child.get("cancel_reason")
             self._close_child_fh(child)
-            del self.children[cid]
-            self.finalize_challenge(
-                cid,
-                exit_code=rc,
-                hard_timeout=hard_timeout,
-                kill_reason=kill_reason,
-            )
+            self.children.pop(key, None)
+            if branch_id:
+                self._finalize_branch(
+                    cid,
+                    str(branch_id),
+                    exit_code=rc,
+                    hard_timeout=hard_timeout,
+                    kill_reason=kill_reason,
+                    cancel_reason=cancel_reason,
+                )
+            else:
+                self.finalize_challenge(
+                    cid,
+                    exit_code=rc,
+                    hard_timeout=hard_timeout,
+                    kill_reason=kill_reason,
+                )
 
     @staticmethod
     def _close_child_fh(child: dict[str, Any]) -> None:
@@ -3473,6 +6079,13 @@ class Coordinator:
             st["last_attempt"] = hist[-1] if hist else None
             st["next_retry_at"] = st.get("next_retry_at")
             st["last_failure_type"] = st.get("last_failure_type")
+            branches = st.get("branches") if isinstance(st.get("branches"), list) else []
+            st["branches"] = branches
+            st["branch_count"] = len(branches)
+            st["branches_active"] = sum(
+                1 for b in branches
+                if isinstance(b, dict) and str(b.get("status") or "") in ("queued", "running")
+            )
         ledger = read_jsonl(path_cfg(self.cfg, "flags_ledger"))
         verified = [r for r in ledger if r.get("valid")]
         return {
@@ -3518,6 +6131,16 @@ class Coordinator:
                 f"{str(st.get('elapsed_sec') or '-'):8s} {fail[:24]:24s} {next_retry[:26]:26s} "
                 f"{flag[:24]:24s} {err}"
             )
+            for b in st.get("branches") or []:
+                if not isinstance(b, dict):
+                    continue
+                print(
+                    f"  branch {b.get('branch_id'):22s} {str(b.get('status') or ''):16s} "
+                    f"consultant={b.get('consultant') or '-'} model={b.get('model') or '-'} "
+                    f"attempts={b.get('attempts', 0)} tokens={b.get('tokens_total', 0)} "
+                    f"strategy={(b.get('strategy') or '')[:50]!r} "
+                    f"error={(b.get('last_error') or '')[:50]}"
+                )
 
 
 def _iso_from_ts(ts: float) -> str:

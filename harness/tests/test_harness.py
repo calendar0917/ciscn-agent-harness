@@ -211,7 +211,8 @@ class HarnessTestBase(unittest.TestCase):
                      consult_overrides: dict[str, Any] | None = None,
                      orchestrator_overrides: dict[str, Any] | None = None,
                      policy_overrides: dict[str, Any] | None = None,
-                     doctor_overrides: dict[str, Any] | None = None) -> None:
+                     doctor_overrides: dict[str, Any] | None = None,
+                     knowledge_overrides: dict[str, Any] | None = None) -> None:
         worker_cfg = {
             "timeout_sec": 20,
             "coordinator_grace_sec": 3,
@@ -295,9 +296,28 @@ class HarnessTestBase(unittest.TestCase):
             "failed_attempts_between_consults",
             "max_consult_rounds",
             "extra_attempts_per_consult",
+            "fanout_enabled",
+            "max_consultants",
+            "max_fanout_branches",
+            "branch_attempts_per_branch",
+            "max_fanout_total_attempts",
         ):
             if _k in consult_cfg:
                 consult_extra_lines.append(f"{_k} = {_toml_value(consult_cfg[_k])}")
+        models_toml = ""
+        if isinstance(consult_cfg.get("models"), list) and consult_cfg["models"]:
+            mlines: list[str] = []
+            for _m in consult_cfg["models"]:
+                if not isinstance(_m, dict):
+                    continue
+                mlines.append("[[consult.models]]")
+                for _mk, _mv in _m.items():
+                    if _mk == "enabled":
+                        mlines.append(f"{_mk} = {_toml_value(bool(_mv))}")
+                    else:
+                        mlines.append(f"{_mk} = {_toml_value(_mv)}")
+                mlines.append("")
+            models_toml = "\n".join(mlines)
         if "guardrail_watch_terms" in consult_cfg:
             consult_extra_lines.append(
                 f"guardrail_watch_terms = {_toml_value(consult_cfg['guardrail_watch_terms'])}"
@@ -490,6 +510,12 @@ consult_extra_attempts = {consult_cfg["consult_extra_attempts"]}
 {consult_extra_toml}
 keywords = {_toml_value(consult_cfg["keywords"])}
 {guardrail_terms_toml}
+{models_toml}
+[knowledge]
+enabled = {_toml_value(bool((knowledge_overrides or {}).get("enabled", True)))}
+prompt_max_chars = {(knowledge_overrides or {}).get("prompt_max_chars", 4000)}
+max_items_per_kind = {(knowledge_overrides or {}).get("max_items_per_kind", 6)}
+
 [proxy]
 http = ""
 https = ""

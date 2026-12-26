@@ -10,6 +10,7 @@ target lease pool and existing status/config data.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import fcntl
 import json
@@ -261,31 +262,347 @@ def orchestrator_dir(cfg: dict[str, Any]) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Parallel branch context (Phase 1: static fan-out branch attempts)
+# ---------------------------------------------------------------------------
+
+_ACTIVE_BRANCH: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "ciscn_active_branch", default=None
+)
+
+
+def set_active_branch(cid: str, branch_id: str | None) -> Any:
+    """Bind the current worker context to an isolated branch attempt."""
+    if not branch_id:
+        return _ACTIVE_BRANCH.set(None)
+    return _ACTIVE_BRANCH.set((str(cid), str(branch_id)))
+
+
+def reset_active_branch(token: Any) -> None:
+    try:
+        _ACTIVE_BRANCH.reset(token)
+    except Exception:
+        pass
+
+
+def active_branch_id(cid: str | None = None) -> str | None:
+    cur = _ACTIVE_BRANCH.get()
+    if not cur:
+        return None
+    if cid is not None and cur[0] != str(cid):
+        return None
+    return cur[1] or None
+
+
+def _resolve_branch_id(cid: str, branch_id: str | None = None) -> str | None:
+    if branch_id is not None:
+        b = str(branch_id).strip()
+        return b or None
+    return active_branch_id(cid)
+
+
+def root_challenge_dir(cfg: dict[str, Any], cid: str) -> Path:
+    """Challenge root directory (never branch-isolated)."""
+    cat, name = split_cid(cid)
+    return path_cfg(cfg, "challenges_dir") / cat / name
+
+
+def challenge_dir(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    root = root_challenge_dir(cfg, cid)
+    b = _resolve_branch_id(cid, branch_id)
+    if not b:
+        return root
+    return root / "attempts" / safe_component(b, "branch_id")
+
+
+def branch_state_suffix(branch_id: str | None) -> str:
+    if not branch_id:
+        return ""
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", str(branch_id)).strip("-")
+    return f"__{safe}" if safe else ""
+
+
+def artifact_slug(cid: str, branch_id: str | None = None) -> str:
+    return slug_of(cid) + branch_state_suffix(branch_id)
+
+
+# ---------------------------------------------------------------------------
+# Shared challenge knowledge (Phase 1: cross-attempt/branch knowledge base)
+# ---------------------------------------------------------------------------
+
+KNOWLEDGE_KINDS = (
+    "confirmed_fact",
+    "dead_end",
+    "open_idea",
+    "artifact",
+    "consult_advice",
+    "human_note",
+)
+
+_KNOWLEDGE_HEADINGS = {
+    "confirmed_fact": "Confirmed facts",
+    "dead_end": "Dead ends (do not repeat)",
+    "open_idea": "Open ideas",
+    "artifact": "Artifacts",
+    "consult_advice": "Consultant advice",
+    "human_note": "Human notes",
+}
+
+
+def knowledge_paths(cfg: dict[str, Any], cid: str) -> tuple[Path, Path]:
+    root = root_challenge_dir(cfg, cid)
+    return root / "knowledge.jsonl", root / "knowledge.md"
+
+
+def _compact_knowledge_text(value: Any, limit: int = 4000) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        text = "; ".join(str(x) for x in value if x is not None)
+    elif isinstance(value, dict):
+        try:
+            text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            text = str(value)
+    else:
+        text = str(value)
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def render_knowledge_md(records: list[dict[str, Any]]) -> str:
+    lines = ["# Shared challenge knowledge", ""]
+    lines.append(
+        "Append-only structured notes shared by the main attempt and all isolated branches. "
+        "Read-only for workers; updated by the coordinator at branch/attempt boundaries."
+    )
+    lines.append("")
+    by_kind: dict[str, list[dict[str, Any]]] = {k: [] for k in KNOWLEDGE_KINDS}
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        kind = str(rec.get("kind") or "open_idea")
+        if kind not in by_kind:
+            by_kind.setdefault(kind, [])
+        by_kind[kind].append(rec)
+    for kind in list(KNOWLEDGE_KINDS) + [k for k in by_kind if k not in KNOWLEDGE_KINDS]:
+        items = by_kind.get(kind) or []
+        if not items:
+            continue
+        lines.append(f"## {_KNOWLEDGE_HEADINGS.get(kind, kind)} ({len(items)})")
+        for rec in items:
+            src = rec.get("source") or "harness"
+            br = rec.get("branch_id")
+            tag = f"{br or 'main'}/{src}"
+            ts = rec.get("ts") or ""
+            summary = _compact_knowledge_text(rec.get("summary") or rec.get("text"), 600)
+            detail = _compact_knowledge_text(rec.get("text"), 1200)
+            body = summary
+            if detail and detail != summary:
+                body = f"{summary} -- {detail}" if summary else detail
+            extras: list[str] = []
+            if rec.get("failure_type"):
+                extras.append(f"failure_type={rec.get('failure_type')}")
+            if rec.get("next_steps"):
+                extras.append(f"next_steps={_compact_knowledge_text(rec.get('next_steps'), 240)}")
+            ev = rec.get("evidence")
+            if ev:
+                extras.append(f"evidence={_compact_knowledge_text(ev, 240)}")
+            paths = rec.get("paths")
+            if paths:
+                if isinstance(paths, (list, tuple)):
+                    extras.append("paths=" + ", ".join(str(p) for p in paths)[:300])
+                else:
+                    extras.append(f"paths={_compact_knowledge_text(paths, 300)}")
+            if rec.get("duplicate_of"):
+                extras.append(f"duplicate_of={rec.get('duplicate_of')}")
+            suffix = (" [" + "; ".join(extras) + "]") if extras else ""
+            lines.append(f"- [{ts}] ({tag}) {body}{suffix}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def read_knowledge(cfg: dict[str, Any], cid: str) -> list[dict[str, Any]]:
+    path, _ = knowledge_paths(cfg, cid)
+    return read_jsonl(path)
+
+
+def append_knowledge(
+    cfg: dict[str, Any],
+    cid: str,
+    kind: str,
+    text: str = "",
+    *,
+    summary: str | None = None,
+    source: str | None = None,
+    branch_id: str | None = None,
+    evidence: Any = None,
+    paths: Any = None,
+    ts: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Atomically append one structured knowledge record and re-render knowledge.md."""
+    if kind not in KNOWLEDGE_KINDS:
+        raise ValueError(f"invalid knowledge kind: {kind!r}; allowed: {', '.join(KNOWLEDGE_KINDS)}")
+    root = root_challenge_dir(cfg, cid)
+    root.mkdir(parents=True, exist_ok=True)
+    jpath, mpath = knowledge_paths(cfg, cid)
+    rec: dict[str, Any] = {
+        "id": f"k-{time.time_ns()}-{os.urandom(4).hex()}",
+        "ts": ts or now_iso(),
+        "kind": kind,
+        "branch_id": branch_id,
+        "source": source or "harness",
+    }
+    summary_val = _compact_knowledge_text(summary if summary is not None else text, 600)
+    text_val = _compact_knowledge_text(text, 4000)
+    if summary_val:
+        rec["summary"] = summary_val
+    if text_val:
+        rec["text"] = text_val
+    if evidence is not None:
+        rec["evidence"] = _compact_knowledge_text(evidence, 1200)
+    if paths is not None:
+        if isinstance(paths, (list, tuple)):
+            rec["paths"] = [str(p) for p in paths if str(p).strip()]
+        else:
+            rec["paths"] = [str(paths)] if str(paths).strip() else []
+    for k, v in extra.items():
+        if v is not None:
+            rec[k] = v
+    lock_name = f"knowledge_{slug_of(cid)}"
+    with file_lock(cfg, lock_name):
+        line = json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n"
+        with jpath.open("a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        records: list[dict[str, Any]] = []
+        try:
+            for raw in jpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    records.append(obj)
+        except Exception:
+            records = [rec]
+        md = render_knowledge_md(records)
+        fd, tmp_name = tempfile.mkstemp(prefix=".knowledge.md.", dir=str(root))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(md)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp_name, mpath)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name)
+    return rec
+
+
+def knowledge_summary(
+    cfg: dict[str, Any],
+    cid: str,
+    *,
+    max_chars: int | None = None,
+    max_items_per_kind: int | None = None,
+) -> str:
+    """Compact, length-bounded shared knowledge summary for worker prompts."""
+    kcfg = cfg.get("knowledge") if isinstance(cfg.get("knowledge"), dict) else {}
+    if kcfg.get("enabled") is False:
+        return ""
+    try:
+        limit = int(max_chars if max_chars is not None else kcfg.get("prompt_max_chars", 4000) or 4000)
+    except (TypeError, ValueError):
+        limit = 4000
+    try:
+        per_kind = int(
+            max_items_per_kind
+            if max_items_per_kind is not None
+            else kcfg.get("max_items_per_kind", 6) or 6
+        )
+    except (TypeError, ValueError):
+        per_kind = 6
+    records = read_knowledge(cfg, cid)
+    if not records:
+        return ""
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        by_kind.setdefault(str(rec.get("kind") or "open_idea"), []).append(rec)
+    lines: list[str] = []
+    for kind in KNOWLEDGE_KINDS:
+        items = by_kind.get(kind) or []
+        if not items:
+            continue
+        lines.append(f"### {kind} ({len(items)})")
+        # Keep the most recent items per kind (highest signal for next attempt/branch).
+        for rec in items[-max(1, per_kind):]:
+            src = rec.get("source") or "harness"
+            br = rec.get("branch_id") or "main"
+            body = _compact_knowledge_text(rec.get("summary") or rec.get("text"), 260)
+            detail = _compact_knowledge_text(rec.get("text"), 260)
+            if detail and detail != body:
+                body = f"{body} ({detail})" if body else detail
+            extra_bits: list[str] = []
+            if rec.get("failure_type"):
+                extra_bits.append(str(rec.get("failure_type")))
+            if rec.get("next_steps"):
+                extra_bits.append("next: " + _compact_knowledge_text(rec.get("next_steps"), 120))
+            if rec.get("paths"):
+                paths = rec.get("paths")
+                if isinstance(paths, (list, tuple)):
+                    extra_bits.append("paths: " + ", ".join(str(p) for p in paths)[:160])
+            if rec.get("duplicate_of"):
+                extra_bits.append("dup_of=" + str(rec.get("duplicate_of")))
+            tail = (" | " + "; ".join(extra_bits)) if extra_bits else ""
+            lines.append(f"- [{br}/{src}] {body}{tail}")
+    out = "\n".join(lines).strip()
+    if len(out) > limit:
+        out = out[: max(0, limit - 20)].rstrip() + "\n...[truncated]"
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Worker RPC session / steer / wrapup control-plane helpers
 # ---------------------------------------------------------------------------
 
 
-def worker_session_dir(cfg: dict[str, Any], cid: str) -> Path:
-    """Per-challenge persistent pi session directory (survives attempts)."""
+def worker_session_dir(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    """Per-challenge (or per-branch) persistent pi session directory."""
     worker_cfg = cfg.get("worker") or {}
     raw = str(worker_cfg.get("session_dir") or "../state/sessions")
     base = resolve_path(cfg, raw)
+    b = _resolve_branch_id(cid, branch_id)
+    if b:
+        return base / slug_of(cid) / safe_component(b, "branch_id")
     return base / slug_of(cid)
 
 
-def worker_session_id(cid: str) -> str:
-    """Stable, valid pi --session-id for one challenge (letters/digits/._-)."""
+def worker_session_id(cid: str, branch_id: str | None = None) -> str:
+    """Stable, valid pi --session-id for one challenge (or isolated branch)."""
+    b = _resolve_branch_id(cid, branch_id)
     slug = slug_of(cid)
+    if b:
+        slug = slug + "__" + b
     safe = re.sub(r"[^A-Za-z0-9._-]", "-", slug).strip("._-")
     if not safe:
         import hashlib
 
-        safe = hashlib.sha1(cid.encode("utf-8")).hexdigest()[:12]
+        safe = hashlib.sha1((cid + (":" + b if b else "")).encode("utf-8")).hexdigest()[:12]
     sid = f"ciscn-{safe}"
     if len(sid) > 90:
         import hashlib
 
-        digest = hashlib.sha1(cid.encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha1((cid + (":" + b if b else "")).encode("utf-8")).hexdigest()[:10]
         sid = f"ciscn-{safe[:70]}-{digest}"
     # pi requires session IDs to start and end with a letter or number.
     sid = re.sub(r"^[^A-Za-z0-9]+", "", sid)
@@ -293,12 +610,14 @@ def worker_session_id(cid: str) -> str:
     return sid or "ciscn-challenge"
 
 
-def steer_queue_path(cfg: dict[str, Any], cid: str) -> Path:
-    return control_dir(cfg) / "steer" / f"{slug_of(cid)}.jsonl"
+def steer_queue_path(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    b = _resolve_branch_id(cid, branch_id)
+    return control_dir(cfg) / "steer" / f"{artifact_slug(cid, b)}.jsonl"
 
 
-def steer_ack_path(cfg: dict[str, Any], cid: str) -> Path:
-    return control_dir(cfg) / "steer" / f"{slug_of(cid)}.ack.json"
+def steer_ack_path(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    b = _resolve_branch_id(cid, branch_id)
+    return control_dir(cfg) / "steer" / f"{artifact_slug(cid, b)}.ack.json"
 
 
 def steer_entry_key(record: dict[str, Any], index: int) -> str:
@@ -309,8 +628,8 @@ def steer_entry_key(record: dict[str, Any], index: int) -> str:
     return f"line-{index + 1}:{ts or ''}"
 
 
-def load_steer_acks(cfg: dict[str, Any], cid: str) -> dict[str, Any]:
-    path = steer_ack_path(cfg, cid)
+def load_steer_acks(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> dict[str, Any]:
+    path = steer_ack_path(cfg, cid, branch_id)
     if not path.exists():
         return {}
     try:
@@ -321,12 +640,12 @@ def load_steer_acks(cfg: dict[str, Any], cid: str) -> dict[str, Any]:
     return entries if isinstance(entries, dict) else {}
 
 
-def load_steer_queue(cfg: dict[str, Any], cid: str) -> list[dict[str, Any]]:
+def load_steer_queue(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> list[dict[str, Any]]:
     """Return queue records merged with their ack sidecar state."""
-    qpath = steer_queue_path(cfg, cid)
+    qpath = steer_queue_path(cfg, cid, branch_id)
     if not qpath.exists():
         return []
-    acks = load_steer_acks(cfg, cid)
+    acks = load_steer_acks(cfg, cid, branch_id)
     out: list[dict[str, Any]] = []
     try:
         lines = qpath.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -365,11 +684,12 @@ def load_steer_queue(cfg: dict[str, Any], cid: str) -> list[dict[str, Any]]:
 
 
 def save_steer_ack(
-    cfg: dict[str, Any], cid: str, key: str, patch: dict[str, Any]
+    cfg: dict[str, Any], cid: str, key: str, patch: dict[str, Any], branch_id: str | None = None
 ) -> dict[str, Any]:
-    path = steer_ack_path(cfg, cid)
+    b = _resolve_branch_id(cid, branch_id)
+    path = steer_ack_path(cfg, cid, b)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(cfg, f"steer_ack_{slug_of(cid)}"):
+    with file_lock(cfg, f"steer_ack_{artifact_slug(cid, b)}"):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -393,8 +713,9 @@ def save_steer_ack(
         return data
 
 
-def wrapup_request_path(cfg: dict[str, Any], cid: str) -> Path:
-    return control_dir(cfg) / "wrapup" / f"{slug_of(cid)}.json"
+def wrapup_request_path(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> Path:
+    b = _resolve_branch_id(cid, branch_id)
+    return control_dir(cfg) / "wrapup" / f"{artifact_slug(cid, b)}.json"
 
 
 def write_wrapup_request(
@@ -405,11 +726,14 @@ def write_wrapup_request(
     trigger: str = "coordinator",
     deadline_epoch: float | None = None,
     started_epoch: float | None = None,
+    branch_id: str | None = None,
 ) -> Path:
-    path = wrapup_request_path(cfg, cid)
+    b = _resolve_branch_id(cid, branch_id)
+    path = wrapup_request_path(cfg, cid, b)
     path.parent.mkdir(parents=True, exist_ok=True)
     rec: dict[str, Any] = {
         "challenge_id": cid,
+        "branch_id": b,
         "reason": str(reason or "wrapup requested"),
         "trigger": str(trigger or "coordinator"),
         "requested_at": now_iso(),
@@ -433,8 +757,9 @@ def write_wrapup_request(
     return path
 
 
-def read_wrapup_request(cfg: dict[str, Any], cid: str) -> dict[str, Any] | None:
-    path = wrapup_request_path(cfg, cid)
+def read_wrapup_request(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> dict[str, Any] | None:
+    b = _resolve_branch_id(cid, branch_id)
+    path = wrapup_request_path(cfg, cid, b)
     if not path.exists():
         return None
     try:
@@ -442,14 +767,17 @@ def read_wrapup_request(cfg: dict[str, Any], cid: str) -> dict[str, Any] | None:
         if isinstance(data, dict):
             if data.get("challenge_id") not in (None, cid):
                 return None
+            if b and data.get("branch_id") not in (None, b):
+                return None
             return data
     except Exception:
         return None
     return None
 
 
-def clear_wrapup_request(cfg: dict[str, Any], cid: str) -> bool:
-    path = wrapup_request_path(cfg, cid)
+def clear_wrapup_request(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> bool:
+    b = _resolve_branch_id(cid, branch_id)
+    path = wrapup_request_path(cfg, cid, b)
     try:
         path.unlink()
         return True
@@ -459,15 +787,16 @@ def clear_wrapup_request(cfg: dict[str, Any], cid: str) -> bool:
         return False
 
 
-def clear_steer_state(cfg: dict[str, Any], cid: str) -> dict[str, bool]:
+def clear_steer_state(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> dict[str, bool]:
     """Remove queued/acked steer state for a challenge (operator requeue/abandon/stop).
 
     Safe to call when no files exist. Pending steer entries are intentionally
     cleared on explicit operator transitions (requeue/stop/abandon) so stale
     instructions cannot leak into a later attempt.
     """
-    qpath = steer_queue_path(cfg, cid)
-    apath = steer_ack_path(cfg, cid)
+    b = _resolve_branch_id(cid, branch_id)
+    qpath = steer_queue_path(cfg, cid, b)
+    apath = steer_ack_path(cfg, cid, b)
     removed_queue = False
     removed_ack = False
     for path, flag in ((qpath, "q"), (apath, "a")):
@@ -484,7 +813,7 @@ def clear_steer_state(cfg: dict[str, Any], cid: str) -> dict[str, bool]:
 
 
 def kill_orphan_worker_rpc_children(
-    cfg: dict[str, Any], cid: str, *, sig: int = signal.SIGKILL
+    cfg: dict[str, Any], cid: str, *, sig: int = signal.SIGKILL, branch_id: str | None = None
 ) -> list[int]:
     """Best-effort cleanup of host pi --mode rpc children for one challenge.
 
@@ -492,8 +821,9 @@ def kill_orphan_worker_rpc_children(
     persistent ``--session-id`` (or its session dir). Sandboxed pi processes die
     with docker rm -f and are not visible/matched on the host.
     """
-    sid = worker_session_id(cid)
-    sdir = str(worker_session_dir(cfg, cid).resolve())
+    b = _resolve_branch_id(cid, branch_id)
+    sid = worker_session_id(cid, b)
+    sdir = str(worker_session_dir(cfg, cid, b).resolve())
     killed: list[int] = []
     me = os.getpid()
     try:
@@ -727,11 +1057,6 @@ def safe_component(value: str, label: str = "name") -> str:
     return value
 
 
-def challenge_dir(cfg: dict[str, Any], cid: str) -> Path:
-    cat, name = split_cid(cid)
-    return path_cfg(cfg, "challenges_dir") / cat / name
-
-
 def iter_challenge_status_paths(cfg: dict[str, Any]) -> list[Path]:
     root = path_cfg(cfg, "challenges_dir")
     if not root.exists():
@@ -825,11 +1150,14 @@ def sandbox_image_for_category(cfg: dict[str, Any], category: str | None) -> str
     return str(images.get(cat) or sb.get("default_image") or DEFAULT_SANDBOX_IMAGE)
 
 
-def sandbox_container_name(cfg: dict[str, Any], cid: str) -> str:
+def sandbox_container_name(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> str:
     sb = get_sandbox_config(cfg)
     prefix = re.sub(r"[^A-Za-z0-9_.-]", "-", str(sb.get("container_prefix") or "ciscn-sbx")).strip("-")
     prefix = prefix or "ciscn-sbx"
+    b = _resolve_branch_id(cid, branch_id)
     slug = re.sub(r"[^A-Za-z0-9_.-]", "-", slug_of(cid))
+    if b:
+        slug = slug + "-" + re.sub(r"[^A-Za-z0-9_.-]", "-", b).strip("-")
     name = f"{prefix}-{slug}"
     # Docker names are generous but keep them bounded; preserve uniqueness.
     if len(name) > 120:
@@ -868,11 +1196,13 @@ def docker_rm_force(
         return False, str(exc)
 
 
-def cleanup_sandbox(cfg: dict[str, Any], cid: str, *, force: bool = False) -> tuple[bool, str]:
-    """Remove the sandbox container for one challenge (idempotent)."""
+def cleanup_sandbox(
+    cfg: dict[str, Any], cid: str, *, force: bool = False, branch_id: str | None = None
+) -> tuple[bool, str]:
+    """Remove the sandbox container for one challenge/branch (idempotent)."""
     if not force and not sandbox_enabled(cfg):
         return True, "sandbox disabled"
-    return docker_rm_force(cfg, sandbox_container_name(cfg, cid))
+    return docker_rm_force(cfg, sandbox_container_name(cfg, cid, branch_id))
 
 
 def list_sandbox_containers(cfg: dict[str, Any], *, timeout: float = 10.0) -> list[str]:
@@ -907,12 +1237,18 @@ def list_sandbox_containers(cfg: dict[str, Any], *, timeout: float = 10.0) -> li
 
 
 def cleanup_orphan_sandboxes(
-    cfg: dict[str, Any], keep_cids: list[str] | set[str], *, timeout: float | None = None
+    cfg: dict[str, Any],
+    keep_cids: list[str] | set[str],
+    *,
+    timeout: float | None = None,
+    keep_names: list[str] | set[str] | None = None,
 ) -> list[str]:
     """Remove sandbox containers not belonging to currently live workers."""
     if not sandbox_enabled(cfg):
         return []
     keep = {sandbox_container_name(cfg, cid) for cid in keep_cids}
+    if keep_names:
+        keep |= {str(n) for n in keep_names}
     removed: list[str] = []
     for name in list_sandbox_containers(cfg):
         if name in keep:
@@ -1673,6 +2009,19 @@ def normalize_status(st: dict[str, Any]) -> dict[str, Any]:
         st["consult_rounds"] = 0
     if not isinstance(st.get("consult_history"), list):
         st["consult_history"] = []
+    if not isinstance(st.get("branches"), list):
+        st["branches"] = []
+    if "fanout_attempts_total" not in st or st.get("fanout_attempts_total") is None:
+        st["fanout_attempts_total"] = 0
+    if "main_attempts" not in st or st.get("main_attempts") is None:
+        try:
+            branches_used = sum(
+                1 for b in (st.get("branches") or [])
+                if isinstance(b, dict) and int(b.get("attempts") or 0) > 0
+            )
+        except Exception:
+            branches_used = 0
+        st["main_attempts"] = max(0, int(st.get("attempts") or 0) - branches_used)
     if "tokens_total" not in st or st.get("tokens_total") is None:
         st["tokens_total"] = int((st.get("last_usage") or {}).get("totalTokens") or 0) if isinstance(st.get("last_usage"), dict) else 0
     return st
@@ -1701,8 +2050,8 @@ def read_status_path(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def read_status(cfg: dict[str, Any], cid: str) -> dict[str, Any] | None:
-    return read_status_path(challenge_dir(cfg, cid) / "status.json")
+def read_status(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> dict[str, Any] | None:
+    return read_status_path(challenge_dir(cfg, cid, branch_id) / "status.json")
 
 
 def atomic_write_json(path: Path, data: Any) -> None:
@@ -1737,10 +2086,12 @@ def update_status(
     cfg: dict[str, Any],
     cid: str,
     mutator: Callable[[dict[str, Any]], None] | None = None,
+    branch_id: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically read-modify-write one challenge status.json."""
-    path = challenge_dir(cfg, cid) / "status.json"
-    with file_lock(cfg, f"status_{slug_of(cid)}"):
+    """Atomically read-modify-write one challenge (or branch) status.json."""
+    b = _resolve_branch_id(cid, branch_id)
+    path = challenge_dir(cfg, cid, b) / "status.json"
+    with file_lock(cfg, f"status_{artifact_slug(cid, b)}"):
         st = None
         for attempt in range(5):
             st = read_status_path(path)
@@ -1792,6 +2143,7 @@ def update_status_runtime(
     mutator: Callable[[dict[str, Any]], None] | None = None,
     *,
     max_retries: int = 8,
+    branch_id: str | None = None,
 ) -> dict[str, Any]:
     """Safely merge runtime-only status updates without clobbering business fields.
 
@@ -1801,8 +2153,9 @@ def update_status_runtime(
     external edits (e.g. a legacy agent/session writing status.json directly
     without the harness lock) and retries against the latest file content.
     """
-    path = challenge_dir(cfg, cid) / "status.json"
-    with file_lock(cfg, f"status_{slug_of(cid)}"):
+    b = _resolve_branch_id(cid, branch_id)
+    path = challenge_dir(cfg, cid, b) / "status.json"
+    with file_lock(cfg, f"status_{artifact_slug(cid, b)}"):
         last_st: dict[str, Any] | None = None
         for attempt in range(max(1, int(max_retries))):
             try:
@@ -1892,6 +2245,7 @@ def append_activity(
     tool: str | None = None,
     tokens: dict[str, Any] | None = None,
     update: bool = True,
+    branch_id: str | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
     """Append one line to <challenge>/activity.jsonl (summary truncated to 200)."""
@@ -1910,7 +2264,8 @@ def append_activity(
     for k, v in extra.items():
         if v is not None:
             record[k] = v
-    cdir = challenge_dir(cfg, cid)
+    b = _resolve_branch_id(cid, branch_id)
+    cdir = challenge_dir(cfg, cid, b)
     if cdir.exists():
         append_jsonl(cdir / "activity.jsonl", record)
     if update:
@@ -1920,7 +2275,7 @@ def append_activity(
                 st["notes_updated_at"] = record["ts"]
 
         try:
-            update_status(cfg, cid, mut)
+            update_status(cfg, cid, mut, branch_id=b)
         except FileNotFoundError:
             pass
     return record

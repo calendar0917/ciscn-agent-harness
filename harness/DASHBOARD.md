@@ -70,6 +70,8 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 - **notes.md**：默认展开、可折叠，纯文本 `pre-wrap` 展示（最多读取 512KB，超出标记已截断），显示更新时间与字符数。
 - **Candidate Flags**：逐条展示 sub、子题名、flag（可复制）、本地已验证/候选、平台确认/失败/未提交、置信度、验证时间、来源、原因、平台回执；可直接点“平台成功/失败”。有 `subquestions` 时额外显示子题列表。
 - **结果与最近一次运行**：`last_summary` / `last_next_steps` / `last_error`；`state/results/<slug>.json` 的 duration/usage（input/output/cacheRead/reasoning/totalTokens）/stop_reason/returncode/timed_out/tool_counts/final_text（折叠）。API 额外提供 RPC worker 字段：`phase`、`phase_since`、`heartbeat_at`、`last_event_at`、`last_token_at`、`last_tool`、`context_tokens`、`cumulative_tokens`、`worker_mode`、`pi_session_id`、`wrapup`/`wrapup_reason`（旧 status 缺失时返回 null/0，保持向后兼容）。
+- **Phase 1 隔离并行分支（`branches[]`）**：展示每个静态 fan-out 分支的状态徽章、branch_id、顾问 `consultant` / `model`、attempt/max、tokens/耗时、`strategy` 摘要、`last_error`、cancel 状态；每个 queued/running 分支有独立“停止该分支”按钮（POST `/api/ops/stop` 携带 `{challenge, branch}`，后端校验 branch id 正则并通过 `ops.py stop --branch ...` 执行；running 分支会被杀掉并标记 `cancelled`，其他分支不受影响）。`first-verified-branch-wins` 后其他分支显示 `cancelled_winner`。
+- **共享知识（`knowledge.md` / `knowledge.jsonl`）**：详情抽屉底部默认折叠、展开时懒加载/展示（`/api/challenge/<id>` 返回 `knowledge: {exists, count, text}`，最多读取 512KB）；包含 `confirmed_fact/dead_end/open_idea/artifact/consult_advice/human_note` 分组渲染内容；无知识文件时显示空态。分支详情仍可在 `challenge.branches[]` 查看，主目录 `notes.md/work/exp` 与分支私有 notes/work/exp 不混用。
 - **原始 pi 事件 tail**：默认折叠且**不请求**；展开时懒加载 `GET /api/challenge/<id>/raw-events?lines=150`，只从文件尾部读取（不整文件加载），单行超过 4000 字符截断，可手动刷新 tail。
 
 ### 5. 总管聊天面板（侧栏顶部）
@@ -109,12 +111,12 @@ python3 harness/dashboard.py --config /tmp/ciscn-dashboard-demo/config.toml --po
 | GET | `/api/chat?limit=N` | 总管聊天：`{ok, messages, version, supervisor, alive, pending_inbox, waiting_reply, unanswered, needs_human, needs_human_text, notice}`；`limit` 1..500（默认 `[dashboard].chat_limit`），消息按时间正序，取最近 N 条 |
 | POST | `/api/chat/send` | body `{text, from?}`，校验非空/字符串/长度/`from` ≤64；写入 `state/supervisor/chat.jsonl`（human 气泡）与 `inbox.jsonl`（供 supervisor 消费），返回 `{ok, ts, from, message}`；错误 400 |
 | GET | `/api/stream` | **SSE**：`event: snapshot` + 完整快照 JSON；语义未变时每 10s 发 `: keepalive`；浏览器断线自动重连，并带 2s 轮询兜底 |
-| GET | `/api/challenge/<cat>/<name>` | 单题详情：challenge 摘要、description、metadata、tags、notes、activity（最近 20，最新在前）、flags（含 ledger/platform）、subquestions、result、last_summary/next_steps/error/last_usage、raw_events 元信息 |
+| GET | `/api/challenge/<cat>/<name>` | 单题详情：challenge 摘要（含 `branches[]`/`branch_count`）、description、metadata、tags、notes、activity（最近 20，最新在前）、flags（含 ledger/platform）、subquestions、result、last_summary/next_steps/error/last_usage、`branches[]`（consultant/model/strategy/status/phase/attempts/tokens/last_error/dir/session 等）、`knowledge`（`exists/count/text`）、raw_events 元信息 |
 | GET | `/api/challenge/<cat>/<name>/raw-events?lines=150` | 原始 pi 事件 tail（`lines` 1..500，逐行截断到 4000 字符，仅尾部读取） |
 | POST | `/api/ops/target-grant` | body `{challenge, host, port}` → `ops.py target-grant --challenge ... --host ... --port ...` |
 | POST | `/api/ops/target-release` | body `{challenge}` → `ops.py target-release --challenge ...` |
 | POST | `/api/ops/flag-result` | body `{challenge, sub?, flag, ok: true|false}` 或 `{..., result: "ok"|"fail"}` → `ops.py flag-result ... --ok|--fail` |
-| POST | `/api/ops/stop` | body `{challenge}` → `ops.py stop --challenge ...` |
+| POST | `/api/ops/stop` | body `{challenge, branch?}` → `ops.py stop --challenge ... [--branch <branch_id>]`（带 branch 时只停该分支并校验 branch id；不带时停所有活跃分支/main） |
 | POST | `/api/ops/requeue` | body `{challenge, thinking?, priority?}` → `ops.py requeue ... [--thinking LEVEL] [--priority N]` |
 | POST | `/api/ops/note` | body `{challenge, text}` → `ops.py note --challenge ... --text ...` |
 | POST | `/api/ops/abandon` | body `{challenge}` → `ops.py abandon --challenge ...` |
@@ -202,10 +204,10 @@ curl -sS http://127.0.0.1:8799/api/snapshot
 普通 pi 会话可通过项目 skill `ctf-orchestrator`（`.pi/skills/ctf-orchestrator/SKILL.md`，同内容副本 `harness/ORCHESTRATOR.md`）接管流水线；控制面脚本与 dashboard 共用同一份 state/ops 契约：
 
 - `python3 harness/monitor.py --json watch --timeout 60`：只读态势/告警 digest（游标 `state/orchestrator/cursor.json`）；`--once` 立即返回，超时无变化返回 `empty: true`。
-- `python3 harness/ctl.py schema`：JSON 能力自描述；`ctl policy` 管理 `state/policy.json`（max_workers / max_parallel_attempts / default_thinking / pause_all / min_free_mem_mb，coordinator 每轮热加载）；`ctl doctor` 预检；单题 retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant 等动作均记审计 `state/control/actions.jsonl`。
+- `python3 harness/ctl.py schema`：JSON 能力自描述；`ctl policy` 管理 `state/policy.json`（max_workers / max_parallel_attempts / default_thinking / pause_all / min_free_mem_mb，coordinator 每轮热加载）；`ctl doctor` 预检；单题 retry/pause/resume/stop/abandon/note/steer/parallel/flag-result/target-grant 等动作均记审计 `state/control/actions.jsonl`。Phase 1 支持 `pause/resume --branch <bid>`、`stop --branch <bid>`（或省略停全部分支）、`requeue/abandon` 清理分支状态、`note` 同时写入共享 `human_note`；`ctl consult skip/auto/fanout` 提供主管咨询覆盖/手工 fan-out 并记审计（`consult-skip`/`consult-auto`/`consult-fanout`）。
 - 生产动态题是平台下发的 remote target（每题单实例、全队 2 槽），通过 `ctl target-grant` 录入；`ctl target start/stop` 仅本地 benchmark 辅助，不是生产流程。
-- 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。脱敏分两层：标识符/机密/关键词替换为 `[FLAG]/[IP]/[URL]/[HOST]/[PATH]/[CHALLENGE]/[REDACTED]`；`[consult.guardrail_terms]`（可配置、单次非递归、词边界/大小写不敏感、最长优先）把 `security/vulnerability/exploit/attack/pwn/安全/漏洞/利用/攻击` 等护栏触发词改写为同义中性工程表述并保留技术含义，`sanitizer_report` 含 `guardrail_terms`/`guardrail_term_counts`/`guardrail_residual`。咨询模板与 coordinator 自动提问默认中性软件/可靠性调试措辞。
-- `steer` 已接入 RPC worker：`ctl.py steer` 入队（`delivered=false` 不假装送达），运行中的 RPC worker 轮询、以补充指导消息通过 RPC `steer` 投递，并写 `state/control/steer/<slug>.ack.json` + status `steer_delivered_count` 等；legacy/non-running 时条目保留 pending。`parallel` 仍为占位：仅记录请求且 `supported=false/applied=false`，remote/local 多 attempt 共享同一靶机实例，默认需 `--allow-shared-target` 确认。
+- 强模型咨询必须走 `ctl consult request/ask` → `consult.py` 脱敏流程；不会把题面原文/附件/flag/靶机地址发给强模型。脱敏分两层：标识符/机密/关键词替换为 `[FLAG]/[IP]/[URL]/[HOST]/[PATH]/[CHALLENGE]/[REDACTED]`；`[consult.guardrail_terms]`（可配置、单次非递归、词边界/大小写不敏感、最长优先）把 `security/vulnerability/exploit/attack/pwn/安全/漏洞/利用/攻击` 等护栏触发词改写为同义中性工程表述并保留技术含义，`sanitizer_report` 含 `guardrail_terms`/`guardrail_term_counts`/`guardrail_residual`。咨询模板与 coordinator 自动提问默认中性软件/可靠性调试措辞。Phase 1 `[[consult.models]]` 多模型在每次咨询触发时并行调用（每模型独立脱敏 request/prompt/response/pending/sanitizer_report/duration/error；单模型失败/拒绝/超时不影响其他模型；建议去重记录 `duplicate_of`）；static 题唯一建议生成隔离分支（`attempts/<branch_id>/` 私有 notes/work/exp + 只读共享 dist symlink + 全新分支 session），`policy.max_parallel_attempts`/`max_workers`/内存磁盘守卫限制并发，首个验证通过分支获胜并取消其他分支为 `cancelled_winner`（低置信 `needs_review` 不取消其他分支）；共享知识 `knowledge.jsonl/knowledge.md` 自动记录咨询建议、终止结论、结构化字段与 `ctl note`。remote/local 保持单路顺序尝试；Phase 2 再引入 target 锁/远端并行。详见 `harness/PARALLEL_ATTEMPTS.md`。
+- `steer` 已接入 RPC worker：`ctl.py steer` 入队（`delivered=false` 不假装送达），运行中的 RPC worker 轮询、以补充指导消息通过 RPC `steer` 投递，并写 `state/control/steer/<slug>.ack.json` + status `steer_delivered_count` 等；legacy/non-running 时条目保留 pending。`ctl parallel` 仍为旧占位（仅记录请求且 `supported=false/applied=false`）；Phase 1 真实的同题隔离并行由 consult fan-out static 分支提供（remote/local 多 attempt 仍共享同一靶机实例，`ctl parallel` 默认需 `--allow-shared-target` 确认，Phase 2 加 target 锁/协调）。
 
 命令/契约/测试详见 `harness/README.md` 的 "Orchestrator / 控制面" 章节；新增离线测试在 `harness/tests/test_control_plane.py`。
 
@@ -256,3 +258,10 @@ tmux attach -t ciscn
   dashboard 按原有候选/已验证逻辑容错显示。
 - 历次 attempt 的 result JSON 归档在 `state/results/<slug>.attempt<N>.json`，`exp/attempt-<N>/`
   保存该轮 exp 快照；dashboard 当前仍展示最新 `last_result_file`/`results/<slug>.json`。
+- Phase 1 status 新字段兼容：`branches[]`（缺失时为空列表）、`main_attempts`、
+  `fanout_attempts_total`、branch/consultant/model/strategy 元数据（root
+  flags/attempt_history/branch records）、`consult_history[].models/results`；
+  dashboard/monitor 对旧 status 缺失这些字段容错。`/api/challenge/<id>` 的
+  `branches`/`knowledge` 旧数据返回空列表/`{exists:false,count:0,text:""}`。
+  `state/sessions/<slug>/<branch_id>/` 为分支独立 session 目录（Phase 1 新
+  RPC session 隔离）。

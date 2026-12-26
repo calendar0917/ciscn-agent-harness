@@ -63,8 +63,13 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
                  ├── exp/             reproducible solve scripts
                  ├── notes.md         progress / assumptions (updated every step)
                  ├── activity.jsonl   append-only worker activity stream
+                 ├── knowledge.jsonl  append-only shared knowledge (Phase 1)
+                 ├── knowledge.md     rendered shared knowledge view
+                 ├── attempts/<branch_id>/  isolated static parallel branch workspace (Phase 1)
+                 │     ├── notes.md work/ exp/ dist -> ../../dist
+                 │     └── status.json / activity.jsonl
                  ├── target_request.json  (remote only, when target not granted)
-                 └── status.json      state machine + multi-flag progress + timing
+                 └── status.json      state machine + multi-flag progress + timing + branches[]
    │
    ▼
  coordinator.py (deterministic event loop; SQLite state/harness.db + JSONL)
@@ -78,6 +83,9 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
    │      ├── consult.py request (sanitized consultant queue)
    │      ├── writes notes.md / activity.jsonl / exp/ / status.json
    │      └── per-question persistent session under state/sessions/<slug>/ (resumed across attempts)
+   ├── Phase 1 static fan-out branches: parallel isolated attempts per consultant advice
+   │      (scheduling limits policy.max_parallel_attempts + max_workers + memory/disk guards;
+   │       first verified branch wins -> graceful cancelled_winner for others; shared knowledge)
    ├── finalize: regex-verify each candidate flag -> state/flags.jsonl
    │      multi-subquestion solved / partial (progress e.g. 3/6)
    ├── phase/heartbeat-aware stall detection + graceful wrapup (wrapup_grace_sec) before force kill
@@ -101,8 +109,9 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 - `control/actions.jsonl` — audit log of all mutating `ctl.py` actions
 - `control/steer/<slug>.jsonl` + `<slug>.ack.json` — queued steer instructions + worker delivery/applied ack sidecar
 - `control/wrapup/<slug>.json` — coordinator -> RPC worker graceful wrapup request
-- `sessions/<slug>/` — persistent per-challenge pi session directory (survives attempts/sandbox cleanup)
-- `control/parallel/` + `parallel_requests.jsonl` — placeholder parallel-attempt requests
+- `sessions/<slug>/` — persistent per-challenge pi session directory (survives attempts/sandbox cleanup); branch sessions use `sessions/<slug>/<branch_id>/` with `--session-id ciscn-<slug>__<branch_id>`
+- `control/parallel/` + `parallel_requests.jsonl` — placeholder `ctl parallel` requests (Phase 1 real parallelism is consult fan-out branches; `remote`/`local` remain sequential)
+- challenge-level shared knowledge: `challenges/<cat>/<name>/knowledge.jsonl` (append-only locked) + `knowledge.md` (atomic rendered view)
 - `orchestrator/cursor.json` — monitor byte offsets + state signature (only monitor write)
 - `harness.db` — SQLite target/container leases (`containers` table)
 - `flags.jsonl` — append-only local flag verification ledger (valid + rejected)
@@ -128,19 +137,20 @@ python3 harness/ops.py note --challenge cat/name --text "human hint"
 | `config.toml` | Provider/model, timeouts, budgets/stall, concurrency, target limits, waves, priority, retry thinking, flag regex/prefix, consult, proxy. |
 | `common.py` | Config/path helpers, atomic status read-modify-write with file locks, metadata/flag normalization + legacy migration, activity/JSONL helpers, notes compaction, flag format verification. |
 | `intake.py` | Create challenge layout/status/notes from flags or `--scan-inbox`. Reads/writes `interaction`, `subquestions`, `python_env`; auto-detects `work/.venv/bin/python`. |
-| `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI. |
-| `worker.py` | Builds interaction-trimmed prompt (agent never edits `status.json` directly; outcomes come from the final structured JSON block), runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, runtime-only phase/heartbeat status via `common.update_status_runtime`, graceful wrapup with active-tool deadline extension) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results, merges final result into `status.json`. |
-| `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop`, `requeue`, `note`, `abandon`, `set`, `pending`). JSON-friendly stdout. |
+| `coordinator.py` | Event loop, wave/priority scheduling, worker lifecycle + stall/budget/hard timeout, remote target assignment + SQLite lease pool, multi-flag verification ledger, orphan adoption, board, target CLI; Phase 1 multi-model consult fan-out, static isolated parallel branch lifecycle/cancellation, shared knowledge auto-writes, branch recovery. |
+| `worker.py` | Builds interaction-trimmed prompt (branch strategy + compact shared-knowledge summary included; agent never edits `status.json` directly; outcomes come from the final structured JSON block), runs persistent `pi --mode rpc` session (handshake/prompt/steer/abort, persistent session reuse, runtime-only phase/heartbeat status via `common.update_status_runtime`, graceful wrapup with active-tool deadline extension) or legacy one-shot `--mode json` when `rpc_enabled=false`, streams events into `activity.jsonl`, consumes steer queue, enforces budgets/notes tracking, parses structured single/multi flag results (including optional `confirmed_facts/dead_ends/open_ideas/artifacts`), merges final result into `status.json` (branch runs use branch-local layout/artifact slug and fresh branch session). |
+| `ops.py` | Operator CLI shared with dashboard (`target-grant`, `target-release`, `flag-result`, `stop [--branch]`, `requeue`, `note`, `abandon`, `set`, `pending`). Branch-aware stop/requeue/abandon cleanup; `note` also writes shared `human_note` knowledge. JSON-friendly stdout. |
 | `monitor.py` | Read-only situation monitor + alert digest (`watch --json/--once/--timeout/--follow`), cursor in `state/orchestrator/cursor.json`. |
 | `ctl.py` | Orchestrator control-plane CLI: dynamic policy, challenge actions, status/doctor/intake/target helper, sanitized consult, schema/help; audits to `state/control/actions.jsonl`. |
 | `doctor.py` | Read-only environment preflight (docker/images/memory/disk/pi+models/tests/state dirs/policy/local targets) with pass/warn/fail + suggestions. |
 | `ORCHESTRATOR.md` + `.pi/skills/ctf-orchestrator/SKILL.md` | Project skill for an ordinary pi session to take over and schedule the pipeline. |
 | `supervisor.py` | Long-lived supervisor (总管) over a persistent pi RPC session: event/inbox/patrol wakes, merged summaries, RPC timeout/crash restart with session resume, chat/decisions/status files. Not started by coordinator. |
-| `dashboard.py` + `static/` | Zero-dependency web console + SSE, pending queue, challenge drawer, events, and supervisor chat panel (`/api/chat`, `/api/chat/send`). |
+| `dashboard.py` + `static/` | Zero-dependency web console + SSE, pending queue, challenge drawer (Phase 1 branch card + shared knowledge card + per-branch stop), events, and supervisor chat panel (`/api/chat`, `/api/chat/send`). |
 | `prompts/supervisor.md` | Supervisor system prompt: capability boundaries, allowed ops.py commands, forbidden actions, Chinese output format. |
-| `consult.py` | Sanitizer + request builder for the anonymized consultant channel; `ask` requires `[consult].model`. |
+| `consult.py` | Sanitizer + request builder for the anonymized consultant channel; supports `[[consult.models]]` multi-model config with legacy `[consult].provider/model/thinking` fallback, per-consultant requests/responses/pending metadata, refusal detection and advice dedup (`duplicate_of`). `ask` requires a configured model. |
 | `prompts/base.md` + category playbooks | Rules/checklists. Live-target sections are marked `<!-- live:start -->...<!-- live:end -->` and stripped for `static`/`local`. |
-| `tests/` + `run_tests.sh` | Offline unit/integration tests using a fake `pi` executable (no tokens). |
+| `tests/` + `run_tests.sh` | Offline unit/integration tests using fake `pi`/consult executables (no tokens); `tests/test_parallel_attempts.py` covers Phase 1 fan-out/branches/knowledge. |
+| `PARALLEL_ATTEMPTS.md` | Phase 1 design/data contract: multi-model consult, static branch layout/state machine, shared knowledge, controls/dashboard, Phase 2 boundaries. |
 | `smoke_test.py` | End-to-end local smoke test (one short real pi call, resets gitignored runtime state). |
 
 ## Orchestrator / 控制面（普通 pi 会话 + skill）
@@ -211,11 +221,11 @@ python3 harness/ctl.py policy set max_workers=3 pause_all=false --unset min_free
 # 单题操作
 python3 harness/ctl.py retry --challenge cat/name [--thinking max] [--model M] \
   [--max-attempts N] [--max-wall-sec S] [--max-tokens N] [--priority P] [--wave W]
-python3 harness/ctl.py pause --challenge cat/name      # 暂停调度/重试，不打断运行中 worker
-python3 harness/ctl.py resume --challenge cat/name
-python3 harness/ctl.py stop --challenge cat/name --reason "..."
+python3 harness/ctl.py pause --challenge cat/name [--branch b2-astra]   # 暂停调度/重试/branch spawn，不打断运行中 worker
+python3 harness/ctl.py resume --challenge cat/name [--branch b2-astra]
+python3 harness/ctl.py stop --challenge cat/name [--branch b2-astra] --reason "..."
 python3 harness/ctl.py abandon --challenge cat/name --reason "..."
-python3 harness/ctl.py note --challenge cat/name --text "..."
+python3 harness/ctl.py note --challenge cat/name --text "..."   # 同时写入 shared knowledge human_note
 python3 harness/ctl.py steer --challenge cat/name --text "..."
 python3 harness/ctl.py parallel --challenge cat/name --count 2 --angle "A" --angle "B" [--thinking max] [--allow-shared-target]
 python3 harness/ctl.py flag-result --challenge cat/name --sub <sid> --flag '<flag>' --ok|--fail [--reason ...]
@@ -232,6 +242,9 @@ python3 harness/ctl.py intake --from-inbox     # 转发到 intake.py，--from-in
 python3 harness/ctl.py consult request --challenge cat/name --question "脱敏技术片段..." [--print-prompt]
 python3 harness/ctl.py consult ask --challenge cat/name --question "脱敏技术片段..."
 python3 harness/ctl.py consult ask --request state/consult/requests/<...>.json
+python3 harness/ctl.py consult skip --challenge cat/name      # supervisor override: skip auto consult/fan-out (audited)
+python3 harness/ctl.py consult auto --challenge cat/name      # restore automatic consult
+python3 harness/ctl.py consult fanout --challenge cat/name [--question "..."]  # manual multi-model fan-out
 
 # 本地 benchmark 辅助（仅离线模拟；生产 remote 靶机平台下发，不用这些命令）
 python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
@@ -248,7 +261,7 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 | key | 类型 | 默认来源 | 生效行为 |
 |---|---|---|---|
 | `max_workers` | int >= 1 | `[scheduling].max_workers` | scheduler 并发 spawn 上限 |
-| `max_parallel_attempts` | int >= 1 | `[policy].max_parallel_attempts` (1) | 预留给下一阶段同题并行尝试；当前调度器仍单 attempt |
+| `max_parallel_attempts` | int >= 1 | `[policy].max_parallel_attempts`（shipped 3；代码缺省回退 1） | Phase 1：每个 static challenge 同时运行的隔离分支上限（超出排队）；`remote`/`local` 仍保持单路顺序 attempt，不受并行分支影响 |
 | `default_thinking` | `off/minimal/low/medium/high/xhigh/max` | `[pi].thinking` (high) | 覆盖默认 thinking（attempt 1 及 `[scheduling].attempt_thinking[0]`；per-challenge override 仍优先）；worker 启动时也读取 policy |
 | `min_free_mem_mb` | number >= 0 | `[scheduling].min_free_mem_mb` (2048) | 覆盖 host memory guard 阈值；0 禁用 |
 | `pause_all` | bool | false | true 时停止新 spawn（不打断已有 worker）；现有 worker 继续监控/收尾；run_forever 继续轮询，恢复后继续调度 |
@@ -261,6 +274,7 @@ python3 harness/ctl.py target start|stop|status <challenge-id|slug|--all>
 - **`steer`（实时指导，已接入 RPC worker）**：`ctl.py steer` 写入 `state/control/steer/<slug>.jsonl`（记录含 `id`、`ts`、`challenge_id`、`text`、`status:"pending_worker_rpc"`、`delivered:false`、`applied:false`），返回 `queued=true, delivered=false, applied=false, status="pending_worker_rpc"`、`ack_file`、`fallback_command`（不假装已送达）。运行中的 RPC worker 每 `[worker].steer_poll_sec` 轮询该队列，把未 ack 记录通过 RPC `steer` 作为**补充指导**发送（消息带 `[LIVE STEER ...]` 前缀，明确不是新任务/不覆盖原 prompt）；命令成功后写 ack 侧车 `state/control/steer/<slug>.ack.json` 的 `entries.<id>`：`{delivered:true, applied:true, status:"applied", delivered_at, applied_at, disposition}`，并在 status 更新 `steer_ack_file`/`steer_delivered_count`/`steer_last_delivered_at`、追加 activity `kind=steer` 与事件 `steer_delivered`。`ctl steer` 读取 ack 统计 `pending_count`/`delivered_count`；已 ack 条目不重复发送。若当前 worker 是 legacy `rpc_enabled=false` 或未消费（尚未启动/已结束），条目保留 pending 不丢失，下一次 RPC attempt 继续消费；同时保留 `ctl note` 退化路径。显式 `requeue`/`stop`/`abandon` 会清理该题旧 steer 队列/ack 与 wrapup 状态，避免旧指令泄漏到新一轮。
 - **`parallel`（同题多路）**：当前 scheduler/worker 不支持并发同题 attempt，命令只保存请求到 `state/control/parallel/<slug>.json`、`state/control/parallel_requests.jsonl`、`status.parallel_requests`，返回 `supported=false, applied=false, scheduled=false`。**共享单靶机策略**：生产 `remote` 题每个 challenge 只有一个平台靶机实例，所有 attempt 共享同一 target，可能互相干扰/打崩/改状态；`remote`/`local` 默认拒绝（`ok=false, requires_shared_target_ack=true`），必须显式 `--allow-shared-target` 才记录请求并带强烈提示；`static` 无靶机但共享 challenge `work/exp/notes` 工作区。下一阶段 scheduler/worker 需支持同题多 attempt/隔离工作目录/共享 target 协调（互斥或只读探测）并消费该请求；当前不假设每 attempt 有独立靶机。
 - **`consult`（强模型咨询）**：强制走 `consult.py` 的 sanitizer/request/ask；`ctl consult request/ask` 只接受技术问题片段（`--question`/`--question-file`，会与 notes 尾部摘录一起被脱敏）或已有脱敏 request 文件，**不提供把原始题面/description/附件/flag/target 地址直接发给强模型的入口**。脱敏分两层：① 标识符/机密/关键词（known secrets、flag 格式、URL/IP/host/path、题名/challenge id、`keywords`）沿用既有行为替换为 `[FLAG]/[IP]/[URL]/[HOST]/[PATH]/[CHALLENGE]/[REDACTED]` 等标记；② `[consult.guardrail_terms]` 将 `security/vulnerability/exploit/attack/pwn/安全/漏洞/利用/攻击/提权/后门/绕过` 等可能触发强模型护栏的高层词按词边界、大小写不敏感、最长优先、单次非递归地改写为同义中性工程表述（如 reliability/defect/reproduction/test scenario/permission handling issue），保留 SQL injection、heap/UAF/tcache/ROP 等技术术语。`sanitizer_report` 记录原有计数以及 `guardrail_terms`、`guardrail_term_counts` 和未映射残余命中 `guardrail_residual`（可用 `[consult].guardrail_watch_terms` 扩展观察词表）；映射可用 `[consult.guardrail_terms]` 表覆盖/扩展（`consult.py` 也兼容 `neutralize_map` 表/列表；显式空表禁用映射，缺省回退内置默认表）。咨询模板与 coordinator 自动问题均为中性软件/系统可靠性调试语境，不含 security/exploit/vulnerability/attack/challenge 等词。请求会记录 `sanitizer_report` 到 request JSON / status；`[consult].model` 未配置时 `ask` 返回 `ok=true, status="pending", pending=true, model_configured=false` 并保留 pending request（不报错）；配置后 `ask` 调用 `consult.py ask`，结果进入 `state/consult/responses/` 与 status。
+- **Phase 1 multi-model fan-out + static isolated branches** (`harness/PARALLEL_ATTEMPTS.md`): `[[consult.models]]` (name/provider/model/thinking/focus/enabled/optional executable) are queried **in parallel** per consult trigger with isolated request/prompt/response/pending/sanitizer_report/duration/error; legacy single `[consult].provider/model/thinking` is used as fallback only when `models` is absent/empty. Per-model failures/timeouts/refusals do not affect others; advice dedup marks `duplicate_of`. On `static` interaction (with `fanout_enabled=true`), unique advice becomes isolated branch attempts under `challenges/<cat>/<name>/attempts/<branch_id>/` (private `notes.md/work/exp`, read-only shared `dist/` symlink, fresh branch session `state/sessions/<slug>/<branch_id>/`, prompt injects assigned strategy + compact shared knowledge). Root `status.branches[]`, `attempt_history[]`, `flags[]` and `state/flags.jsonl` entries carry branch/consultant/model/strategy. First verified branch wins -> other queued/running branches finalize `cancelled_winner` (graceful wrapup when RPC wrapup enabled); `needs_review`/low-confidence branches do not cancel others. Scheduling is bounded by `max_workers`, dynamic `[policy].max_parallel_attempts`, `max_fanout_branches`, `branch_attempts_per_branch`, `max_fanout_total_attempts`, and host memory/disk guards; all-branch failure proceeds to the next consult round/retry until max rounds/exhaustion. Shared knowledge (`knowledge.jsonl` append-only locked + `knowledge.md` atomic rendered; kinds `confirmed_fact/dead_end/open_idea/artifact/consult_advice/human_note`) is auto-written from consult advice, attempt/branch termination, structured worker fields (`confirmed_facts/dead_ends/open_ideas/artifacts`) and `ctl note`; workers read compact summary + full `knowledge.md`. Supervisor overrides: `ctl consult skip|auto|fanout` (audited), `pause/resume --branch`, `stop --branch`, `stop` all branches, `requeue`/`abandon` clean branch state. `remote`/`local` still run single sequential attempts (fan-out only merges advice). `ctl parallel` remains a legacy placeholder; Phase 2 adds remote/local target locking/parallelism.
 
 ### `doctor.py`（环境预检，只读）
 
@@ -285,7 +299,7 @@ cd harness && ./run_tests.sh
 python3 -m unittest harness.tests.test_control_plane -v
 ```
 
-`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_consult_guardrail.py`（12 个）覆盖 consult 护栏词中性化：英文/中文触发词替换与大小写/词边界、最长词优先与单次非递归（不循环替换、保护 `[CHALLENGE]` 等标记）、`guardrail_terms` 定制/空表禁用/`neutralize_map` 别名/残余 `guardrail_residual` 报告、标识符/关键词旧脱敏兼容、outgoing prompt 无触发词与 secrets、咨询模板无敏感词、legacy/多轮 coordinator 自动问题中性措辞、shipped config 默认映射与模型配置保持。`tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
+`tests/test_control_plane.py` 覆盖：monitor 游标/digest/告警分类、watch 阻塞超时与新事件唤醒、ctl policy set/get 及 coordinator 实际读取（max_workers/pause_all/default_thinking/min_free_mem_mb）、ctl 各动作（ops 委托 + 审计日志 + pause/resume）、steer/parallel 占位行为（含 remote 共享靶机拒绝/确认）、consult 脱敏流程与未配置模型 pending、doctor 缺失/正常环境、skill 文件与关键命令引用校验。`tests/test_rpc.py` 使用 fake RPC pi 覆盖 RPC 握手/prompt/事件/phase/心跳、context vs cumulative usage、跨 attempt 持久 session、steer 消费与 ack（不重发/legacy 保留 pending）、wall budget/token/cumulative 触发 wrapup（返回 flag 正常验证 / 无 flag 保留原失败 / grace 超时 abort+partial usage）、wrapup_enabled=false、启动/握手失败 `rpc_infra` 与独立 infra 配额、coordinator phase 感知 stall + 优雅 wrapup、dashboard/monitor 新字段、宿主 orphan RPC 子进程清理、`docker run -i` + RPC 命令/会话/清理离线沙箱验证。`tests/test_parallel_attempts.py`（20 个离线用例）覆盖 Phase 1：多模型配置与 legacy 回退、建议去重/拒绝检测、并行模型隔离（失败/超时/脱敏/独立 pending+request+response+sanitizer_report+duration）、静态分支布局/私有工作区/共享 dist symlink/独立分支 RPC session、first-verified winner 取消 `cancelled_winner`、低置信 needs_review 不取消其他分支、同分支重试复用 session 与 fanout 上限、policy max_parallel_attempts/max_workers/内存与磁盘守卫、RPC 优雅取消 wrapup、共享知识 append-only 锁/渲染/摘要上限/跨分支 prompt 注入/结构化字段/artifact/ctl note、全分支失败轮转到下轮 consult 与 fanout caps、remote/local 保持单路顺序、ctl consult skip/auto/fanout 审计、branch pause/resume/stop/requeue/abandon、board/monitor/dashboard 分支与知识展示及停止动作。`tests/test_drill.py` 为赛前故障演练：coordinator 单实例锁/`--force`/SIGKILL+SIGTERM 重启接管、prompt 超时/断流/provider error/长时间无 token/缺 pi 分类与 partial usage、磁盘保护/`ctl prune`、并发 status/JSONL/steer ack/ctl 多进程、requeue/stop/abandon 清理、worker SIGTERM 沙箱清理、corrupt status/超大日志容错与 SKILL 命令契约检查。`tests/test_run4_fixes.py` 覆盖 RUN4 回归：agent 直接写 `status.json` 与 worker heartbeat 并发时业务字段不丢、heartbeat 仅更新 runtime 字段、prompt/playbook 不再指示编辑 `status.json`、`tool_execution_update` 刷新 in-flight 工具活动、无事件工具超时才 stall、wrapup 期间活动工具延后 deadline 且能完成收尾、默认 `inflight_tool_max_sec=600`。 `tests/test_consult_guardrail.py`（12 个）覆盖 consult 护栏词中性化：英文/中文触发词替换与大小写/词边界、最长词优先与单次非递归（不循环替换、保护 `[CHALLENGE]` 等标记）、`guardrail_terms` 定制/空表禁用/`neutralize_map` 别名/残余 `guardrail_residual` 报告、标识符/关键词旧脱敏兼容、outgoing prompt 无触发词与 secrets、咨询模板无敏感词、legacy/多轮 coordinator 自动问题中性措辞、shipped config 默认映射与模型配置保持。`tests/test_run5_fixes.py`（18 个）覆盖 RUN5 修复：手工 `consult.py`/`ctl consult ask` 与自动咨询更新 `pending.jsonl`（answered/failed、超时、并发锁、monitor 不再显示已答）；新多轮咨询策略（首次失败即触发、多轮上限、between 阈值、extra attempt 与普通 attempt 交互、模型未配置单次 pending、咨询失败不阻塞正常重试、旧 `auto_on_exhausted` 兼容、advice 累积注入下轮 prompt、脱敏检查、shipped 默认配置）；wrapup wall-clock deadline 同步与 `aborted_at`/`abort_reason`（soft/hard/stall 触发）、长工具 `wrapup_tool_extend_max_sec` 上限 abort 及无工具正常 wrapup、coordinator request deadline 共享与 cap；`test_rpc.py` 中原先硬卡 8s 的 stall wrapup 用例改为轮询到语义结果（20s 上限），避免负载下抖动。
 
 ## Docker sandbox (`[sandbox]`)
 
@@ -890,8 +904,24 @@ In addition to legacy fields, status now maintains:
 - `consult_request`, `consult_advice` (cumulative across rounds),
   `consult_auto_attempted`, `consult_extra_attempts_left`, `consult_retry`,
   `consult_rounds`, `consult_history[]` (round/trigger_attempt/status/
-  request_file/response_file/used_for_retry/used_by_attempt),
-  `consult_pending_round`, `consult_model_unconfigured`, `retry_uses_extra_attempt`
+  request_file/response_file/models[]/results[]/unique_advice_count/
+  duplicate_count/failed_count/refused_count/timeout_count/branch_ids/
+  used_for_retry/used_by_attempt), `consult_override`/`consult_disabled`/
+  `consult_skip_at`, `consult_pending_round`, `consult_model_unconfigured`,
+  `retry_uses_extra_attempt`
+- Phase 1 branch fields: `branches[]` (per-branch record with `branch_id`,
+  `consultant`, `model`, `provider`, `thinking`, `focus`, `strategy`,
+  `consult_round`, `status`, `phase`, `attempts`, `max_attempts`, `dir`,
+  `session_id`/`session_dir`, `flags`, `last_error`, `failure_type`,
+  `worker_pid`, `paused`, `cancel_requested`/`cancel_reason`, timestamps,
+  tokens/elapsed), `main_attempts`, `fanout_attempts_total`;
+  `attempt_history[]`/`flags[]` entries may carry `branch_id`, `consultant`,
+  `model`/`consultant_model`, `strategy`, `branch_dir`, `source="consult_branch"`;
+  branch status files mirror branch-local status/attempt history/flags.
+- Shared knowledge files per challenge: `knowledge.jsonl` (append-only locked
+  records `{id,ts,kind,branch_id,source,summary,text,evidence,paths,...}`; kinds
+  `confirmed_fact|dead_end|open_idea|artifact|consult_advice|human_note`) and
+  `knowledge.md` (rendered grouped view).
 - wrapup runtime/result fields: `wrapup.deadline`/`deadline_epoch`,
   `started_at`/`started_epoch`, `deadline_extended`, `extension_capped`,
   `aborted_at`, `abort_reason`, `abort_kind`, plus top-level result
@@ -924,7 +954,11 @@ Worker isolation: each worker process gets its own challenge directory, `dist/`
 untouched, `work/`/`exp/` for artifacts (plus per-attempt snapshots
 `exp/attempt-<N>/`), and its own persistent per-challenge `pi` session under
 `state/sessions/<slug>/` (resumed across attempts; legacy `--no-session` when
-`rpc_enabled=false`). Sandboxes/targets are not implicitly attached to `work/`.
+`rpc_enabled=false`). Phase 1 isolated static branches get a separate
+`attempts/<branch_id>/` workspace (private notes/work/exp, shared read-only
+`dist/` symlink) and a fresh session under
+`state/sessions/<slug>/<branch_id>/`; in-branch retries reuse that branch dir
+and session. Sandboxes/targets are not implicitly attached to `work/`.
 
 ## Usage
 
@@ -1132,14 +1166,24 @@ new confidence/evidence fields are optional for old records).
   guardrail_terms/neutralize_map (meaning-preserving neutralization table;
   empty table disables, omitted falls back to built-in defaults),
   guardrail_watch_terms (optional residual-report term list);
+  Phase 1 multi-model/fan-out keys: `[[consult.models]]` array of tables
+  (`name/provider/model/thinking/focus/enabled/executable`), legacy
+  `provider/model/thinking` fallback when `models` absent/empty,
+  `fanout_enabled` (static branch fan-out; default auto when models configured),
+  `max_consultants` (0 = all enabled), `max_fanout_branches` (default 3),
+  `branch_attempts_per_branch` (default 1), `max_fanout_total_attempts`
+  (default 6);
   multi-round policy: auto_on_attempt_failure (default true when any new key
   present), first_consult_after_failed_attempts (default 1),
   failed_attempts_between_consults (default 1), max_consult_rounds (default 3),
   extra_attempts_per_consult (default from consult_extra_attempts=1);
   legacy-only configs use auto_on_exhausted (default true) +
   consult_extra_attempts (default 1)
+- `[knowledge]` shared knowledge config: enabled (default true),
+  prompt_max_chars (default 4000), max_items_per_kind (default 6)
 - `[policy]` path (dynamic policy file, default `../state/policy.json`),
-  max_parallel_attempts (placeholder default 1), optional pause_all default
+  max_parallel_attempts (shipped 3; Phase 1 per-challenge static branch
+  concurrency cap; remote/local sequential), optional pause_all default
 - `[orchestrator]` cursor_path, audit_log, targets_dir (local benchmark helper
   only), watch_poll_sec/watch_timeout_sec, long_running_sec/quiet_sec/
   inflight_tool_max_sec (monitor alert thresholds)
@@ -1208,6 +1252,21 @@ first_consult_after_failed_attempts = 1
 failed_attempts_between_consults = 1
 max_consult_rounds = 3
 extra_attempts_per_consult = 1
+# Phase 1 multi-model fan-out + static isolated branches:
+fanout_enabled = true
+max_consultants = 0
+max_fanout_branches = 3
+branch_attempts_per_branch = 1
+max_fanout_total_attempts = 6
+
+[[consult.models]]
+name = "astra"
+provider = "magpie"
+model = "hanbao-party-gpt/gpt-6.3-astra"
+thinking = "high"
+enabled = true
+focus = "Prioritize concrete prioritized next steps, falsifiable hypotheses, and verification checks."
+
 # Legacy-only fallback (ignored when the new keys above are present):
 # auto_on_exhausted = true
 # consult_extra_attempts = 1
@@ -1226,6 +1285,14 @@ thinking = "high"
 # "安全" = "可靠性"
 # "漏洞" = "缺陷"
 # "攻击" = "测试场景"
+
+[knowledge]
+enabled = true
+prompt_max_chars = 4000
+max_items_per_kind = 6
+
+[policy]
+max_parallel_attempts = 3
 ```
 
 For a specific hard pwn challenge that needs more time, prefer metadata overrides
@@ -1345,11 +1412,15 @@ RPC tests):
 - `ctl steer` is consumed by running RPC workers and acked via
   `state/control/steer/<slug>.ack.json` + status fields; when a legacy
   (`rpc_enabled=false`) or non-running worker is present entries stay pending
-  (not dropped). `ctl parallel` remains a placeholder: it records requests
-  (`supported=false, applied=false`) and does NOT run concurrent same-challenge
-  attempts; `max_parallel_attempts` is accepted in policy but reserved for that
-  next phase. Remote/local parallel attempts share the single target instance
-  and remote/local requests require `--allow-shared-target` acknowledgement.
+  (not dropped). `ctl parallel` remains a legacy placeholder: it records
+  requests (`supported=false, applied=false`); Phase 1 real same-challenge
+  parallelism comes from multi-model consult fan-out creating isolated static
+  branches (`interaction=static`) bounded by `[policy].max_parallel_attempts`,
+  `max_workers`, memory/disk guards and fan-out caps (see
+  `PARALLEL_ATTEMPTS.md`). Remote/local remain single sequential attempts;
+  Phase 2 will add target locking/shared-target coordination and remote/local
+  parallel branches. Remote/local `ctl parallel` requests still require
+  `--allow-shared-target` acknowledgement.
 - RPC session resume relies on pi resolving `--session-id` in the current
   working directory: worker always runs with `cwd=challenges/<cat>/<name>`.
   Real pi session filenames include a timestamp prefix (`<ts>_<id>.jsonl`);
@@ -1374,9 +1445,11 @@ RPC tests):
    `pending_flag_submission` items and writing `flag-result`.
 3. Auto-dispatch pending consult requests with rate limits and inject answers
    into `notes.md`.
-4. Remaining RPC/scheduling work: `max_parallel_attempts` same-challenge
-   parallel attempts with shared-target coordination and isolated workspaces
-   (remote/local attempts share ONE platform target instance); richer
-   dashboard visualization of phase/steer/wrapup timelines.
+4. Phase 2 scheduling work: remote/local isolated parallel attempts with
+   shared-target locking/read-only probe coordination and target-instance
+   interference protection (Phase 1 only parallelizes `interaction=static`
+   consult fan-out branches); richer dashboard visualization of
+   phase/steer/wrapup and branch timelines; global fair-share fan-out quota
+   across challenges.
 5. Stronger scheduling/reporting metrics (per-category quotas, token/cost
    timeline, post-competition export).

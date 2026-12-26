@@ -345,6 +345,26 @@ extra_attempts_per_consult = 1
 # consult_extra_attempts when omitted.
 auto_on_exhausted = true
 consult_extra_attempts = 1
+# --- Phase 1: multi-model fan-out + static isolated branches -----------------
+# All enabled [[consult.models]] are asked in parallel per consult trigger
+# (each gets its own sanitized request/response/pending row/sanitizer_report/
+# duration/error; one failure/refusal/timeout never blocks the others). Results
+# are deduplicated (duplicate_of recorded). Legacy single provider/model/thinking
+# above remains the fallback when models is absent/empty.
+# Set fanout_enabled=true to create isolated parallel branch attempts for
+# interaction=static from distinct consultant advice (default auto: true when
+# [[consult.models]] is configured; remote/local always stay single sequential
+# attempts - Phase 2 target locking/remote parallel).
+fanout_enabled = true
+# 0 = all enabled models; positive caps how many models are queried in one round.
+max_consultants = 0
+# Max branches created per fanout round; excess advice is not branched.
+max_fanout_branches = 3
+# Phase 1 default: each branch gets 1 isolated attempt (same branch retry reuses
+# its branch session if increased, still bounded by max_fanout_total_attempts).
+branch_attempts_per_branch = 1
+# Hard total cap of branch attempts per challenge across all consult rounds.
+max_fanout_total_attempts = 6
 # Terms stripped by the sanitizer (case-insensitive for ASCII words).
 keywords = [
   "flag",
@@ -382,6 +402,37 @@ keywords = [
 # mapping, while omitting the table falls back to the built-in defaults in
 # consult.py (same list as below). Residual/unmapped trigger hits are still
 # reported in sanitizer_report["guardrail_residual"].
+# Phase 1 strong-model list. Astra keeps the real RUN5/RUN6 configuration as the
+# first enabled model. Add more models as additional [[consult.models]] tables
+# (copy the commented template below); all enabled entries are queried in
+# parallel on each consult trigger.
+[[consult.models]]
+name = "astra"
+provider = "magpie"
+model = "hanbao-party-gpt/gpt-6.3-astra"
+thinking = "high"
+enabled = true
+# Optional focus hint (sanitized like the rest of the prompt) tailored to this
+# model; keep it neutral/method-oriented, never include challenge specifics.
+focus = "Prioritize concrete prioritized next steps, falsifiable hypotheses, and verification checks."
+
+# Future model template (uncomment and fill in; set enabled = true to include):
+# [[consult.models]]
+# name = "model2"
+# provider = "magpie"
+# model = "<provider>/<model-id>"
+# thinking = "high"
+# enabled = true
+# focus = "Focus on alternative algorithmic/structural approaches and edge cases."
+#
+# [[consult.models]]
+# name = "model3"
+# provider = "magpie"
+# model = "<provider>/<model-id>"
+# thinking = "high"
+# enabled = true
+# focus = "Focus on implementation details, tooling, and validation strategy."
+
 [consult.guardrail_terms]
 "privilege escalation" = "permission handling issue"
 "penetration testing" = "system analysis"
@@ -482,15 +533,27 @@ keywords = [
 "拒绝服务" = "服务中断"
 "利用" = "复现"
 
+[knowledge]
+# Phase 1 challenge-level shared knowledge (challenges/<cat>/<slug>/knowledge.jsonl
+# + rendered knowledge.md). Auto-updated by consult advice, attempt/branch
+# termination (dead_end/confirmed_fact/open_idea/artifact), and ctl/ops note.
+enabled = true
+# Max characters of the compact grouped shared-knowledge summary injected into
+# worker prompts (branches/main attempts); full knowledge.md is readable on disk.
+prompt_max_chars = 4000
+# Max recent items per kind included in the prompt summary.
+max_items_per_kind = 6
+
 [policy]
 # Dynamic control-plane policy overrides (merged over config defaults).
 # Read by coordinator at every schedule round and by workers at startup.
 # Allowed state/policy.json keys: max_workers, max_parallel_attempts,
 # default_thinking, pause_all, min_free_mem_mb. Unknown keys are errors.
 path = "../state/policy.json"
-# Default max_parallel_attempts (reserved for next-phase parallel attempts;
-# current scheduler executes one attempt per challenge at a time).
-max_parallel_attempts = 1
+# Max concurrent attempts per challenge (main or isolated static fan-out
+# branches; excess branches queue). Phase 1 only uses parallel branches for
+# interaction=static; remote/local remain single sequential (Phase 2 target lock).
+max_parallel_attempts = 3
 # pause_all = false  # policy override: true blocks new spawns only
 
 [orchestrator]

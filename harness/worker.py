@@ -29,6 +29,7 @@ from typing import Any
 from common import (
     append_activity,
     apply_policy_to_config,
+    artifact_slug,
     atomic_write_json,
     challenge_dir,
     classify_failure,
@@ -55,6 +56,11 @@ from common import (
     worker_session_dir,
     worker_session_id,
     load_prompt,
+    knowledge_summary,
+    root_challenge_dir,
+    active_branch_id,
+    set_active_branch,
+    reset_active_branch,
     log_event,
     match_subquestion_id,
     normalize_evidence,
@@ -489,6 +495,64 @@ def _render_consult_block(st: dict[str, Any]) -> str:
     )
 
 
+def _render_branch_section(st: dict[str, Any]) -> str:
+    branch_id = st.get("branch_id")
+    if not branch_id:
+        return ""
+    consultant = st.get("branch_consultant") or st.get("consultant") or "consultant"
+    model = st.get("branch_model") or st.get("consultant_model") or ""
+    strategy = str(st.get("branch_strategy") or "").strip()
+    advice = str(st.get("branch_advice") or "").strip()
+    focus = str(st.get("branch_focus") or "").strip()
+    lines = [
+        f"## Isolated branch strategy (branch `{branch_id}`, consultant `{consultant}`"
+        + (f", model `{model}`" if model else "")
+        + ")",
+        "",
+        "You are one isolated parallel attempt for this task. Follow **this branch's** assigned angle; "
+        "do not repeat dead ends recorded in the shared knowledge, and do not duplicate the directions "
+        "assigned to other branches (only the shared knowledge base is visible, not other branches' live notes).",
+    ]
+    if focus:
+        lines.append(f"- Focus hint: {focus}")
+    if strategy:
+        lines.append(f"- Strategy summary: {strategy}")
+    if advice:
+        lines.append("\n### Assigned consultant advice / strategy brief\n")
+        lines.append(advice[:8000])
+    lines += [
+        "",
+        "Shared workspace layout for this branch: `notes.md`, `work/`, `exp/` are private to this branch; "
+        "`dist/` is shared read-only with the challenge root; `knowledge.md` / `knowledge.jsonl` at the "
+        "challenge root are shared (read-only for you). Write any new findings/dead ends/artifacts in your "
+        "final structured JSON so the coordinator can publish them to shared knowledge.",
+        "",
+    ]
+    return "\n".join(lines) + "\n\n"
+
+
+def _render_shared_knowledge_section(cfg: dict[str, Any], cid: str, st: dict[str, Any]) -> str:
+    summary = knowledge_summary(cfg, cid)
+    if not summary:
+        return ""
+    root_cdir = root_challenge_dir(cfg, cid)
+    knowledge_md = root_cdir / "knowledge.md"
+    branch_note = (
+        "Shared knowledge is visible to every branch, but other branches' live notes.md/work/exp are private."
+        if st.get("branch_id")
+        else "Shared knowledge accumulates across attempts and branches."
+    )
+    return (
+        "## Shared knowledge (challenge-level, sanitized summary)\n\n"
+        f"- Full file (read-only; re-read at the start and before major phase changes): `{knowledge_md}`\n"
+        f"- {branch_note}\n"
+        "- Do NOT repeat dead ends already recorded. Reuse confirmed facts and existing artifacts/scripts "
+        "instead of re-deriving them.\n\n"
+        + summary[:8000]
+        + "\n\n"
+    )
+
+
 def build_full_prompt(
     cfg: dict[str, Any],
     st: dict[str, Any],
@@ -543,6 +607,8 @@ def build_full_prompt(
     strategy_block = _render_strategy_section(cfg, st)
     sub_progress_block = _render_subquestion_progress(st)
     consult_block = _render_consult_block(st)
+    branch_block = _render_branch_section(st)
+    shared_knowledge_block = _render_shared_knowledge_section(cfg, cid, st)
 
     target_block = ""
     if interaction == "remote" and isinstance(st.get("target"), dict) and st["target"].get("host"):
@@ -573,6 +639,8 @@ def build_full_prompt(
         + attempt_history_block
         + strategy_block
         + consult_block
+        + branch_block
+        + shared_knowledge_block
         + f"## Existing notes (structured/compacted when long)\n\n{notes_section}\n",
     ]
     if playbook.strip():
@@ -708,7 +776,8 @@ def build_sandbox_command(
     sb = sandbox or get_sandbox_config(cfg)
     cat = str(st.get("category") or (cid.split("/", 1)[0] if "/" in cid else "misc"))
     image = sandbox_image_for_category(cfg, cat)
-    name = sandbox_container_name(cfg, cid)
+    branch_id = active_branch_id(cid) or st.get("branch_id")
+    name = sandbox_container_name(cfg, cid, branch_id)
     use_rpc = rpc_enabled_for(cfg, rpc)
     if use_rpc:
         pi_cmd = build_rpc_pi_command(
@@ -760,12 +829,14 @@ def build_sandbox_command(
     for key in sorted(env):
         cmd += ["-e", f"{key}={env[key]}"]
     cdir = challenge_dir(cfg, cid)
-    cmd += ["-v", f"{cdir}:{cdir}:rw"]
+    root_cdir = root_challenge_dir(cfg, cid)
+    mount_dir = root_cdir if branch_id else cdir
+    cmd += ["-v", f"{mount_dir}:{mount_dir}:rw"]
     harness = Path(cfg["_harness_dir"]).resolve()
-    if harness != cdir:
+    if harness != mount_dir:
         cmd += ["-v", f"{harness}:{harness}:ro"]
     state = path_cfg(cfg, "state_dir").resolve()
-    if state != cdir and state != harness:
+    if state != mount_dir and state != harness:
         cmd += ["-v", f"{state}:{state}:rw"]
     cfg_path = cfg.get("_config_path")
     if cfg_path:
@@ -1388,7 +1459,7 @@ def _file_signature(path: Path) -> tuple[int, int] | None:
         return None
 
 
-def run_challenge(cfg: dict[str, Any], cid: str) -> int:
+def _run_challenge_impl(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> int:
     ensure_runtime_dirs(cfg)
     cdir = challenge_dir(cfg, cid)
     status_path = cdir / "status.json"
@@ -1471,7 +1542,7 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
 
     logs_dir = path_cfg(cfg, "logs_dir")
     results_dir = path_cfg(cfg, "results_dir")
-    slug = slug_of(cid)
+    slug = artifact_slug(cid, branch_id)
     prompt_path = logs_dir / f"{slug}.prompt.md"
     events_path = logs_dir / f"{slug}.events.jsonl"
     stderr_path = logs_dir / f"{slug}.stderr.log"
@@ -3383,6 +3454,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
         "attempt": attempt_num,
         "thinking": thinking,
         "model": model,
+        "branch_id": st.get("branch_id"),
+        "consultant": st.get("branch_consultant") or st.get("consultant"),
+        "consultant_model": st.get("branch_model") or st.get("consultant_model"),
+        "strategy": st.get("branch_strategy") or st.get("strategy"),
         "duration_sec": duration,
         "timed_out": timed_out,
         "budget_exceeded": budget_reason,
@@ -3757,6 +3832,10 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
                 "exit_reason": str(exit_reason)[:500] if exit_reason else failure_type,
                 "thinking": thinking,
                 "model": model,
+                "branch_id": s.get("branch_id") or st.get("branch_id"),
+                "consultant": s.get("branch_consultant") or st.get("branch_consultant"),
+                "consultant_model": s.get("branch_model") or st.get("branch_model"),
+                "strategy": s.get("branch_strategy") or st.get("branch_strategy"),
                 "sandbox_exit_diagnostics": sandbox_exit_diagnostics,
                 "context_tokens": context_tokens,
                 "cumulative_tokens": cumulative_tokens,
@@ -3813,9 +3892,19 @@ def run_challenge(cfg: dict[str, Any], cid: str) -> int:
     return 0 if not timed_out and not budget_reason and returncode == 0 else 1
 
 
+def run_challenge(cfg: dict[str, Any], cid: str, branch_id: str | None = None) -> int:
+    """Run one worker attempt (branch_id isolates cwd/status/sessions/logs)."""
+    token = set_active_branch(cid, branch_id)
+    try:
+        return _run_challenge_impl(cfg, cid, branch_id)
+    finally:
+        reset_active_branch(token)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="CTF harness single-challenge pi worker")
     ap.add_argument("--challenge", required=True, help="challenge id <category>/<name>")
+    ap.add_argument("--branch", default=None, help="isolated branch id (parallel static attempts)")
     ap.add_argument("--config", default=None)
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
@@ -3823,7 +3912,7 @@ def main(argv: list[str] | None = None) -> int:
     # worker is launched directly (e.g. default_thinking). Invalid policy files
     # are ignored here; the coordinator logs policy_invalid on its schedule loop.
     apply_policy_to_config(cfg, strict=False)
-    return run_challenge(cfg, args.challenge)
+    return run_challenge(cfg, args.challenge, args.branch)
 
 
 if __name__ == "__main__":

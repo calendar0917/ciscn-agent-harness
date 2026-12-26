@@ -876,3 +876,10 @@ details.collapsible .details-body { padding: 0 10px 10px; }
 .loading-row { color: var(--muted); text-align: center; padding: 26px 12px; }
 .skeleton { display: inline-block; height: 12px; border-radius: 4px; background: linear-gradient(90deg, #172335, #22344c, #172335); background-size: 200% 100%; animation: sk 1.4s infinite; vertical-align: middle; }
 @keyframes sk { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+/* Phase 1 parallel branches / shared knowledge */
+.branch-list { display: flex; flex-direction: column; gap: 8px; }
+.branch-item { border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 8px 10px; background: rgba(255,255,255,0.02); }
+.branch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.branch-strategy { margin-top: 5px; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; }
+.branch-error { margin-top: 5px; font-size: 12px; color: #ffb6be; white-space: pre-wrap; }

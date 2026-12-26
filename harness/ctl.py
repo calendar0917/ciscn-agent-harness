@@ -281,8 +281,46 @@ def cmd_retry(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, 
 
 def cmd_pause(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
     cid = args.challenge
-    if read_status(cfg, cid) is None:
+    branch_arg = getattr(args, "branch", None)
+    st = read_status(cfg, cid)
+    if st is None:
         return _error("pause", f"unknown challenge: {cid}")
+    if branch_arg:
+        bid = str(branch_arg)
+        if not any(
+            isinstance(b, dict) and str(b.get("branch_id") or "") == bid
+            for b in (st.get("branches") or [])
+        ):
+            return _error("pause", f"unknown branch {bid!r} for {cid}")
+        now = now_iso()
+
+        def bmut_all(s: dict[str, Any]) -> None:
+            for b in s.get("branches") or []:
+                if isinstance(b, dict) and str(b.get("branch_id") or "") == bid:
+                    b["paused"] = True
+                    b["paused_at"] = now
+        update_status(cfg, cid, bmut_all)
+        try:
+            update_status(
+                cfg,
+                cid,
+                lambda sb: (sb.__setitem__("paused", True), sb.__setitem__("paused_at", now)),
+                branch_id=bid,
+            )
+        except Exception:
+            pass
+        log_event(cfg, "branch_paused_by_ops", challenge_id=cid, branch_id=bid)
+        return (
+            {
+                "ok": True,
+                "action": "pause",
+                "challenge": cid,
+                "branch": bid,
+                "paused": True,
+                "note": "branch scheduling paused; a currently running branch worker is NOT interrupted",
+            },
+            0,
+        )
 
     def mut(s: dict[str, Any]) -> None:
         s["paused"] = True
@@ -298,7 +336,7 @@ def cmd_pause(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, 
             "challenge": cid,
             "paused": True,
             "status": updated.get("status"),
-            "note": "challenge scheduling/retry paused; a currently running worker is NOT interrupted (use ctl stop to terminate it)",
+            "note": "challenge scheduling/retry/branch-spawn paused; running workers are NOT interrupted (use ctl stop to terminate)",
         },
         0,
     )
@@ -306,8 +344,38 @@ def cmd_pause(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, 
 
 def cmd_resume(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
     cid = args.challenge
-    if read_status(cfg, cid) is None:
+    branch_arg = getattr(args, "branch", None)
+    st = read_status(cfg, cid)
+    if st is None:
         return _error("resume", f"unknown challenge: {cid}")
+    if branch_arg:
+        bid = str(branch_arg)
+        if not any(
+            isinstance(b, dict) and str(b.get("branch_id") or "") == bid
+            for b in (st.get("branches") or [])
+        ):
+            return _error("resume", f"unknown branch {bid!r} for {cid}")
+
+        def bmut_all(s: dict[str, Any]) -> None:
+            for b in s.get("branches") or []:
+                if isinstance(b, dict) and str(b.get("branch_id") or "") == bid:
+                    b.pop("paused", None)
+                    b.pop("paused_at", None)
+        update_status(cfg, cid, bmut_all)
+        try:
+            update_status(
+                cfg,
+                cid,
+                lambda sb: (sb.pop("paused", None), sb.pop("paused_at", None)),
+                branch_id=bid,
+            )
+        except Exception:
+            pass
+        log_event(cfg, "branch_resumed_by_ops", challenge_id=cid, branch_id=bid)
+        return (
+            {"ok": True, "action": "resume", "challenge": cid, "branch": bid, "paused": False},
+            0,
+        )
 
     def mut(s: dict[str, Any]) -> None:
         s.pop("paused", None)
@@ -323,13 +391,24 @@ def cmd_resume(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str,
             "challenge": cid,
             "paused": False,
             "status": updated.get("status"),
+            "branches": len([
+                b for b in (updated.get("branches") or []) if isinstance(b, dict) and b.get("paused")
+            ]),
         },
         0,
     )
 
 
 def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    code, payload = _call_ops(ops.cmd_stop, argparse.Namespace(challenge=args.challenge, reason=args.reason), cfg)
+    code, payload = _call_ops(
+        ops.cmd_stop,
+        argparse.Namespace(
+            challenge=args.challenge,
+            reason=args.reason,
+            branch=getattr(args, "branch", None),
+        ),
+        cfg,
+    )
     return payload, 0 if payload.get("ok") else code
 
 
@@ -966,7 +1045,78 @@ def _parse_saved_paths(stdout: str, cfg: dict[str, Any], cid: str) -> dict[str, 
 
 def cmd_consult(args: argparse.Namespace, cfg: dict[str, Any], top_config: str | None) -> tuple[dict[str, Any], int]:
     consult_cfg = cfg.get("consult") or {}
-    model_configured = bool(str(consult_cfg.get("model") or "").strip())
+    try:
+        import consult as consult_mod
+
+        model_configured = consult_mod.consult_model_configured(cfg)
+    except Exception:
+        model_configured = bool(str(consult_cfg.get("model") or "").strip())
+    if args.consult_cmd == "skip":
+        cid = args.challenge
+        if read_status(cfg, cid) is None:
+            return _error("consult-skip", f"unknown challenge: {cid}")
+
+        def mut_skip(s: dict[str, Any]) -> None:
+            s["consult_override"] = "skip"
+            s["consult_disabled"] = True
+            s["consult_skip_at"] = now_iso()
+
+        update_status(cfg, cid, mut_skip)
+        log_event(cfg, "consult_skipped_by_ops", challenge_id=cid)
+        return (
+            {
+                "ok": True,
+                "action": "consult-skip",
+                "challenge": cid,
+                "override": "skip",
+                "consult_disabled": True,
+                "note": "automatic consult/fan-out is skipped for this challenge until `ctl consult auto --challenge <id>`",
+            },
+            0,
+        )
+    if args.consult_cmd == "auto":
+        cid = args.challenge
+        if read_status(cfg, cid) is None:
+            return _error("consult-auto", f"unknown challenge: {cid}")
+
+        def mut_auto(s: dict[str, Any]) -> None:
+            s.pop("consult_override", None)
+            s.pop("consult_disabled", None)
+            s.pop("consult_skip_at", None)
+
+        updated = update_status(cfg, cid, mut_auto)
+        log_event(cfg, "consult_auto_restored_by_ops", challenge_id=cid)
+        return (
+            {
+                "ok": True,
+                "action": "consult-auto",
+                "challenge": cid,
+                "override": None,
+                "consult_disabled": False,
+                "status": updated.get("status"),
+            },
+            0,
+        )
+    if args.consult_cmd == "fanout":
+        cid = args.challenge
+        from coordinator import Coordinator
+
+        coord = Coordinator(cfg, config_path=_config_arg(cfg, top_config))
+        result = coord.manual_consult_fanout(cid, question=getattr(args, "question", None))
+        payload = {"action": "consult-fanout", "challenge": cid, **result}
+        if not result.get("ok"):
+            payload["ok"] = False
+            return payload, 2
+        payload["ok"] = True
+        log_event(
+            cfg,
+            "consult_fanout_manual",
+            challenge_id=cid,
+            round=result.get("round"),
+            branches_created=result.get("branches_created"),
+            retry_scheduled=result.get("retry_scheduled"),
+        )
+        return payload, 0
     if args.consult_cmd == "request":
         if not args.challenge:
             return _error("consult-request", "--challenge is required")
@@ -1144,8 +1294,8 @@ def schema_document() -> dict[str, Any]:
                 "readonly": "get only",
             },
             "consult": {
-                "subcommands": ["request", "ask"],
-                "behavior": "sanitized consult.py wrapper; no raw challenge text entrypoint",
+                "subcommands": ["request", "ask", "fanout", "skip", "auto"],
+                "behavior": "sanitized consult.py wrapper; fan-out asks all enabled [[consult.models]] in parallel; static branches; skip/auto supervisor override; no raw challenge text entrypoint",
             },
             "target": {
                 "subcommands": ["start", "stop", "status"],
@@ -1230,10 +1380,13 @@ def schema_document() -> dict[str, Any]:
                 "args": ["--from-inbox", "--list", "--inbox PATH", "... forwarded intake.py args"],
                 "behavior": "forwards to intake.py with --from-inbox mapped to --scan-inbox",
             },
-            "consult request|ask": {
+            "consult request|ask|fanout|skip|auto": {
                 "args": [
                     "request --challenge ID [--question TEXT|--question-file FILE] [--notes-tail N] [--term T] [--print-prompt]",
                     "ask [--challenge ID|--request FILE] [--question TEXT|--question-file FILE]",
+                    "fanout --challenge ID [--question TEXT]  # manual override: ask all enabled models in parallel, create static branches",
+                    "skip --challenge ID  # disable automatic consult/fanout for this challenge",
+                    "auto --challenge ID  # restore automatic consult/fanout",
                 ],
                 "behavior": (
                     "ALWAYS goes through consult.py sanitizer/request. Only sanitized technical fragments + "
@@ -1313,15 +1466,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_retry.add_argument("--priority", type=int, default=None)
     p_retry.add_argument("--wave", type=int, default=None)
 
-    p_pause = sub.add_parser("pause", help="pause scheduling/retry for one challenge")
+    p_pause = sub.add_parser("pause", help="pause scheduling/retry for one challenge or branch")
     p_pause.add_argument("--challenge", required=True)
-    p_resume = sub.add_parser("resume", help="resume a paused challenge")
+    p_pause.add_argument("--branch", default=None)
+    p_resume = sub.add_parser("resume", help="resume a paused challenge or branch")
     p_resume.add_argument("--challenge", required=True)
+    p_resume.add_argument("--branch", default=None)
     p_abandon = sub.add_parser("abandon", help="abandon a challenge")
     p_abandon.add_argument("--challenge", required=True)
     p_abandon.add_argument("--reason", default=None)
-    p_stop = sub.add_parser("stop", help="stop current worker and mark stuck")
+    p_stop = sub.add_parser("stop", help="stop current worker/all branches or one branch")
     p_stop.add_argument("--challenge", required=True)
+    p_stop.add_argument("--branch", default=None, help="stop one isolated branch id (omit to stop all branches/main)")
     p_stop.add_argument("--reason", default=None)
     p_note = sub.add_parser("note", help="append human note to notes.md")
     p_note.add_argument("--challenge", required=True)
@@ -1383,6 +1539,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ca.add_argument("--request", default=None)
     p_ca.add_argument("--question", default="")
     p_ca.add_argument("--question-file", default=None)
+    p_cf = sp_cons.add_parser("fanout", help="manual override: parallel multi-model consult fan-out")
+    p_cf.add_argument("--challenge", required=True)
+    p_cf.add_argument("--question", default=None)
+    p_cs = sp_cons.add_parser("skip", help="skip automatic consult/fan-out for this challenge")
+    p_cs.add_argument("--challenge", required=True)
+    p_cau = sp_cons.add_parser("auto", help="restore automatic consult/fan-out for this challenge")
+    p_cau.add_argument("--challenge", required=True)
     return ap
 
 
@@ -1396,6 +1559,7 @@ _CTL_VALUE_OPTIONS = {
     "--interaction", "--subquestions", "--python-env", "--older-than-hours",
     "--unset", "--angle", "--max-workers", "--max-parallel-attempts",
     "--default-thinking", "--min-free-mem-mb", "--count", "--request",
+    "--branch",
 }
 
 

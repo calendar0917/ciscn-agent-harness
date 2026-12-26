@@ -611,6 +611,30 @@ def _build_challenge_info(
         ).get("status")
         if isinstance(st.get("consult_request"), dict)
         else None,
+        "consult_rounds": _safe_int(st.get("consult_rounds"), 0),
+        "branches": [
+            {
+                "branch_id": b.get("branch_id"),
+                "consultant": b.get("consultant"),
+                "model": b.get("model"),
+                "strategy": b.get("strategy"),
+                "strategy_brief": b.get("strategy_brief"),
+                "status": b.get("status"),
+                "phase": b.get("phase"),
+                "attempts": _safe_int(b.get("attempts"), 0),
+                "max_attempts": _safe_int(b.get("max_attempts"), 1) or 1,
+                "elapsed_sec": _safe_float(b.get("elapsed_sec"), 0.0),
+                "tokens_total": _safe_int(b.get("tokens_total"), 0),
+                "flags": b.get("flags") if isinstance(b.get("flags"), list) else [],
+                "last_error": str(b.get("last_error") or "")[:200] if b.get("last_error") else None,
+                "failure_type": b.get("failure_type"),
+                "consult_round": b.get("consult_round"),
+                "dir": b.get("dir"),
+                "result_file": b.get("result_file"),
+            }
+            for b in (st.get("branches") or [])
+            if isinstance(b, dict)
+        ],
         # Private fields used by alert builders (not emitted directly).
         "_status_obj": st,
         "_flags": flags,
@@ -652,7 +676,12 @@ def _build_alerts(
     th = _thresholds(cfg)
     alerts: dict[str, list[dict[str, Any]]] = {k: [] for k in _ALERT_GROUPS}
     consult_cfg = cfg.get("consult") or {}
-    consult_model_configured = bool(str(consult_cfg.get("model") or "").strip())
+    try:
+        import consult as _consult_mod
+
+        consult_model_configured = _consult_mod.consult_model_configured(cfg)
+    except Exception:
+        consult_model_configured = bool(str(consult_cfg.get("model") or "").strip())
 
     # Host memory / resource status.
     if mem_available_mb is not None and min_free_mem_mb > 0 and mem_available_mb < min_free_mem_mb:
@@ -1114,6 +1143,13 @@ def _build_board(
         "platform_confirmed": platform_confirmed,
         "tokens_total": tokens_total,
         "worker_elapsed_sec": round(worker_elapsed, 1),
+        "branches_total": sum(len(i.get("branches") or []) for i in infos),
+        "branches_running": sum(
+            1
+            for i in infos
+            for b in (i.get("branches") or [])
+            if str(b.get("status") or "") == "running"
+        ),
         "elapsed_sec": round(comp_elapsed, 1) if comp_elapsed is not None else None,
         "target_slots": {
             "active": len(leases),

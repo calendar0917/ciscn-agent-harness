@@ -1805,6 +1805,43 @@ function renderDetail(data, opts) {
     )
   );
 
+  // ---- Section 3b: isolated parallel branches + shared knowledge ----
+  const branches = Array.isArray(data.branches) ? data.branches : [];
+  const branchesCard = branches.length ? h('div', { class: 'detail-card' },
+    h('div', { class: 'detail-card-title' },
+      h('span', { text: '并行分支（static fan-out）' }),
+      h('span', { class: 'sub', text: `${branches.length} 个分支 · ${branches.filter((b) => b.status === 'running' || b.status === 'queued').length} 个活跃` })
+    ),
+    h('div', { class: 'branch-list' },
+      branches.map((b) => h('div', { class: 'branch-item' },
+        h('div', { class: 'branch-head' },
+          h('span', { class: 'mono', text: b.branch_id || '—' }),
+          statusBadge(b.status || 'queued'),
+          h('span', { class: 'muted', text: `consultant=${b.consultant || '—'} · model=${b.model || '—'} · attempts=${b.attempts ?? 0}/${b.max_attempts ?? 1} · tokens=${fmtNumber(b.tokens_total || 0)} · ${fmtDur(b.elapsed_sec || 0)}` }),
+          (b.status === 'running' || b.status === 'queued') ? h('button', {
+            class: 'btn btn-danger btn-sm', type: 'button',
+            onclick: (ev) => runOp(ev.currentTarget, 'stop', { challenge: ch.id, branch: b.branch_id },
+              { confirm: `确认停止分支 ${b.branch_id}？`, confirmTitle: '停止分支', danger: true }),
+          }, '停止分支') : null
+        ),
+        b.strategy ? h('div', { class: 'branch-strategy', text: b.strategy }) : null,
+        b.last_error ? h('div', { class: 'branch-error', text: b.last_error }) : null
+      ))
+    )
+  ) : null;
+
+  const knowledge = data.knowledge || {};
+  const knowledgeCard = knowledge.exists ? h('details', { class: 'collapsible', dataset: { sec: 'knowledge' }, open: openStates.knowledge === true },
+    h('summary', null,
+      h('span', { class: 'sum-left' }, icon('list'), '共享知识 knowledge.md',
+        h('span', { class: 'sum-meta', text: `${knowledge.count ?? 0} 条记录` })),
+      h('span', { class: 'chev' }, icon('chevron'))
+    ),
+    h('div', { class: 'details-body' },
+      h('pre', { class: 'notes-pre', text: knowledge.text || '(空)' })
+    )
+  ) : null;
+
   // ---- Section 4: flags & subquestions ----
   const flags = Array.isArray(data.flags) ? data.flags : [];
   const flagsCard = h('div', { class: 'detail-card' },
@@ -1942,6 +1979,8 @@ function renderDetail(data, opts) {
   body.appendChild(basicCard);
   body.appendChild(activityCard);
   body.appendChild(notesCard);
+  if (branchesCard) body.appendChild(branchesCard);
+  if (knowledgeCard) body.appendChild(knowledgeCard);
   body.appendChild(flagsCard);
   if (subsCard) body.appendChild(subsCard);
   body.appendChild(resultCard);

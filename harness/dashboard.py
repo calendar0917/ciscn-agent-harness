@@ -894,6 +894,15 @@ class DashboardState:
             str(flag_platform_count),
             str(tokens_total),
             str(attempts),
+            str(len(st.get("branches") or [])),
+            json.dumps(
+                [
+                    [b.get("branch_id"), b.get("status"), b.get("attempts"), b.get("tokens_total")]
+                    for b in (st.get("branches") or [])
+                    if isinstance(b, dict)
+                ],
+                ensure_ascii=False,
+            ),
         ]
         detail_version = hashlib.sha1("|".join(version_parts).encode()).hexdigest()[:16]
 
@@ -945,6 +954,29 @@ class DashboardState:
             "target": target,
             "has_target": bool(target and (target.get("host") or target.get("port"))),
             "subquestions_count": len(subquestions),
+            "branches": [
+                {
+                    "branch_id": b.get("branch_id"),
+                    "consultant": b.get("consultant"),
+                    "model": b.get("model"),
+                    "strategy": b.get("strategy"),
+                    "strategy_brief": b.get("strategy_brief"),
+                    "focus": b.get("focus"),
+                    "status": b.get("status"),
+                    "phase": b.get("phase"),
+                    "attempts": _as_int(b.get("attempts"), 0) or 0,
+                    "max_attempts": _as_int(b.get("max_attempts"), 1) or 1,
+                    "elapsed_sec": _as_float(b.get("elapsed_sec"), 0.0) or 0.0,
+                    "tokens_total": _as_int(b.get("tokens_total"), 0) or 0,
+                    "last_error": b.get("last_error"),
+                    "failure_type": b.get("failure_type"),
+                    "consult_round": b.get("consult_round"),
+                    "flags": b.get("flags") if isinstance(b.get("flags"), list) else [],
+                }
+                for b in (st.get("branches") or [])
+                if isinstance(b, dict)
+            ],
+            "branch_count": len([b for b in (st.get("branches") or []) if isinstance(b, dict)]),
             "detail_version": detail_version,
             "metadata": {
                 "tags": meta.get("tags") or st.get("tags") or [],
@@ -2421,6 +2453,26 @@ class DashboardState:
             "exists": raw_log_path.is_file(),
             "size": raw_log_path.stat().st_size if raw_log_path.is_file() else 0,
         }
+        k_jsonl = cdir / "knowledge.jsonl"
+        k_md = cdir / "knowledge.md"
+        k_text = ""
+        k_count = 0
+        if k_md.is_file():
+            try:
+                raw_k = k_md.read_bytes()[:512 * 1024]
+                k_text = raw_k.decode("utf-8", "replace")
+            except OSError:
+                k_text = ""
+        if k_jsonl.is_file():
+            try:
+                k_count = sum(1 for line in k_jsonl.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
+            except OSError:
+                k_count = 0
+        knowledge_info = {
+            "exists": k_md.is_file() or k_jsonl.is_file(),
+            "count": k_count,
+            "text": k_text,
+        }
 
         subquestions = _normalize_subquestions(
             st.get("subquestions") or meta.get("subquestions") or meta.get("sub_challenges")
@@ -2463,6 +2515,8 @@ class DashboardState:
             "wrapup": st.get("wrapup"),
             "pi_session_id": st.get("pi_session_id"),
             "pi_session_dir": st.get("pi_session_dir"),
+            "branches": summary.get("branches") or [],
+            "knowledge": knowledge_info,
             "raw_events": raw_log_info,
         }
 
@@ -2622,7 +2676,11 @@ class DashboardState:
             if not changed:
                 return 400, {"ok": False, "error": "至少需要 wave / difficulty / priority 之一"}
         elif action in ("stop", "abandon", "target-release"):
-            pass
+            if action == "stop" and body.get("branch") not in (None, ""):
+                branch = str(body.get("branch")).strip()
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", branch):
+                    return 400, {"ok": False, "error": "branch id 不合法"}
+                args += ["--branch", branch]
         else:  # pragma: no cover - guarded by ALLOWED_ACTIONS
             return 404, {"ok": False, "error": f"unknown action: {action}"}
 

@@ -23,6 +23,7 @@ from common import (
     append_activity,
     append_human_note,
     append_jsonl,
+    append_knowledge,
     apply_flag_outcome_status,
     atomic_write_json,
     challenge_dir,
@@ -33,6 +34,7 @@ from common import (
     get_subquestions,
     clear_wrapup_request,
     clear_steer_state,
+    artifact_slug,
     kill_orphan_worker_rpc_children,
     iter_challenge_status_paths,
     load_config,
@@ -61,11 +63,18 @@ def _error(action: str, message: str, code: int = 2, **extra: Any) -> int:
     return _emit(payload, code)
 
 
-def _kill_pid_if_worker(coord: Coordinator, cid: str, pid: int, *, grace: float = 1.0) -> dict[str, Any]:
+def _kill_pid_if_worker(
+    coord: Coordinator,
+    cid: str,
+    pid: int,
+    *,
+    grace: float = 1.0,
+    branch_id: str | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {"pid": int(pid), "alive": _pid_alive(int(pid)), "matched": False, "killed": False}
     if not _pid_alive(int(pid)):
         return result
-    matched = coord._pid_matches_worker(int(pid), cid)
+    matched = coord._pid_matches_worker(int(pid), cid, branch_id)
     result["matched"] = matched
     if not matched:
         return result
@@ -362,18 +371,211 @@ def cmd_flag_result(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     )
 
 
+def _stop_single_branch(
+    cfg: dict[str, Any],
+    coord: Coordinator,
+    cid: str,
+    branch_id: str,
+    reason: str,
+    *,
+    terminal_status: str = "cancelled",
+) -> dict[str, Any]:
+    """Stop one isolated branch attempt and clean its runtime resources."""
+    root_st = read_status_path(challenge_dir(cfg, cid) / "status.json") or {}
+    rec = next(
+        (
+            b for b in (root_st.get("branches") or [])
+            if isinstance(b, dict) and str(b.get("branch_id") or "") == branch_id
+        ),
+        None,
+    )
+    bst = read_status_path(challenge_dir(cfg, cid, branch_id) / "status.json") or {}
+    pid = bst.get("worker_pid") or (rec.get("worker_pid") if rec else None)
+    kill_info: dict[str, Any] = {"pid": pid, "killed": False}
+    if pid and _pid_alive(int(pid)):
+        kill_info = _kill_pid_if_worker(coord, cid, int(pid), branch_id=branch_id)
+    cleanup_sandbox(cfg, cid, force=True, branch_id=branch_id)
+    coord._cleanup_branch_agent_dirs(cid, branch_id, bst)
+    kill_orphan_worker_rpc_children(cfg, cid, branch_id=branch_id)
+    clear_wrapup_request(cfg, cid, branch_id)
+    clear_steer_state(cfg, cid, branch_id)
+    attempt_no = int(bst.get("attempts") or 0)
+    result_path, _res = coord.write_kill_result(
+        cid,
+        reason,
+        returncode=None,
+        extra={"attempt": attempt_no, "branch_id": branch_id} if attempt_no > 0 else {"branch_id": branch_id},
+        branch_id=branch_id,
+    )
+    now = now_iso()
+    try:
+        def bmut(s: dict[str, Any]) -> None:
+            s = normalize_status(s)
+            s["status"] = terminal_status
+            s["phase"] = "finished"
+            s["phase_since"] = now
+            s["heartbeat_at"] = now
+            s["worker_pid"] = None
+            s["finished_at"] = now
+            s["last_error"] = reason
+            s["last_result_file"] = str(result_path)
+            s["wrapup"] = None
+            s["wrapup_reason"] = None
+        update_status(cfg, cid, bmut, branch_id=branch_id)
+    except Exception:
+        pass
+    outcome: dict[str, Any] = {"status": terminal_status, "kill": kill_info, "result_file": str(result_path)}
+
+    def rmut(s: dict[str, Any]) -> None:
+        s = normalize_status(s)
+        for b in s.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("branch_id") or "") == branch_id:
+                b["status"] = terminal_status
+                b["phase"] = "finished"
+                b["finished_at"] = now
+                b["worker_pid"] = None
+                b["last_error"] = reason
+                b["result_file"] = str(result_path)
+        coord._derive_root_from_branches_locked(s)
+        if s.get("status") in ("stuck", "partial", "needs_review", "solved"):
+            s["auto_retry_scheduled"] = False
+            s["next_retry_at"] = None
+        outcome["root_status"] = s.get("status")
+    try:
+        update_status(cfg, cid, rmut)
+    except Exception:
+        pass
+    append_activity(cfg, cid, "status", f"branch {branch_id} {terminal_status}: {reason}", update=False, branch_id=branch_id)
+    log_event(
+        cfg,
+        "branch_stopped_by_ops",
+        challenge_id=cid,
+        branch_id=branch_id,
+        reason=reason,
+        terminal_status=terminal_status,
+        kill=kill_info,
+    )
+    return outcome
+
+
+def _active_branch_ids(st: dict[str, Any], *, include_queued: bool = True) -> list[str]:
+    out = []
+    for b in st.get("branches") or []:
+        if not isinstance(b, dict):
+            continue
+        status = str(b.get("status") or "")
+        if status == "running" or (include_queued and status == "queued"):
+            bid = str(b.get("branch_id") or "")
+            if bid:
+                out.append(bid)
+    return out
+
+
+def _cleanup_all_branches_for_ops(
+    cfg: dict[str, Any], coord: Coordinator, cid: str, reason: str, terminal_status: str
+) -> list[dict[str, Any]]:
+    st = read_status_path(challenge_dir(cfg, cid) / "status.json") or {}
+    results = []
+    for bid in _active_branch_ids(st, include_queued=True):
+        results.append(_stop_single_branch(cfg, coord, cid, bid, reason, terminal_status=terminal_status))
+    # Also clean any branch status process left even if record was terminal.
+    for b in st.get("branches") or []:
+        if not isinstance(b, dict):
+            continue
+        bid = str(b.get("branch_id") or "")
+        if not bid or str(b.get("status") or "") not in ("queued", "running"):
+            continue
+        bst = read_status_path(challenge_dir(cfg, cid, bid) / "status.json") or {}
+        pid = bst.get("worker_pid")
+        if pid and _pid_alive(int(pid)):
+            _kill_pid_if_worker(coord, cid, int(pid), branch_id=bid)
+        cleanup_sandbox(cfg, cid, force=True, branch_id=bid)
+        clear_wrapup_request(cfg, cid, bid)
+        clear_steer_state(cfg, cid, bid)
+    return results
+
+
 def cmd_stop(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     cid = args.challenge
+    branch_arg = getattr(args, "branch", None)
     st = read_status_path(challenge_dir(cfg, cid) / "status.json")
     if st is None:
         return _error("stop", f"unknown challenge: {cid}")
     coord = Coordinator(cfg)
+    reason = args.reason or "stopped by operator"
+    previous = st.get("status")
+
+    if branch_arg:
+        rec = next(
+            (
+                b for b in (st.get("branches") or [])
+                if isinstance(b, dict) and str(b.get("branch_id") or "") == str(branch_arg)
+            ),
+            None,
+        )
+        if rec is None:
+            return _error("stop", f"unknown branch {branch_arg!r} for {cid}")
+        branch_out = _stop_single_branch(
+            cfg, coord, cid, str(branch_arg), reason, terminal_status="cancelled"
+        )
+        updated = read_status_path(challenge_dir(cfg, cid) / "status.json") or st
+        return _emit(
+            {
+                "ok": True,
+                "action": "stop",
+                "challenge": cid,
+                "branch": str(branch_arg),
+                "previous_status": previous,
+                "status": updated.get("status"),
+                "branch_result": branch_out,
+            }
+        )
+
+    active_branches = _active_branch_ids(st, include_queued=True)
+    if active_branches:
+        branch_results = []
+        for bid in active_branches:
+            branch_results.append(
+                _stop_single_branch(cfg, coord, cid, bid, reason, terminal_status="cancelled")
+            )
+        updated = update_status(
+            cfg,
+            cid,
+            lambda s: (
+                s.__setitem__("status", "stuck" if s.get("status") not in ("solved", "abandoned") else s.get("status")),
+                s.__setitem__("last_error", reason),
+                s.__setitem__("finished_at", now_iso()),
+                s.__setitem__("auto_retry_scheduled", False),
+                s.__setitem__("next_retry_at", None),
+            ),
+        )
+        append_activity(cfg, cid, "status", f"{reason} (all branches)", update=False)
+        log_event(
+            cfg,
+            "worker_stopped_by_ops",
+            challenge_id=cid,
+            reason=reason,
+            branches=active_branches,
+            all_branches=True,
+        )
+        return _emit(
+            {
+                "ok": True,
+                "action": "stop",
+                "challenge": cid,
+                "all_branches": True,
+                "branches_stopped": active_branches,
+                "branch_results": branch_results,
+                "previous_status": previous,
+                "status": updated.get("status"),
+                "last_error": updated.get("last_error"),
+            }
+        )
+
     pid = st.get("worker_pid")
     kill_info: dict[str, Any] = {"pid": pid, "killed": False}
     if pid and _pid_alive(int(pid)):
         kill_info = _kill_pid_if_worker(coord, cid, int(pid))
-    reason = args.reason or "stopped by operator"
-    previous = st.get("status")
     cleanup_sandbox(cfg, cid, force=True)
     coord.cleanup_agent_dir_for_status(cid, st)
     kill_orphan_worker_rpc_children(cfg, cid)
@@ -448,10 +650,24 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if wave is not None and int(wave) not in (1, 2, 3):
         return _error("requeue", "--wave must be 1, 2 or 3")
 
+    st_before = read_status_path(challenge_dir(cfg, cid) / "status.json")
+    if st_before is None:
+        return _error("requeue", f"unknown challenge: {cid}")
+    coord = Coordinator(cfg)
+    branch_ids_before = _active_branch_ids(st_before, include_queued=True)
+    for bid in branch_ids_before:
+        _stop_single_branch(cfg, coord, cid, bid, "cleared by operator requeue", terminal_status="cancelled")
+    branch_state_cleaned = {
+        "stopped_branches": branch_ids_before,
+        "cleared_branch_records": bool(st_before.get("branches")),
+    }
+
     def mut(st: dict[str, Any]) -> None:
         st = normalize_status(st)
         outcome["previous_status"] = st.get("status")
         st["status"] = "queued"
+        st["branches"] = []
+        st["fanout_attempts_total"] = 0
         st["worker_pid"] = None
         st["container"] = None
         st["finished_at"] = None
@@ -537,6 +753,7 @@ def cmd_requeue(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                 "max_tokens_per_attempt": outcome.get("max_tokens_per_attempt"),
             },
             "steer_state_cleaned": steer_cleaned,
+            "branch_state_cleaned": branch_state_cleaned,
         }
     )
 
@@ -549,6 +766,19 @@ def cmd_note(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if read_status_path(challenge_dir(cfg, cid) / "status.json") is None:
         return _error("note", f"unknown challenge: {cid}")
     line = append_human_note(cfg, cid, text, marker="[human]")
+    try:
+        append_knowledge(
+            cfg,
+            cid,
+            "human_note",
+            text,
+            summary=text[:300],
+            source="[human]",
+            branch_id=None,
+            evidence="ctl/ops note",
+        )
+    except Exception:
+        pass
     log_event(cfg, "human_note", challenge_id=cid, text=text[:500])
     return _emit(
         {
@@ -557,6 +787,7 @@ def cmd_note(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "challenge": cid,
             "line": line.strip(),
             "notes_file": str(challenge_dir(cfg, cid) / "notes.md"),
+            "knowledge_file": str(challenge_dir(cfg, cid) / "knowledge.md"),
         }
     )
 
@@ -572,6 +803,10 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     if pid and _pid_alive(int(pid)):
         kill_info = _kill_pid_if_worker(coord, cid, int(pid))
     reason = args.reason or "abandoned by operator"
+    branch_results = [
+        _stop_single_branch(cfg, coord, cid, bid, reason, terminal_status="abandoned")
+        for bid in _active_branch_ids(st, include_queued=True)
+    ]
     cleanup_sandbox(cfg, cid, force=True)
     coord.cleanup_agent_dir_for_status(cid, st)
     kill_orphan_worker_rpc_children(cfg, cid)
@@ -597,6 +832,10 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         s["wrapup_reason"] = None
         s["steer_delivered_count"] = 0
         s["steer_last_delivered_at"] = None
+        for b in s.get("branches") or []:
+            if isinstance(b, dict) and str(b.get("status") or "") in ("queued", "running"):
+                b["status"] = "abandoned"
+                b["finished_at"] = now_iso()
 
     updated = update_status(cfg, cid, mut)
     coord.release_container(cid)
@@ -611,6 +850,7 @@ def cmd_abandon(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "last_error": updated.get("last_error"),
             "kill": kill_info,
             "steer_state_cleaned": steer_cleaned,
+            "branch_results": branch_results,
         }
     )
 
@@ -756,6 +996,18 @@ def cmd_pending(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
                     "auto_retry_scheduled": auto_scheduled,
                     "next_retry_at": st.get("next_retry_at") if auto_scheduled else None,
                     "needs_human": not auto_scheduled,
+                    "branches": [
+                        {
+                            "branch_id": b.get("branch_id"),
+                            "status": b.get("status"),
+                            "consultant": b.get("consultant"),
+                            "model": b.get("model"),
+                            "strategy": b.get("strategy"),
+                            "last_error": b.get("last_error"),
+                        }
+                        for b in (st.get("branches") or [])
+                        if isinstance(b, dict)
+                    ],
                 }
             )
     print(json.dumps(items, ensure_ascii=False, indent=2, default=str))
@@ -787,8 +1039,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default=None)
     p.add_argument("--config", default=None)
 
-    p = sub.add_parser("stop", help="stop current worker and mark stuck")
+    p = sub.add_parser("stop", help="stop current worker/branches and mark stuck/cancelled")
     p.add_argument("--challenge", required=True)
+    p.add_argument("--branch", default=None, help="stop one isolated branch id (omit to stop all branches/main)")
     p.add_argument("--reason", default=None)
     p.add_argument("--config", default=None)
 

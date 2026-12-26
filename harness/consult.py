@@ -8,7 +8,9 @@ config.toml before using `ask`. `sanitize` and `request` work without a model.
 from __future__ import annotations
 
 import argparse
+import difflib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -449,6 +451,191 @@ def _status_terms(cfg: dict[str, Any], cid: str) -> tuple[dict[str, Any] | None,
     return st, [t for t in terms if t], secrets
 
 
+# ---------------------------------------------------------------------------
+# Multi-model consultant configuration, refusal detection, advice dedup
+# ---------------------------------------------------------------------------
+
+REFUSAL_PATTERNS = (
+    "i can't help with",
+    "i cannot help with",
+    "i can't assist with",
+    "i cannot assist with",
+    "i'm sorry, but i can't",
+    "i am sorry, but i cannot",
+    "cannot provide exploit",
+    "unable to assist with",
+    "i won't provide",
+    "无法提供",
+    "抱歉，我不能",
+    "不能协助",
+)
+
+
+def _safe_name(value: str, fallback: str = "model") -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "-", str(value or "")).strip("-._")
+    return safe[:40] or fallback
+
+
+def _consult_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    c = cfg.get("consult")
+    return c if isinstance(c, dict) else {}
+
+
+def normalize_consultant_entry(
+    cfg: dict[str, Any], raw: dict[str, Any], idx: int = 1
+) -> dict[str, Any] | None:
+    c = _consult_cfg(cfg)
+    if not isinstance(raw, dict):
+        return None
+    enabled = raw.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("0", "false", "no", "off")
+    if not bool(enabled):
+        return None
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        return None
+    provider = str(raw.get("provider") or c.get("provider") or "").strip()
+    thinking = str(raw.get("thinking") or c.get("thinking") or "high").strip() or "high"
+    name = str(raw.get("name") or "").strip() or f"model-{idx}"
+    focus = str(raw.get("focus") or "").strip()
+    executable = str(raw.get("executable") or "").strip()
+    return {
+        "name": name,
+        "provider": provider,
+        "model": model,
+        "thinking": thinking,
+        "focus": focus,
+        "executable": executable,
+        "enabled": True,
+    }
+
+
+def consultant_models(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return enabled consultant models (parallel fan-out list).
+
+    Compatibility: when [consult].models is absent/empty, the legacy single
+    [consult].provider/model/thinking configuration is used as one consultant.
+    A non-empty models list is authoritative (disabled entries are skipped).
+    """
+    c = _consult_cfg(cfg)
+    raw_models = c.get("models")
+    out: list[dict[str, Any]] = []
+    if isinstance(raw_models, list) and raw_models:
+        for idx, entry in enumerate(raw_models, start=1):
+            if not isinstance(entry, dict):
+                continue
+            norm = normalize_consultant_entry(cfg, entry, idx)
+            if norm is not None:
+                out.append(norm)
+    else:
+        legacy_model = str(c.get("model") or "").strip()
+        if legacy_model:
+            nm = str(c.get("name") or "").strip()
+            if not nm:
+                # readable short name derived from model id
+                nm = legacy_model.split("/")[-1]
+            out.append(
+                {
+                    "name": nm,
+                    "provider": str(c.get("provider") or "").strip(),
+                    "model": legacy_model,
+                    "thinking": str(c.get("thinking") or "high").strip() or "high",
+                    "focus": str(c.get("focus") or "").strip(),
+                    "executable": str(c.get("executable") or "").strip(),
+                    "enabled": True,
+                }
+            )
+    try:
+        max_n = int(c.get("max_consultants", 0) or 0)
+    except (TypeError, ValueError):
+        max_n = 0
+    if max_n > 0:
+        out = out[:max_n]
+    return out
+
+
+def consultant_by_name(cfg: dict[str, Any], name: str) -> dict[str, Any] | None:
+    key = str(name or "").strip().lower()
+    if not key:
+        return None
+    for m in consultant_models(cfg):
+        if str(m.get("name") or "").lower() == key:
+            return m
+    # Also allow raw model id lookup.
+    for m in consultant_models(cfg):
+        if str(m.get("model") or "").lower() == key:
+            return m
+    return None
+
+
+def consult_model_configured(cfg: dict[str, Any]) -> bool:
+    return bool(consultant_models(cfg))
+
+
+def detect_refusal(text: str) -> bool:
+    low = str(text or "").strip().lower()
+    if not low:
+        return False
+    return any(pat in low for pat in REFUSAL_PATTERNS)
+
+
+def normalize_advice_text(text: str) -> str:
+    t = str(text or "").lower()
+    t = re.sub(r"```[a-z0-9_-]*", " ", t)
+    t = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def dedupe_advice_suggestions(
+    items: list[dict[str, Any]], *, threshold: float = 0.9
+) -> list[dict[str, Any]]:
+    """Mark duplicate/similar consultant advice with duplicate_of.
+
+    Returns normalized copies of all items; non-duplicate canonical entries
+    have duplicate_of=None. Similarity is computed on lowercased/punctuation-
+    stripped advice text (exact match or SequenceMatcher ratio >= threshold).
+    Failed/empty advice items are passed through untouched.
+    """
+    out: list[dict[str, Any]] = []
+    canon: list[tuple[str, str, str]] = []  # (name, raw_text, normalized)
+    for raw_item in items:
+        item = dict(raw_item) if isinstance(raw_item, dict) else {"advice": str(raw_item)}
+        item.setdefault("duplicate_of", None)
+        advice = str(item.get("advice") or item.get("text") or item.get("advice_excerpt") or "").strip()
+        item["advice"] = advice
+        name = str(item.get("name") or item.get("consultant") or item.get("model") or "consultant")
+        if not advice or str(item.get("status") or "").lower() in ("failed", "refused", "timeout", "error"):
+            out.append(item)
+            continue
+        norm = normalize_advice_text(advice)
+        if not norm:
+            out.append(item)
+            continue
+        dup_of: str | None = None
+        for cname, _ctext, cnorm in canon:
+            if not cnorm:
+                continue
+            if norm == cnorm:
+                dup_of = cname
+                break
+            try:
+                ratio = difflib.SequenceMatcher(None, norm, cnorm).ratio()
+            except Exception:
+                ratio = 0.0
+            if ratio >= float(threshold):
+                dup_of = cname
+                break
+        if dup_of is not None:
+            item["duplicate_of"] = dup_of
+            item["status"] = "duplicate" if str(item.get("status") or "").lower() == "answered" else item.get("status")
+        else:
+            item["duplicate_of"] = None
+            canon.append((name, advice, norm))
+        out.append(item)
+    return out
+
+
 def cmd_sanitize(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     extra_terms: list[str] = []
     secrets: list[str] = []
@@ -609,6 +796,10 @@ def create_request(
     *,
     notes_tail_chars: int = 4000,
     extra_terms: list[str] | None = None,
+    consultant: dict[str, Any] | None = None,
+    focus: str | None = None,
+    round_no: int | None = None,
+    tag: str | None = None,
 ) -> dict[str, Any]:
     ensure_runtime_dirs(cfg)
     st, terms, secrets = _status_terms(cfg, cid)
@@ -618,15 +809,30 @@ def create_request(
     if notes_path.is_file():
         text = notes_path.read_text(encoding="utf-8", errors="replace")
         notes_tail = text[-notes_tail_chars:]
+    c = _consult_cfg(cfg)
+    consultant_info = consultant if isinstance(consultant, dict) else None
+    focus_text = str(
+        focus if focus is not None else ((consultant_info or {}).get("focus") or c.get("focus") or "")
+    ).strip()
+    all_terms = list(terms) + list(extra_terms or [])
+    focus_report: dict[str, Any] = {}
+    if focus_text:
+        # Focus is also untrusted free text: sanitize it before inserting into
+        # the request body and store only the sanitized value in metadata.
+        focus_text, focus_report = sanitize_text(
+            focus_text, cfg, extra_terms=all_terms, known_secrets=secrets
+        )
     raw = (
         "Technical question:\n"
         + (question.strip() or "(no explicit question; see sanitized notes)")
+        + ("\n\nFocus hint:\n" + focus_text if focus_text else "")
         + "\n\n---\nRecent technical notes excerpt (sanitized):\n"
         + (notes_tail.strip() or "(empty)")
         + "\n"
     )
-    all_terms = list(terms) + list(extra_terms or [])
     sanitized_body, report = sanitize_text(raw, cfg, extra_terms=all_terms, known_secrets=secrets)
+    if focus_report:
+        _merge_stats(report, focus_report)
     template = load_prompt(cfg, "consult_prompt.md")
     outgoing = template.replace("{{REQUEST}}", sanitized_body).strip() + "\n"
     # Final defensive pass in case template/concatenation introduced anything.
@@ -636,9 +842,23 @@ def create_request(
     base, req_dir, _ = _consult_paths(cfg)
     stamp = _utc_stamp()
     slug = slug_of(cid)
-    file_stem = _unique_file_stem(req_dir, f"{slug}-{stamp}", (".json", ".prompt.txt"))
+    name_hint = ""
+    if consultant_info is not None:
+        name_hint = _safe_name(str(consultant_info.get("name") or ""), "consultant")
+    elif tag:
+        name_hint = _safe_name(str(tag), "tag")
+    stem_parts = [slug, stamp]
+    if name_hint:
+        stem_parts.append(name_hint)
+    if round_no is not None:
+        stem_parts.append(f"r{round_no}")
+    file_stem = _unique_file_stem(req_dir, "-".join(stem_parts), (".json", ".prompt.txt"))
     json_path = req_dir / f"{file_stem}.json"
     txt_path = req_dir / f"{file_stem}.prompt.txt"
+    resolved_model = str((consultant_info or {}).get("model") or c.get("model") or "").strip()
+    resolved_provider = str((consultant_info or {}).get("provider") or c.get("provider") or "").strip()
+    resolved_thinking = str((consultant_info or {}).get("thinking") or c.get("thinking") or "high").strip() or "high"
+    resolved_name = str((consultant_info or {}).get("name") or "").strip()
     record = {
         "ts": now_iso(),
         "challenge_id": cid,
@@ -647,36 +867,51 @@ def create_request(
         "prompt_file": str(txt_path),
         "status": "pending",
         "sanitizer_report": report,
-        "model_hint": (cfg.get("consult") or {}).get("model") or "",
+        "model_hint": resolved_model,
+        "model": resolved_model,
+        "provider": resolved_provider,
+        "thinking": resolved_thinking,
+        "consultant_name": resolved_name or None,
+        "focus": focus_text,
+        "round": round_no,
         "outgoing_prompt": outgoing,
     }
     atomic_write_json(json_path, record)
     txt_path.write_text(outgoing, encoding="utf-8")
-    append_jsonl(
-        base / "pending.jsonl",
-        {
-            "ts": now_iso(),
-            "challenge_id": cid,
-            "request_file": str(json_path),
-            "prompt_file": str(txt_path),
-            "status": "pending",
-        },
-    )
+    pending_row = {
+        "ts": now_iso(),
+        "challenge_id": cid,
+        "request_file": str(json_path),
+        "prompt_file": str(txt_path),
+        "status": "pending",
+        "consultant_name": resolved_name or None,
+        "model": resolved_model,
+        "provider": resolved_provider,
+        "round": round_no,
+        "focus": focus_text,
+    }
+    append_jsonl(base / "pending.jsonl", pending_row)
+    pending_entry = {
+        "ts": now_iso(),
+        "request_file": str(json_path),
+        "prompt_file": str(txt_path),
+        "status": "pending",
+        "sanitizer_report": report,
+        "consultant_name": resolved_name or None,
+        "model": resolved_model,
+        "provider": resolved_provider,
+        "round": round_no,
+    }
     try:
-        update_status(
-            cfg,
-            cid,
-            lambda s: s.__setitem__(
-                "consult_request",
-                {
-                    "ts": now_iso(),
-                    "request_file": str(json_path),
-                    "prompt_file": str(txt_path),
-                    "status": "pending",
-                    "sanitizer_report": report,
-                },
-            ),
-        )
+        def _mark_pending_status(s: dict[str, Any]) -> None:
+            s["consult_request"] = dict(pending_entry)
+            crs = s.get("consult_requests")
+            if not isinstance(crs, dict):
+                crs = {}
+            crs[str(json_path)] = dict(pending_entry)
+            s["consult_requests"] = crs
+
+        update_status(cfg, cid, _mark_pending_status)
     except FileNotFoundError:
         pass
     log_event(cfg, "consult_request_created", challenge_id=cid, request_file=str(json_path), report=report)
@@ -687,12 +922,26 @@ def cmd_request(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     question = args.question or ""
     if args.question_file:
         question = Path(args.question_file).read_text(encoding="utf-8")
+    consultant_info = None
+    if getattr(args, "consultant", None):
+        consultant_info = consultant_by_name(cfg, args.consultant)
+        if consultant_info is None:
+            print(f"error: unknown consultant {args.consultant!r}", file=sys.stderr)
+            return 2
+    elif getattr(args, "models", False):
+        ms = consultant_models(cfg)
+        if ms:
+            consultant_info = ms[0]
     record = create_request(
         cfg,
         args.challenge,
         question,
         notes_tail_chars=args.notes_tail,
         extra_terms=args.term,
+        consultant=consultant_info,
+        focus=getattr(args, "focus", None),
+        round_no=getattr(args, "round", None),
+        tag=getattr(args, "tag", None),
     )
     print(f"request saved: {record['request_file']}")
     print(f"sanitized prompt: {record['prompt_file']}")
@@ -773,6 +1022,9 @@ def _finalize_consult_call(
     duration: float,
     error_text: str = "",
     timed_out: bool = False,
+    consultant_name: str | None = None,
+    round_no: int | None = None,
+    focus: str | None = None,
 ) -> None:
     answered_at = now_iso()
     updates_pending: dict[str, Any] = {
@@ -784,6 +1036,8 @@ def _finalize_consult_call(
         "model": model,
         "provider": provider,
         "timed_out": bool(timed_out),
+        "consultant_name": consultant_name,
+        "round": round_no,
     }
     if error_text:
         updates_pending["error"] = error_text[-2000:]
@@ -801,6 +1055,9 @@ def _finalize_consult_call(
             "provider": provider,
             "timed_out": bool(timed_out),
             "error": error_text[-2000:] if error_text else None,
+            "consultant_name": consultant_name,
+            "round": round_no,
+            "focus": focus,
         },
     )
     req_key = _norm_path_key(req_path)
@@ -823,9 +1080,16 @@ def _finalize_consult_call(
                 "provider": provider,
                 "timed_out": bool(timed_out),
                 "error": error_text[-2000:] if error_text else None,
+                "consultant_name": consultant_name,
+                "round": round_no,
             }
         )
         s["consult_request"] = merged
+        crs = s.get("consult_requests")
+        if not isinstance(crs, dict):
+            crs = {}
+        crs[str(req_path)] = dict(merged)
+        s["consult_requests"] = crs
 
     try:
         update_status(cfg, cid, mut)
@@ -835,15 +1099,8 @@ def _finalize_consult_call(
 
 def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     consult_cfg = cfg.get("consult") or {}
-    model = str(consult_cfg.get("model") or "").strip()
-    provider = str(consult_cfg.get("provider") or "").strip()
-    if not model:
-        print(
-            "error: consultant model is not configured. Set [consult].model "
-            "(and provider if needed) in harness/config.toml first.",
-            file=sys.stderr,
-        )
-        return 2
+    pi = cfg.get("pi") or {}
+    req: dict[str, Any] = {}
     if args.request:
         req_path = Path(args.request)
         req = json.loads(req_path.read_text(encoding="utf-8"))
@@ -856,14 +1113,50 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         question = args.question or ""
         if args.question_file:
             question = Path(args.question_file).read_text(encoding="utf-8")
-        req = create_request(cfg, args.challenge, question)
+        consultant_arg = getattr(args, "consultant", None) or None
+        consultant_info = consultant_by_name(cfg, consultant_arg) if consultant_arg else None
+        if consultant_arg and consultant_info is None:
+            print(f"error: unknown consultant {consultant_arg!r}", file=sys.stderr)
+            return 2
+        if consultant_info is None:
+            ms = consultant_models(cfg)
+            if ms:
+                consultant_info = ms[0]
+        req = create_request(
+            cfg,
+            args.challenge,
+            question,
+            consultant=consultant_info,
+            focus=getattr(args, "focus", None),
+            round_no=getattr(args, "round", None),
+        )
         outgoing = req["outgoing_prompt"]
         req_path = Path(req["request_file"])
         cid = args.challenge
 
-    pi = cfg.get("pi") or {}
-    exe = str(consult_cfg.get("executable") or "").strip() or pi.get("executable") or "pi"
-    thinking = str(consult_cfg.get("thinking") or "high")
+    # Resolve per-request consultant identity first (multi-model fan-out),
+    # falling back to the legacy [consult].provider/model/thinking config.
+    model = str(req.get("model") or consult_cfg.get("model") or "").strip()
+    provider = str(req.get("provider") or consult_cfg.get("provider") or "").strip()
+    thinking = str(req.get("thinking") or consult_cfg.get("thinking") or "high").strip() or "high"
+    consultant_name = req.get("consultant_name") or None
+    round_no = req.get("round")
+    focus_text = req.get("focus") or None
+    exe_override = ""
+    if consultant_name:
+        live = consultant_by_name(cfg, str(consultant_name))
+        if live:
+            # Explicit per-model CLI overrides only when request was generic;
+            # request fields stay authoritative for reproducibility.
+            exe_override = str(live.get("executable") or "").strip()
+    if not model:
+        print(
+            "error: consultant model is not configured. Set [consult].model or "
+            "[[consult.models]] in harness/config.toml first.",
+            file=sys.stderr,
+        )
+        return 2
+    exe = exe_override or str(consult_cfg.get("executable") or "").strip() or pi.get("executable") or "pi"
     cmd = [exe]
     if provider:
         cmd += ["--provider", provider]
@@ -927,6 +1220,9 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             req_path=req_path,
             model=model,
             provider=provider,
+            consultant_name=consultant_name,
+            round_no=round_no,
+            focus=focus_text,
             status="failed",
             response_file=resp_path,
             returncode=None,
@@ -976,6 +1272,9 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             req_path=req_path,
             model=model,
             provider=provider,
+            consultant_name=consultant_name,
+            round_no=round_no,
+            focus=focus_text,
             status="failed",
             response_file=resp_path,
             returncode=None,
@@ -995,12 +1294,19 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
     duration = round(time.monotonic() - t0, 2)
     _, _, resp_dir = _consult_paths(cfg)
     stamp = _utc_stamp()
-    resp_stem = _unique_file_stem(resp_dir, f"{slug_of(cid)}-{stamp}", (".md", ".json"))
+    resp_name_parts = [slug_of(cid), stamp]
+    if consultant_name:
+        resp_name_parts.append(_safe_name(str(consultant_name), "consultant"))
+    elif model:
+        resp_name_parts.append(_safe_name(model.split("/")[-1], "model"))
+    resp_stem = _unique_file_stem(resp_dir, "-".join(resp_name_parts), (".md", ".json"))
     resp_path = resp_dir / f"{resp_stem}.md"
     resp_path.write_text(proc.stdout or proc.stderr, encoding="utf-8")
     meta_path = resp_path.with_suffix(".json")
     answered_at = now_iso()
     outcome_status = "answered" if proc.returncode == 0 else "failed"
+    if proc.returncode == 0 and detect_refusal(proc.stdout or ""):
+        outcome_status = "refused"
     atomic_write_json(
         meta_path,
         {
@@ -1015,6 +1321,9 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "returncode": proc.returncode,
             "duration_sec": duration,
             "stderr_tail": (proc.stderr or "")[-2000:],
+            "consultant_name": consultant_name,
+            "round": round_no,
+            "focus": focus_text,
         },
     )
     append_jsonl(
@@ -1029,6 +1338,8 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
             "model": model,
             "provider": provider,
             "status": outcome_status,
+            "consultant_name": consultant_name,
+            "round": round_no,
         },
     )
     err_text = ""
@@ -1040,6 +1351,9 @@ def cmd_ask(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
         req_path=req_path,
         model=model,
         provider=provider,
+        consultant_name=consultant_name,
+        round_no=round_no,
+        focus=focus_text,
         status=outcome_status,
         response_file=resp_path,
         returncode=proc.returncode,
@@ -1102,6 +1416,11 @@ def main(argv: list[str] | None = None) -> int:
     p_req.add_argument("--question-file", default=None)
     p_req.add_argument("--notes-tail", type=int, default=4000)
     p_req.add_argument("--term", action="append", default=[])
+    p_req.add_argument("--consultant", default=None)
+    p_req.add_argument("--focus", default=None)
+    p_req.add_argument("--round", type=int, default=None)
+    p_req.add_argument("--tag", default=None)
+    p_req.add_argument("--models", action="store_true", help="use first configured consultant model")
     p_req.add_argument("--print-prompt", action="store_true")
     p_req.add_argument("--config", default=None)
 
@@ -1110,6 +1429,9 @@ def main(argv: list[str] | None = None) -> int:
     p_ask.add_argument("--request", default=None)
     p_ask.add_argument("--question", default="")
     p_ask.add_argument("--question-file", default=None)
+    p_ask.add_argument("--consultant", default=None)
+    p_ask.add_argument("--focus", default=None)
+    p_ask.add_argument("--round", type=int, default=None)
     p_ask.add_argument("--config", default=None)
 
     p_pend = sub.add_parser("pending", help="list consult requests")
