@@ -330,6 +330,15 @@ def sanitize_text(
             out = _sub_count(flag_regex, "[FLAG]", out, stats, "flag_pattern")
         except re.error:
             pass
+    # 2b. Placeholder flag-format examples such as `PREFIX{...}` (too short for
+    # the configured flag regex but still identify the format/event prefix).
+    out = _sub_count(
+        r"\b[A-Za-z0-9_]{2,32}\{\s*(?:\.{2,3}|…|\*+|x{3,}|X{3,}|\?+)\s*\}",
+        "[FLAG]",
+        out,
+        stats,
+        "flag_placeholder",
+    )
 
     # 3. Emails, IPs, domains/host:port.
     out = _sub_count(
@@ -415,11 +424,25 @@ def _status_terms(cfg: dict[str, Any], cid: str) -> tuple[dict[str, Any] | None,
     st = read_status(cfg, cid)
     if not st:
         return None, [], []
+    title = str(st.get("title") or "")
+    name = str(st.get("name") or "")
+    meta = st.get("metadata") if isinstance(st.get("metadata"), dict) else {}
     terms = [
-        st.get("title") or "",
-        st.get("name") or "",
+        title,
+        title.replace("_", " "),
+        title.replace("-", " "),
+        name,
+        name.replace("-", " "),
+        name.replace("_", " "),
         st.get("id") or "",
+        meta.get("arena_id") or "",
+        meta.get("event") or "",
     ]
+    event = str(meta.get("event") or "").strip()
+    if event:
+        terms.append(event.split()[0])
+    for att in meta.get("attachments") or []:
+        terms.append(str(att))
     secrets = []
     if st.get("flag"):
         secrets.append(str(st["flag"]))

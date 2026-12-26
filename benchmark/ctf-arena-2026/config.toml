@@ -1,0 +1,182 @@
+# RUN6 isolated config for 6 hard CTF-Arena 2026 challenges.
+# All runtime paths point inside state/run6/ (absolute paths).
+
+[paths]
+challenges_dir = "/home/calendar/code/ciscn/state/run6/challenges"
+state_dir = "/home/calendar/code/ciscn/state/run6/state"
+logs_dir = "/home/calendar/code/ciscn/state/run6/state/logs"
+results_dir = "/home/calendar/code/ciscn/state/run6/state/results"
+flags_ledger = "/home/calendar/code/ciscn/state/run6/state/flags.jsonl"
+events_log = "/home/calendar/code/ciscn/state/run6/state/events.jsonl"
+inbox_dir = "/home/calendar/code/ciscn/state/run6/state/inbox"
+prompts_dir = "/home/calendar/code/ciscn/harness/prompts"
+consultant_dir = "/home/calendar/code/ciscn/state/run6/state/consult"
+
+[pi]
+executable = "pi"
+provider = "magpie"
+model = "group/opgs"
+thinking = "high"
+extra_args = []
+
+[sandbox]
+enabled = true
+on_failure = "stuck"
+image_by_category = { pwn = "ciscn/pwn-rev:latest", rev = "ciscn/pwn-rev:latest", web = "ciscn/web:latest", crypto = "ciscn/crypto-ml-forensics:latest", ml = "ciscn/crypto-ml-forensics:latest", forensics = "ciscn/crypto-ml-forensics:latest", misc = "ciscn/crypto-ml-forensics:latest" }
+default_image = "ciscn/crypto-ml-forensics:latest"
+network = "bridge"
+add_host_gateway = true
+cpu = "2"
+memory = "2g"
+pids_limit = 512
+tmpfs_size = "1g"
+disk_limit_mb = 4096
+container_prefix = "ciscn-sbx"
+start_timeout_sec = 30
+stop_timeout_sec = 10
+remove_on_exit = true
+user = "host"
+pi_executable = "pi"
+host_pi_config_dir = "~/.pi/agent"
+extra_args = []
+
+[supervisor]
+enabled = false
+executable = ""
+provider = ""
+model = ""
+thinking = "high"
+extra_args = []
+patrol_interval_sec = 300
+max_events_per_wake = 50
+max_wake_retries = 1
+poll_interval_sec = 1.0
+heartbeat_interval_sec = 2.0
+timeout_sec = 240
+abort_grace_sec = 10
+restart_backoff_sec = 2
+restart_backoff_max_sec = 60
+session_id = "ciscn-supervisor"
+session_dir = "/home/calendar/code/ciscn/state/run6/state/supervisor/pi-sessions"
+inbox_path = "/home/calendar/code/ciscn/state/run6/state/supervisor/inbox.jsonl"
+chat_path = "/home/calendar/code/ciscn/state/run6/state/supervisor/chat.jsonl"
+decisions_path = "/home/calendar/code/ciscn/state/run6/state/supervisor/decisions.jsonl"
+wake_events = []
+ignore_events = []
+
+[worker]
+rpc_enabled = true
+session_dir = "/home/calendar/code/ciscn/state/run6/state/sessions"
+rpc_handshake_timeout_sec = 30
+wrapup_enabled = true
+wrapup_grace_sec = 90
+max_cumulative_tokens = 0
+steer_poll_sec = 1.0
+heartbeat_interval_sec = 5.0
+heartbeat_activity_sec = 30.0
+status_update_interval_sec = 0.25
+timeout_sec = 0
+hard_timeout_grace_sec = 45
+coordinator_grace_sec = 45
+notes_tail_chars = 6000
+force_minimal_prompt = false
+max_tokens_per_attempt = 1000000
+max_wall_sec = 1200
+budget_multiplier_per_attempt = 1.0
+stall_sec = 600
+inflight_tool_max_sec = 600
+
+[competition]
+start_time = ""
+wave_start_minutes = [0, 45, 180]
+
+[scheduling]
+max_workers = 4
+max_containers = 2
+container_ttl_sec = 900
+max_container_ttl_sec = 1800
+poll_interval_sec = 2.0
+min_free_mem_mb = 3072
+mem_check_interval_sec = 10
+min_free_disk_mb = 2048
+disk_check_interval_sec = 10
+priority_fn = "wave_first"
+wave_weights = [0, 1000, 500, 100]
+points_weight = 0.1
+retry_penalty = 120
+difficulty_bonus = { triage = 120, easy = 80, medium = 40, hard = 0 }
+requeue_stuck_on_wave3 = false
+auto_retry = true
+max_attempts = 2
+max_infra_retries = 2
+retry_backoff_sec = 30
+retry_backoff_mode = "linear"
+retry_priority_boost = 150
+attempt_thinking = ["high", "max", "max"]
+attempt_models = []
+consult_priority_boost = 5000
+global_max_tokens = 0
+global_max_wall_sec = 0
+kill_on_stall = true
+
+[flag]
+regex = '[A-Za-z0-9_]{2,32}\{[^\r\n{}]{4,200}\}'
+prefix = ""
+
+[intake]
+wave_by_difficulty = { triage = 1, easy = 1, medium = 2, hard = 3 }
+
+[consult]
+provider = "magpie"
+model = "hanbao-party-gpt/gpt-6.3-astra"
+executable = ""
+thinking = "high"
+timeout_sec = 300
+auto_on_attempt_failure = true
+first_consult_after_failed_attempts = 1
+failed_attempts_between_consults = 1
+max_consult_rounds = 2
+extra_attempts_per_consult = 1
+keywords = [
+  "flag",
+  "ctf",
+  "capture the flag",
+  "flag format",
+  "flag{",
+  "submit",
+  "submission",
+  "题目",
+  "赛题",
+  "比赛",
+  "靶机",
+  "提交",
+  "flag格式",
+]
+
+[policy]
+path = "/home/calendar/code/ciscn/state/run6/state/policy.json"
+max_parallel_attempts = 1
+
+[orchestrator]
+cursor_path = "/home/calendar/code/ciscn/state/run6/state/orchestrator/cursor.json"
+audit_log = "/home/calendar/code/ciscn/state/run6/state/control/actions.jsonl"
+targets_dir = "/home/calendar/code/ciscn/benchmark/2025-quals/targets"
+watch_poll_sec = 0.5
+watch_timeout_sec = 60
+long_running_sec = 1800
+quiet_sec = 600
+inflight_tool_max_sec = 600
+
+[doctor]
+disk_warn_free_gb = 5.0
+disk_fail_free_gb = 2.0
+
+[dashboard]
+chat_limit = 100
+chat_max_len = 4000
+chat_unanswered_sec = 20
+supervisor_stale_sec = 15
+
+[proxy]
+http = ""
+https = ""

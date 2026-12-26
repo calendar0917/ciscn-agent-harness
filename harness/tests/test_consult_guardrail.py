@@ -186,6 +186,32 @@ class GuardrailSanitizeTests(test_harness.HarnessTestBase):
         self.assertEqual(out, "reliability test scenario customterm")
         self.assertEqual(report.get("guardrail_residual"), {"customterm": 1})
 
+    def test_placeholder_flag_and_status_metadata_terms_redacted(self) -> None:
+        self.write_config()
+        cid, cdir, _ = self.make_challenge(
+            category="crypto",
+            name="suctf-lattice",
+            title="SU_Lattice",
+            interaction="static",
+        )
+        sp = cdir / "status.json"
+        st = json.loads(sp.read_text(encoding="utf-8"))
+        st.setdefault("metadata", {}).update(
+            {"event": "SUCTF 2026", "arena_id": "suctf-lattice", "attachments": ["SU Lattice.zip"]}
+        )
+        sp.write_text(json.dumps(st), encoding="utf-8")
+        (cdir / "notes.md").write_text(
+            "# notes\nDescription: SUCTF{...} attachment SU Lattice.zip (SU_Lattice, SUCTF 2026)\n"
+            "technical detail: 24 MSB hints and lattice reduction\n",
+            encoding="utf-8",
+        )
+        rec = consult.create_request(self.cfg, cid, "What next?")
+        outgoing = rec["outgoing_prompt"]
+        for leak in ("SUCTF{", "SUCTF 2026", "SU Lattice", "SU_Lattice", "suctf-lattice"):
+            self.assertNotIn(leak, outgoing)
+        self.assertIn("lattice reduction", outgoing)
+        self.assertGreaterEqual(rec["sanitizer_report"].get("flag_placeholder", 0), 1)
+
     def test_identifier_and_keyword_redaction_behavior_preserved(self) -> None:
         self.write_config(
             consult_overrides={
